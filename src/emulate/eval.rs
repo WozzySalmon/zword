@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
-    PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    PackedBinaryOp, PowerFloatOp, RegisterName, RegisterSlice, SelectCondition, Value,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp,
+    register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -1325,6 +1326,13 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 *integer_bits,
                 *fractional_bits,
             )?,
+            Effect::PowerFloat {
+                op,
+                single,
+                operands,
+                destination,
+                cr_field,
+            } => self.power_float(*op, *single, operands, destination.as_ref(), *cr_field)?,
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "effect {} is not evaluated by the emulator",
@@ -2046,6 +2054,188 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             u128::from(result.to_bits())
         };
         self.finish_float(destination, encoded)
+    }
+
+    fn power_float(
+        &mut self,
+        op: PowerFloatOp,
+        single: bool,
+        operands: &[Value],
+        destination: Option<&Location>,
+        cr_field: Option<u8>,
+    ) -> Result<(), Stop> {
+        self.notes.float = true;
+        let mut raw = Vec::with_capacity(operands.len());
+        for operand in operands {
+            raw.push(self.value(operand)?);
+        }
+        let d = |index: usize| -> Result<f64, Stop> {
+            raw.get(index)
+                .map(|&v| f64::from_bits(v as u64))
+                .ok_or_else(|| Stop::Unmodeled("missing floating-point operand".to_owned()))
+        };
+        if let PowerFloatOp::CompareUnordered | PowerFloatOp::CompareOrdered = op {
+            let field = usize::from(cr_field.ok_or_else(|| {
+                Stop::Unmodeled("PowerPC float compare without CR field".to_owned())
+            })?);
+            if field >= 8 {
+                return Err(Stop::Unmodeled("PowerPC CR field out of range".to_owned()));
+            }
+            let (a, b) = (d(0)?, d(1)?);
+            let (lt, gt, eq, so) = if a.is_nan() || b.is_nan() {
+                (0u128, 0, 0, 1)
+            } else if a < b {
+                (1, 0, 0, 0)
+            } else if a > b {
+                (0, 1, 0, 0)
+            } else {
+                (0, 0, 1, 0)
+            };
+            let base = 4 * field;
+            self.write_root(crate::power_ir::CR_BITS[base], lt);
+            self.write_root(crate::power_ir::CR_BITS[base + 1], gt);
+            self.write_root(crate::power_ir::CR_BITS[base + 2], eq);
+            self.write_root(crate::power_ir::CR_BITS[base + 3], so);
+            return Ok(());
+        }
+        if let PowerFloatOp::NarrowSingleStore { big_endian } = op {
+            let Some(Location::Memory { address, bits: 32 }) = destination else {
+                return Err(Stop::Unmodeled(
+                    "PowerPC stfs without 32-bit memory destination".to_owned(),
+                ));
+            };
+            let bits = (d(0)? as f32).to_bits();
+            let stored = if big_endian { bits.swap_bytes() } else { bits };
+            let addr = self.address(address)?;
+            return self.store(addr, 32, u128::from(stored));
+        }
+        let Some(Location::Register { slice }) = destination else {
+            return Err(Stop::Unmodeled(
+                "PowerPC float effect without register destination".to_owned(),
+            ));
+        };
+        let encoded: u64 = match op {
+            PowerFloatOp::WidenSingle => {
+                let f = f32::from_bits(
+                    raw.first()
+                        .copied()
+                        .ok_or_else(|| Stop::Unmodeled("missing operand".to_owned()))?
+                        as u32,
+                );
+                f64::from(f).to_bits()
+            }
+            PowerFloatOp::Negate => (raw[0] as u64) ^ (1u64 << 63),
+            PowerFloatOp::Abs => (raw[0] as u64) & !(1u64 << 63),
+            PowerFloatOp::NegateAbs => (raw[0] as u64) | (1u64 << 63),
+            PowerFloatOp::CopySign => {
+                ((raw[0] as u64) & (1u64 << 63)) | ((raw[1] as u64) & !(1u64 << 63))
+            }
+            PowerFloatOp::ToInt32 { signed, trunc } => {
+                let x = d(0)?;
+                let rounded = if trunc {
+                    x.trunc()
+                } else {
+                    x.round_ties_even()
+                };
+                if signed {
+                    let clamped = if rounded.is_nan() {
+                        i32::MIN
+                    } else if rounded >= f64::from(i32::MAX) {
+                        i32::MAX
+                    } else if rounded <= f64::from(i32::MIN) {
+                        i32::MIN
+                    } else {
+                        rounded as i32
+                    };
+                    u64::from(clamped as u32)
+                } else {
+                    let clamped = if rounded.is_nan() || rounded <= 0.0 {
+                        0u32
+                    } else if rounded >= f64::from(u32::MAX) {
+                        u32::MAX
+                    } else {
+                        rounded as u32
+                    };
+                    u64::from(clamped)
+                }
+            }
+            PowerFloatOp::ToInt64 { signed, trunc } => {
+                let x = d(0)?;
+                let rounded = if trunc {
+                    x.trunc()
+                } else {
+                    x.round_ties_even()
+                };
+                if signed {
+                    let clamped = if rounded.is_nan() {
+                        i64::MIN
+                    } else if rounded >= 9_223_372_036_854_775_808.0 {
+                        i64::MAX
+                    } else if rounded <= -9_223_372_036_854_775_808.0 {
+                        i64::MIN
+                    } else {
+                        rounded as i64
+                    };
+                    clamped as u64
+                } else if rounded.is_nan() || rounded <= 0.0 {
+                    0u64
+                } else if rounded >= 18_446_744_073_709_551_616.0 {
+                    u64::MAX
+                } else {
+                    rounded as u64
+                }
+            }
+            PowerFloatOp::FromInt64 { signed } => {
+                let v = raw[0] as u64;
+                let f = if signed { (v as i64) as f64 } else { v as f64 };
+                let f = if single { f64::from(f as f32) } else { f };
+                f.to_bits()
+            }
+            _ => {
+                let mut result = match op {
+                    PowerFloatOp::Add => d(0)? + d(1)?,
+                    PowerFloatOp::Subtract => d(0)? - d(1)?,
+                    PowerFloatOp::Multiply => d(0)? * d(1)?,
+                    PowerFloatOp::Divide => d(0)? / d(1)?,
+                    PowerFloatOp::FusedMultiplyAdd => d(0)?.mul_add(d(1)?, d(2)?),
+                    PowerFloatOp::FusedMultiplySubtract => d(0)?.mul_add(d(1)?, -d(2)?),
+                    PowerFloatOp::NegatedFusedMultiplyAdd => -(d(0)?.mul_add(d(1)?, d(2)?)),
+                    PowerFloatOp::NegatedFusedMultiplySubtract => -(d(0)?.mul_add(d(1)?, -d(2)?)),
+                    PowerFloatOp::SquareRoot => d(0)?.sqrt(),
+                    PowerFloatOp::ReciprocalEstimate => 1.0 / d(0)?,
+                    PowerFloatOp::ReciprocalSqrtEstimate => 1.0 / d(0)?.sqrt(),
+                    PowerFloatOp::Select => {
+                        if d(0)? >= 0.0 {
+                            d(1)?
+                        } else {
+                            d(2)?
+                        }
+                    }
+                    PowerFloatOp::RoundSingle => f64::from(d(0)? as f32),
+                    PowerFloatOp::RoundNearest => d(0)?.round(),
+                    PowerFloatOp::RoundZero => d(0)?.trunc(),
+                    PowerFloatOp::RoundPlusInf => d(0)?.ceil(),
+                    PowerFloatOp::RoundMinusInf => d(0)?.floor(),
+                    PowerFloatOp::WidenSingle
+                    | PowerFloatOp::NarrowSingleStore { .. }
+                    | PowerFloatOp::Negate
+                    | PowerFloatOp::Abs
+                    | PowerFloatOp::NegateAbs
+                    | PowerFloatOp::CopySign
+                    | PowerFloatOp::ToInt32 { .. }
+                    | PowerFloatOp::ToInt64 { .. }
+                    | PowerFloatOp::FromInt64 { .. }
+                    | PowerFloatOp::CompareUnordered
+                    | PowerFloatOp::CompareOrdered => unreachable!(),
+                };
+                if single {
+                    result = f64::from(result as f32);
+                }
+                result.to_bits()
+            }
+        };
+        self.write_slice(slice, u128::from(encoded));
+        Ok(())
     }
 
     fn finish_float(

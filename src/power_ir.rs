@@ -6,18 +6,18 @@
 //! write their condition-register field), condition-register logic and
 //! moves, special-register moves of LR, CTR and XER, loads and stores of
 //! general registers (with update forms, byte-reversed forms and load and
-//! store multiple) and 64-bit floating-point register moves, branches,
-//! calls and returns. Memory is little-endian in zword's IR: a big-endian
-//! access is a byte swap of the little-endian access, which keeps every
-//! consumer exact.
+//! store multiple), scalar IEEE-754 floating-point loads, stores, moves,
+//! arithmetic, conversions and comparisons, branches, calls and returns.
+//! Memory is little-endian in zword's IR: a big-endian access is a byte swap
+//! of the little-endian access, which keeps every consumer exact.
 //!
 //! Calls through `bl`, `bctrl` and `blrl` are summarized under the image's
 //! calling convention (an assumption about the callee, so `partial`).
 //! Division and the multiply-high word forms are `partial` (the
 //! architecture leaves some results undefined). Everything else
-//! (floating-point arithmetic, vector and VSX instructions, conditional
-//! returns, store-conditional, system calls, traps and other special
-//! registers) is an explicit opaque effect whose reason names the
+//! (floating-point record forms updating CR1, vector and VSX instructions,
+//! conditional returns, store-conditional, system calls, traps and other
+//! special registers) is an explicit opaque effect whose reason names the
 //! instruction.
 //!
 //! Conditional branches on a condition-register bit that a compare (or a
@@ -29,8 +29,8 @@
 use crate::analysis::{Block, InstructionRecord};
 use crate::ir::{
     BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
-    InstructionIr, LiftStatus, Location, MipsPredicate, RegisterSlice, SelectCondition, Value,
-    opaque,
+    InstructionIr, LiftStatus, Location, MipsPredicate, PowerFloatOp, RegisterSlice,
+    SelectCondition, Value, opaque,
 };
 use crate::power::{Insn, Op, Variant, decode::decode as decode_words, record_words};
 
@@ -581,6 +581,21 @@ impl Lifter {
                 Effect::Aarch64Divide { destination, .. } => {
                     written.push(destination.root.as_str())
                 }
+                Effect::PowerFloat {
+                    destination,
+                    cr_field,
+                    ..
+                } => {
+                    if let Some(Location::Register { slice }) = destination {
+                        written.push(slice.root.as_str());
+                    }
+                    if let Some(field) = cr_field {
+                        let base = 4 * usize::from(*field & 7);
+                        for bit in 0..4 {
+                            written.push(CR_BITS[base + bit]);
+                        }
+                    }
+                }
                 _ => everything = true,
             }
         }
@@ -693,7 +708,8 @@ impl Lifter {
             31 => return self.op31(word, instruction, compared),
             32..=45 | 58 | 62 => return self.memory_d(word, instruction),
             46 | 47 => return self.multiple(word),
-            50 | 51 | 54 | 55 => return self.float_memory(word, instruction),
+            48..=55 => return self.float_memory(word, instruction),
+            59 | 63 => return self.float_op(word, instruction),
             _ => {}
         }
         let _ = (r, m);
@@ -1225,13 +1241,28 @@ impl Lifter {
         exact(effects)
     }
 
-    /// 64-bit floating-point register loads and stores move raw bits.
+    /// D-form scalar floating-point loads and stores (`lfs*`, `lfd*`, `stfs*`, `stfd*`).
     fn float_memory(&self, word: u32, instruction: &Insn) -> Lifted {
         let (displacement, base) = mem(instruction)?;
         let fpr = reg(FPRS[usize::from(rt(word))], 0, 64);
         let address = self.address(base, displacement);
+        let big_endian = !self.variant.little_endian();
         let mut effects = match instruction.mnemonic {
+            "lfs" | "lfsu" => vec![Effect::PowerFloat {
+                op: PowerFloatOp::WidenSingle,
+                single: true,
+                operands: vec![self.load(address, 32, false)],
+                destination: Some(fpr),
+                cr_field: None,
+            }],
             "lfd" | "lfdu" => vec![write_loc(fpr, self.load(address, 64, false))],
+            "stfs" | "stfsu" => vec![Effect::PowerFloat {
+                op: PowerFloatOp::NarrowSingleStore { big_endian },
+                single: true,
+                operands: vec![read_loc(fpr)],
+                destination: Some(Location::Memory { address, bits: 32 }),
+                cr_field: None,
+            }],
             "stfd" | "stfdu" => vec![self.store(address, 64, read_loc(fpr), false)],
             _ => return None,
         };
@@ -1242,6 +1273,150 @@ impl Lifter {
             ));
         }
         exact(effects)
+    }
+
+    /// Scalar floating-point register arithmetic, moves, conversions and
+    /// comparisons (primary opcodes 59 and 63).
+    fn float_op(&self, word: u32, instruction: &Insn) -> Lifted {
+        let m = instruction.mnemonic;
+        if m == "fcmpu" || m == "fcmpo" {
+            let field = ((word >> 23) & 7) as u8;
+            let fa = read_loc(reg(FPRS[usize::from(ra(word))], 0, 64));
+            let fb = read_loc(reg(FPRS[usize::from(rb(word))], 0, 64));
+            let op = if m == "fcmpu" {
+                PowerFloatOp::CompareUnordered
+            } else {
+                PowerFloatOp::CompareOrdered
+            };
+            return exact(vec![Effect::PowerFloat {
+                op,
+                single: false,
+                operands: vec![fa, fb],
+                destination: None,
+                cr_field: Some(field),
+            }]);
+        }
+        // Record forms (Rc = 1) copy FPSCR exception summary into CR1; keep opaque.
+        if word & 1 != 0 {
+            return None;
+        }
+        let fd = reg(FPRS[usize::from(rt(word))], 0, 64);
+        let fa = read_loc(reg(FPRS[usize::from(ra(word))], 0, 64));
+        let fb = read_loc(reg(FPRS[usize::from(rb(word))], 0, 64));
+        let fc = read_loc(reg(FPRS[usize::from(((word >> 6) & 31) as u8)], 0, 64));
+        if m == "fmr" {
+            return exact(vec![write_loc(fd, fb)]);
+        }
+        let single = (word >> 26) == 59;
+        let (op, single, operands) = match m {
+            "fadd" | "fadds" => (PowerFloatOp::Add, single, vec![fa, fb]),
+            "fsub" | "fsubs" => (PowerFloatOp::Subtract, single, vec![fa, fb]),
+            "fmul" | "fmuls" => (PowerFloatOp::Multiply, single, vec![fa, fc]),
+            "fdiv" | "fdivs" => (PowerFloatOp::Divide, single, vec![fa, fb]),
+            "fmadd" | "fmadds" => (PowerFloatOp::FusedMultiplyAdd, single, vec![fa, fc, fb]),
+            "fmsub" | "fmsubs" => (
+                PowerFloatOp::FusedMultiplySubtract,
+                single,
+                vec![fa, fc, fb],
+            ),
+            "fnmadd" | "fnmadds" => (
+                PowerFloatOp::NegatedFusedMultiplyAdd,
+                single,
+                vec![fa, fc, fb],
+            ),
+            "fnmsub" | "fnmsubs" => (
+                PowerFloatOp::NegatedFusedMultiplySubtract,
+                single,
+                vec![fa, fc, fb],
+            ),
+            "fsqrt" | "fsqrts" => (PowerFloatOp::SquareRoot, single, vec![fb]),
+            "fre" | "fres" => (PowerFloatOp::ReciprocalEstimate, single, vec![fb]),
+            "frsqrte" | "frsqrtes" => (PowerFloatOp::ReciprocalSqrtEstimate, single, vec![fb]),
+            "fsel" => (PowerFloatOp::Select, false, vec![fa, fc, fb]),
+            "fneg" => (PowerFloatOp::Negate, false, vec![fb]),
+            "fabs" => (PowerFloatOp::Abs, false, vec![fb]),
+            "fnabs" => (PowerFloatOp::NegateAbs, false, vec![fb]),
+            "fcpsgn" => (PowerFloatOp::CopySign, false, vec![fa, fb]),
+            "frsp" => (PowerFloatOp::RoundSingle, true, vec![fb]),
+            "frin" => (PowerFloatOp::RoundNearest, false, vec![fb]),
+            "friz" => (PowerFloatOp::RoundZero, false, vec![fb]),
+            "frip" => (PowerFloatOp::RoundPlusInf, false, vec![fb]),
+            "frim" => (PowerFloatOp::RoundMinusInf, false, vec![fb]),
+            "fctiw" => (
+                PowerFloatOp::ToInt32 {
+                    signed: true,
+                    trunc: false,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctiwz" => (
+                PowerFloatOp::ToInt32 {
+                    signed: true,
+                    trunc: true,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctiwu" => (
+                PowerFloatOp::ToInt32 {
+                    signed: false,
+                    trunc: false,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctiwuz" => (
+                PowerFloatOp::ToInt32 {
+                    signed: false,
+                    trunc: true,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctid" => (
+                PowerFloatOp::ToInt64 {
+                    signed: true,
+                    trunc: false,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctidz" => (
+                PowerFloatOp::ToInt64 {
+                    signed: true,
+                    trunc: true,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctidu" => (
+                PowerFloatOp::ToInt64 {
+                    signed: false,
+                    trunc: false,
+                },
+                false,
+                vec![fb],
+            ),
+            "fctiduz" => (
+                PowerFloatOp::ToInt64 {
+                    signed: false,
+                    trunc: true,
+                },
+                false,
+                vec![fb],
+            ),
+            "fcfid" | "fcfids" => (PowerFloatOp::FromInt64 { signed: true }, single, vec![fb]),
+            "fcfidu" | "fcfidus" => (PowerFloatOp::FromInt64 { signed: false }, single, vec![fb]),
+            _ => return None,
+        };
+        exact(vec![Effect::PowerFloat {
+            op,
+            single,
+            operands,
+            destination: Some(fd),
+            cr_field: None,
+        }])
     }
 
     fn op31(&self, word: u32, instruction: &Insn, compared: &mut Option<(u8, Compared)>) -> Lifted {
@@ -1655,19 +1830,51 @@ impl Lifter {
             | "stdbrx" | "lwarx" | "ldarx" | "lbarx" | "lharx" => {
                 return self.memory_x(word, instruction);
             }
-            "lfdx" | "stfdx" | "lfdux" | "stfdux" => {
+            "lfsx" | "lfsux" | "stfsx" | "stfsux" | "lfdx" | "stfdx" | "lfdux" | "stfdux" => {
                 let fpr = reg(FPRS[usize::from(t)], 0, 64);
                 let address = self.indexed(a, b);
-                let mut effects = if m.starts_with('l') {
-                    vec![write_loc(fpr, self.load(address, 64, false))]
-                } else {
-                    vec![self.store(address, 64, read_loc(fpr), false)]
+                let big_endian = !self.variant.little_endian();
+                let mut effects = match m {
+                    "lfsx" | "lfsux" => vec![Effect::PowerFloat {
+                        op: PowerFloatOp::WidenSingle,
+                        single: true,
+                        operands: vec![self.load(address, 32, false)],
+                        destination: Some(fpr),
+                        cr_field: None,
+                    }],
+                    "stfsx" | "stfsux" => vec![Effect::PowerFloat {
+                        op: PowerFloatOp::NarrowSingleStore { big_endian },
+                        single: true,
+                        operands: vec![read_loc(fpr)],
+                        destination: Some(Location::Memory { address, bits: 32 }),
+                        cr_field: None,
+                    }],
+                    "lfdx" | "lfdux" => vec![write_loc(fpr, self.load(address, 64, false))],
+                    _ => vec![self.store(address, 64, read_loc(fpr), false)],
                 };
                 if m.ends_with("ux") {
                     effects
                         .push(self.write(a, self.bin(BinaryOp::Add, self.read(a), self.read(b))));
                 }
                 exact(effects)
+            }
+            "stfiwx" => {
+                let address = self.indexed(a, b);
+                exact(vec![self.store(
+                    address,
+                    32,
+                    read_loc(reg(FPRS[usize::from(t)], 0, 32)),
+                    false,
+                )])
+            }
+            "lfiwax" | "lfiwzx" => {
+                let fpr = reg(FPRS[usize::from(t)], 0, 64);
+                let address = self.indexed(a, b);
+                let signed = m == "lfiwax";
+                exact(vec![write_loc(
+                    fpr,
+                    extend(self.load(address, 32, false), 64, signed),
+                )])
             }
             "sync" | "lwsync" | "eieio" | "dcbt" | "dcbtst" | "dcbf" | "dcbst" | "icbi" => {
                 // Ordering and cache hints change no register or memory
@@ -2043,14 +2250,104 @@ mod tests {
             lifted[0].effects[0],
             Effect::RegisterReturn { .. }
         ));
-        // fadd f1, f1, f2 is named, not guessed.
-        let lifted = lift_words(Variant::Ppc64Le, &[(0xfc21_102a, "next")]);
+        // System call `sc` is named, not guessed.
+        let lifted = lift_words(Variant::Ppc64Le, &[(0x4400_0002, "next")]);
         assert_eq!(lifted[0].status, LiftStatus::Opaque);
         assert_eq!(
             lifted[0].effects,
             [Effect::Opaque {
-                reason: "PowerPC fadd is not modelled".into()
+                reason: "PowerPC sc is not modelled".into()
             }]
         );
+    }
+
+    #[test]
+    fn scalar_floating_point_arithmetic_memory_and_compares() {
+        // fadd f1, f1, f2 (0xfc21102a)
+        let lifted = lift_words(Variant::Ppc64Le, &[(0xfc21_102a, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[0].effects[0],
+            Effect::PowerFloat {
+                op: PowerFloatOp::Add,
+                single: false,
+                destination: Some(Location::Register { slice }),
+                ..
+            } if slice.root.as_str() == "ppc_f1"
+        ));
+
+        // fmuls f3, f1, f2 uses FRC (bits 21..25): 59<<26 | 3<<21 | 1<<16 | 2<<6 | 25<<1
+        let fmuls = (59 << 26) | (3 << 21) | (1 << 16) | (2 << 6) | (25 << 1);
+        let lifted = lift_words(Variant::Ppc32, &[(fmuls, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[0].effects[0],
+            Effect::PowerFloat {
+                op: PowerFloatOp::Multiply,
+                single: true,
+                operands,
+                ..
+            } if operands.len() == 2
+                && operands[0] == read_loc(reg("ppc_f1", 0, 64))
+                && operands[1] == read_loc(reg("ppc_f2", 0, 64))
+        ));
+
+        // fmr f4, f1 is a direct register write (copy-propagatable in SSA).
+        let fmr = (63 << 26) | (4 << 21) | (1 << 11) | (72 << 1);
+        let lifted = lift_words(Variant::Ppc32, &[(fmr, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert_eq!(
+            lifted[0].effects,
+            [write_loc(
+                reg("ppc_f4", 0, 64),
+                read_loc(reg("ppc_f1", 0, 64))
+            )]
+        );
+
+        // lfs f1, 0x10(r3) widens a big-endian 32-bit float into ppc_f1.
+        let lfs = (48 << 26) | (1 << 21) | (3 << 16) | 0x10;
+        let lifted = lift_words(Variant::Ppc32, &[(lfs, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[0].effects[0],
+            Effect::PowerFloat {
+                op: PowerFloatOp::WidenSingle,
+                single: true,
+                destination: Some(Location::Register { slice }),
+                ..
+            } if slice.root.as_str() == "ppc_f1"
+        ));
+
+        // stfs f1, 0x14(r3) narrows ppc_f1 to big-endian f32 in memory.
+        let stfs = (52 << 26) | (1 << 21) | (3 << 16) | 0x14;
+        let lifted = lift_words(Variant::Ppc32, &[(stfs, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[0].effects[0],
+            Effect::PowerFloat {
+                op: PowerFloatOp::NarrowSingleStore { big_endian: true },
+                single: true,
+                destination: Some(Location::Memory { bits: 32, .. }),
+                ..
+            }
+        ));
+
+        // fcmpu cr0, f1, f2 writes CR0 bits without destination.
+        let fcmpu = (63 << 26) | (1 << 16) | (2 << 11);
+        let lifted = lift_words(Variant::Ppc32, &[(fcmpu, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[0].effects[0],
+            Effect::PowerFloat {
+                op: PowerFloatOp::CompareUnordered,
+                destination: None,
+                cr_field: Some(0),
+                ..
+            }
+        ));
+
+        // Record form fadd. f1, f1, f2 stays honestly opaque (CR1 summary unmodelled).
+        let lifted = lift_words(Variant::Ppc32, &[(0xfc21_102b, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Opaque);
     }
 }

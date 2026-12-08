@@ -1204,6 +1204,54 @@ fn effect_access(
                 None => Writes::One(fpsr),
             };
         }
+        Effect::PowerFloat {
+            op,
+            operands,
+            destination,
+            cr_field,
+            ..
+        } => {
+            let valid = operands.len() == op.operand_count()
+                && if op.is_comparison() {
+                    destination.is_none() && cr_field.is_some_and(|field| field < 8)
+                } else if op.is_store() {
+                    cr_field.is_none()
+                        && matches!(destination, Some(Location::Memory { bits: 32, .. }))
+                } else {
+                    cr_field.is_none()
+                        && matches!(
+                            destination,
+                            Some(Location::Register { slice })
+                                if slice.low_bit == 0
+                                    && slice.bits == 64
+                                    && crate::power_ir::FPRS.contains(&slice.root.as_str())
+                        )
+                };
+            if !valid {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(operands, &mut access.reads, remaining_nodes)?;
+            if let Some(dest) = destination {
+                match dest {
+                    Location::Register { slice } => {
+                        access.writes = Writes::One(register(&slice.root));
+                    }
+                    Location::Memory { address, .. } => {
+                        address_reads(address, &mut access.reads);
+                        access.reads.insert(Variable::Memory);
+                        access.writes = Writes::One(Variable::Memory);
+                    }
+                }
+            } else if let Some(field) = cr_field {
+                let base = 4 * usize::from(*field);
+                access.writes = Writes::Many(Box::new([
+                    register(crate::power_ir::CR_BITS[base]),
+                    register(crate::power_ir::CR_BITS[base + 1]),
+                    register(crate::power_ir::CR_BITS[base + 2]),
+                    register(crate::power_ir::CR_BITS[base + 3]),
+                ]));
+            }
+        }
         Effect::Aarch64Bti { .. } => {
             if schema_version < AARCH64_SCALAR_FP_IR_SCHEMA_VERSION {
                 return Err(SsaIssue::SourceSchema);

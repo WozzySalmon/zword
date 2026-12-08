@@ -3171,6 +3171,88 @@ impl Printer<'_> {
             if self.source_operand(line, source, source_bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::PowerFloat {
+            op,
+            single,
+            operands,
+            destination,
+            ..
+        } = effect.as_ref()
+        {
+            let text = format!("__ppc_{}", op.mnemonic(*single));
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            let read_of = |root: &str| {
+                reads.iter().zip(args.iter()).find_map(|(&variable, &arg)| {
+                    match &function.vars.get(usize::from(variable))?.variable {
+                        Variable::Register { root: input } if input == root => Some(arg),
+                        _ => None,
+                    }
+                })
+            };
+            let emit_ea = |this: &mut Self, line: &mut Line, ea: &crate::ir::EffectiveAddress| {
+                let mut wrote = false;
+                if let Some(base) = &ea.base
+                    && let Some(arg) = read_of(&base.root)
+                {
+                    this.operand(line, arg, ADD + 1);
+                    wrote = true;
+                }
+                if let Some(index) = &ea.index
+                    && let Some(arg) = read_of(&index.root)
+                {
+                    if wrote {
+                        line.text.push_str(" + ");
+                    }
+                    this.operand(line, arg, ADD + 1);
+                    wrote = true;
+                }
+                if ea.displacement != 0 || !wrote {
+                    if wrote {
+                        if ea.displacement < 0 {
+                            let _ = write!(line.text, " - {:#x}", ea.displacement.unsigned_abs());
+                        } else {
+                            let _ = write!(line.text, " + {:#x}", ea.displacement);
+                        }
+                    } else if let Some(abs) = ea.absolute {
+                        let _ = write!(line.text, "{abs:#x}");
+                    } else {
+                        let _ = write!(line.text, "{:#x}", ea.displacement);
+                    }
+                }
+            };
+            let mut printed_any = false;
+            if let Some(Location::Memory { address, .. }) = destination {
+                emit_ea(self, line, address);
+                printed_any = true;
+            }
+            for operand in operands {
+                let inner = match operand {
+                    IrValue::ByteSwap { value, .. } => value.as_ref(),
+                    other => other,
+                };
+                if let IrValue::Read { location } = inner {
+                    match location.as_ref() {
+                        Location::Register { slice } => {
+                            if let Some(arg) = read_of(&slice.root) {
+                                if printed_any {
+                                    line.text.push_str(", ");
+                                }
+                                self.operand(line, arg, TERNARY + 1);
+                                printed_any = true;
+                            }
+                        }
+                        Location::Memory { address, .. } => {
+                            if printed_any {
+                                line.text.push_str(", ");
+                            }
+                            emit_ea(self, line, address);
+                            printed_any = true;
+                        }
+                    }
+                }
+            }
+            first = !printed_any;
         } else {
             let text = match effect.as_ref() {
                 Effect::Aarch64System {

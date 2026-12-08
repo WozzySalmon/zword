@@ -2117,6 +2117,206 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// A PowerPC scalar floating-point operation ([`Effect::PowerFloat`]), from
+/// the Power ISA Book I. Every FPR holds a 64-bit IEEE-754 double; when
+/// `single` is set, the operation rounds to single precision and widens back
+/// to double (or stores 32 bits for `stfs*`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerFloatOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    /// `operands[0] * operands[1] + operands[2]` (`fmadd[s]`: `fa * fc + fb`).
+    FusedMultiplyAdd,
+    /// `operands[0] * operands[1] - operands[2]` (`fmsub[s]`: `fa * fc - fb`).
+    FusedMultiplySubtract,
+    /// `-(operands[0] * operands[1] + operands[2])` (`fnmadd[s]`).
+    NegatedFusedMultiplyAdd,
+    /// `-(operands[0] * operands[1] - operands[2])` (`fnmsub[s]`).
+    NegatedFusedMultiplySubtract,
+    SquareRoot,
+    ReciprocalEstimate,
+    ReciprocalSqrtEstimate,
+    /// `operands[0] >= 0.0 ? operands[1] : operands[2]` (`fsel`: `fa >= 0 ? fc : fb`).
+    Select,
+    Negate,
+    Abs,
+    NegateAbs,
+    /// Copy magnitude of `operands[1]` with sign of `operands[0]` (`fcpsgn`).
+    CopySign,
+    /// Round double to single precision and widen back (`frsp`).
+    RoundSingle,
+    /// Convert a 32-bit single-precision load to f64 (`lfs*`).
+    WidenSingle,
+    /// Convert f64 to a 32-bit single-precision value and store to memory (`stfs*`).
+    NarrowSingleStore {
+        big_endian: bool,
+    },
+    RoundNearest,
+    RoundZero,
+    RoundPlusInf,
+    RoundMinusInf,
+    ToInt32 {
+        signed: bool,
+        trunc: bool,
+    },
+    ToInt64 {
+        signed: bool,
+        trunc: bool,
+    },
+    FromInt64 {
+        signed: bool,
+    },
+    CompareUnordered,
+    CompareOrdered,
+}
+
+impl PowerFloatOp {
+    pub(crate) fn operand_count(self) -> usize {
+        match self {
+            Self::FusedMultiplyAdd
+            | Self::FusedMultiplySubtract
+            | Self::NegatedFusedMultiplyAdd
+            | Self::NegatedFusedMultiplySubtract
+            | Self::Select => 3,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::CopySign
+            | Self::CompareUnordered
+            | Self::CompareOrdered => 2,
+            Self::SquareRoot
+            | Self::ReciprocalEstimate
+            | Self::ReciprocalSqrtEstimate
+            | Self::Negate
+            | Self::Abs
+            | Self::NegateAbs
+            | Self::RoundSingle
+            | Self::WidenSingle
+            | Self::NarrowSingleStore { .. }
+            | Self::RoundNearest
+            | Self::RoundZero
+            | Self::RoundPlusInf
+            | Self::RoundMinusInf
+            | Self::ToInt32 { .. }
+            | Self::ToInt64 { .. }
+            | Self::FromInt64 { .. } => 1,
+        }
+    }
+
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(self, Self::CompareUnordered | Self::CompareOrdered)
+    }
+
+    pub(crate) fn is_store(self) -> bool {
+        matches!(self, Self::NarrowSingleStore { .. })
+    }
+
+    pub(crate) fn mnemonic(self, single: bool) -> &'static str {
+        match (self, single) {
+            (Self::Add, false) => "fadd",
+            (Self::Add, true) => "fadds",
+            (Self::Subtract, false) => "fsub",
+            (Self::Subtract, true) => "fsubs",
+            (Self::Multiply, false) => "fmul",
+            (Self::Multiply, true) => "fmuls",
+            (Self::Divide, false) => "fdiv",
+            (Self::Divide, true) => "fdivs",
+            (Self::FusedMultiplyAdd, false) => "fmadd",
+            (Self::FusedMultiplyAdd, true) => "fmadds",
+            (Self::FusedMultiplySubtract, false) => "fmsub",
+            (Self::FusedMultiplySubtract, true) => "fmsubs",
+            (Self::NegatedFusedMultiplyAdd, false) => "fnmadd",
+            (Self::NegatedFusedMultiplyAdd, true) => "fnmadds",
+            (Self::NegatedFusedMultiplySubtract, false) => "fnmsub",
+            (Self::NegatedFusedMultiplySubtract, true) => "fnmsubs",
+            (Self::SquareRoot, false) => "fsqrt",
+            (Self::SquareRoot, true) => "fsqrts",
+            (Self::ReciprocalEstimate, false) => "fre",
+            (Self::ReciprocalEstimate, true) => "fres",
+            (Self::ReciprocalSqrtEstimate, false) => "frsqrte",
+            (Self::ReciprocalSqrtEstimate, true) => "frsqrtes",
+            (Self::Select, _) => "fsel",
+            (Self::Negate, _) => "fneg",
+            (Self::Abs, _) => "fabs",
+            (Self::NegateAbs, _) => "fnabs",
+            (Self::CopySign, _) => "fcpsgn",
+            (Self::RoundSingle, _) => "frsp",
+            (Self::WidenSingle, _) => "lfs",
+            (Self::NarrowSingleStore { .. }, _) => "stfs",
+            (Self::RoundNearest, _) => "frin",
+            (Self::RoundZero, _) => "friz",
+            (Self::RoundPlusInf, _) => "frip",
+            (Self::RoundMinusInf, _) => "frim",
+            (
+                Self::ToInt32 {
+                    signed: true,
+                    trunc: false,
+                },
+                _,
+            ) => "fctiw",
+            (
+                Self::ToInt32 {
+                    signed: true,
+                    trunc: true,
+                },
+                _,
+            ) => "fctiwz",
+            (
+                Self::ToInt32 {
+                    signed: false,
+                    trunc: false,
+                },
+                _,
+            ) => "fctiwu",
+            (
+                Self::ToInt32 {
+                    signed: false,
+                    trunc: true,
+                },
+                _,
+            ) => "fctiwuz",
+            (
+                Self::ToInt64 {
+                    signed: true,
+                    trunc: false,
+                },
+                _,
+            ) => "fctid",
+            (
+                Self::ToInt64 {
+                    signed: true,
+                    trunc: true,
+                },
+                _,
+            ) => "fctidz",
+            (
+                Self::ToInt64 {
+                    signed: false,
+                    trunc: false,
+                },
+                _,
+            ) => "fctidu",
+            (
+                Self::ToInt64 {
+                    signed: false,
+                    trunc: true,
+                },
+                _,
+            ) => "fctiduz",
+            (Self::FromInt64 { signed: true }, false) => "fcfid",
+            (Self::FromInt64 { signed: true }, true) => "fcfids",
+            (Self::FromInt64 { signed: false }, false) => "fcfidu",
+            (Self::FromInt64 { signed: false }, true) => "fcfidus",
+            (Self::CompareUnordered, _) => "fcmpu",
+            (Self::CompareOrdered, _) => "fcmpo",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Aarch64BtiTarget {
@@ -2304,6 +2504,17 @@ pub enum Effect {
         floating_bits: u16,
         integer_bits: u16,
         fractional_bits: u8,
+    },
+    /// PowerPC scalar IEEE-754 floating-point operation on the successful
+    /// execution path. Register destinations write a 64-bit FPR (`ppc_f0..31`),
+    /// `NarrowSingleStore` writes 4 bytes to memory (`Location::Memory`), and
+    /// comparisons write the four condition-register bits of `cr_field`.
+    PowerFloat {
+        op: PowerFloatOp,
+        single: bool,
+        operands: Vec<Value>,
+        destination: Option<Location>,
+        cr_field: Option<u8>,
     },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.
