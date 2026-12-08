@@ -393,6 +393,7 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
             Some(CallConvention::Aapcs64)
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
+        (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(CallConvention::Ppc32Sysv),
         ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
             .map(crate::power_ir::convention)
             .or_else(|| {

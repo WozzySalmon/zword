@@ -15,6 +15,7 @@ use crate::apfs::{self, ApfsFileReport, ApfsReport, ApfsStatus};
 use crate::clr::{self, ClrControlFlowPage, ClrInstructionPage, ClrMethodPage};
 use crate::dex::{self, DexInspection, DexIssue, DexStatus};
 use crate::dmg::{self, DmgInspection};
+use crate::dol;
 use crate::dyld_cache::{self, DyldCacheInspection};
 use crate::dyld_view::{self, DyldView};
 use crate::fileset_view::{self, FilesetView};
@@ -55,6 +56,8 @@ pub enum ArtifactKind {
     Elf,
     Pe,
     PsxExe,
+    /// A GameCube or Wii `.dol` PowerPC executable.
+    Dol,
     PsTim,
     PsVag,
     Xbe,
@@ -746,6 +749,13 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
         crate::coff_obj::probe(&head[..read], length).is_some()
     } {
         ArtifactKind::CoffObject
+    } else if length >= dol::HEADER_SIZE as u64 && {
+        let mut head = [0_u8; dol::HEADER_SIZE];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut head)?;
+        dol::probe(&head, length).is_some()
+    } {
+        ArtifactKind::Dol
     } else {
         return detect_disc(file, length);
     };
@@ -957,7 +967,11 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                 }
             }
         }
-        ArtifactKind::Elf | ArtifactKind::Pe | ArtifactKind::MachO | ArtifactKind::PsxExe
+        ArtifactKind::Elf
+        | ArtifactKind::Pe
+        | ArtifactKind::MachO
+        | ArtifactKind::PsxExe
+        | ArtifactKind::Dol
             if fat.is_none() && image_status.is_none() =>
         {
             match Image::open(path) {
@@ -987,9 +1001,18 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                         Some(psx::ParseError::Unsupported(_)) => {
                             ImageUnavailable::unsupported(error.to_string())
                         }
-                        None => ImageUnavailable::unsupported(format!(
-                            "native image headers could not be parsed: {error:#}"
-                        )),
+                        None => match error.downcast_ref::<dol::ParseError>() {
+                            Some(dol::ParseError::Malformed(_)) => ImageUnavailable {
+                                status: "malformed",
+                                reason: error.to_string(),
+                            },
+                            Some(dol::ParseError::Unsupported(_)) => {
+                                ImageUnavailable::unsupported(error.to_string())
+                            }
+                            None => ImageUnavailable::unsupported(format!(
+                                "native image headers could not be parsed: {error:#}"
+                            )),
+                        },
                     });
                     None
                 }
@@ -3602,6 +3625,92 @@ mod tests {
             let truncated = inspect(&path, 16)?;
             assert_eq!(truncated.kind, ArtifactKind::PsxExe);
             assert_eq!(truncated.image_status.unwrap().status, "malformed");
+            Ok(())
+        })();
+        fs::remove_dir_all(directory)?;
+        result
+    }
+
+    #[test]
+    fn dol_detects_maps_sections_and_decompiles_ppc32_entry() -> Result<()> {
+        let directory = temporary_path(&std::env::temp_dir());
+        fs::create_dir(&directory)?;
+        let result = (|| -> Result<()> {
+            let path = directory.join("without-a-dol-extension");
+            let mut bytes = vec![0_u8; dol::HEADER_SIZE + 0x20];
+            let put = |buf: &mut [u8], at: usize, value: u32| {
+                buf[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            };
+            // .text0: file 0x100, VA 0x80003100, size 0x10
+            put(&mut bytes, 0x00, 0x100);
+            put(&mut bytes, 0x48, 0x8000_3100);
+            put(&mut bytes, 0x90, 0x10);
+            // .data0: file 0x110, VA 0x80003200, size 0x10
+            put(&mut bytes, 0x1c, 0x110);
+            put(&mut bytes, 0x64, 0x8000_3200);
+            put(&mut bytes, 0xac, 0x10);
+            // .bss: VA 0x80003300, size 0x40
+            put(&mut bytes, 0xd8, 0x8000_3300);
+            put(&mut bytes, 0xdc, 0x40);
+            // entry: 0x80003100
+            put(&mut bytes, 0xe0, 0x8000_3100);
+            // addi r3, r3, 1; blr
+            put(&mut bytes, 0x100, 0x3863_0001);
+            put(&mut bytes, 0x104, 0x4e80_0020);
+            put(&mut bytes, 0x110, 0x1234_5678);
+
+            fs::write(&path, &bytes)?;
+            let inspected = inspect(&path, 16)?;
+            assert_eq!(inspected.kind, ArtifactKind::Dol);
+            assert!(inspected.image_status.is_none());
+            let info = inspected.image.unwrap();
+            assert_eq!(info.format, dol::FORMAT);
+            assert_eq!(info.architecture, dol::ARCHITECTURE);
+            assert_eq!(info.entry, Some(0x8000_3100));
+            assert_eq!(info.segments.len(), 3);
+            assert_eq!(info.segments[0].name.as_deref(), Some(".text0"));
+            assert!(info.segments[0].executable);
+            assert_eq!(info.segments[1].name.as_deref(), Some(".data0"));
+            assert!(!info.segments[1].executable);
+            assert_eq!(info.segments[2].name.as_deref(), Some(".bss"));
+            assert_eq!(info.segments[2].file_size, 0);
+            assert_eq!(info.segments[2].memory_size, 0x40);
+
+            let image = Image::open(&path)?;
+            let mapped = image.read_mapped_bytes(0x8000_3100, 8)?;
+            assert_eq!(mapped.file_offset, 0x100);
+            assert!(image.is_executable_address(0x8000_3100));
+            assert!(!image.is_executable_address(0x8000_3200));
+
+            let graph = crate::analysis::analyze_function(
+                &image,
+                0x8000_3100,
+                crate::analysis::Limits {
+                    max_instructions: 64,
+                    max_blocks: 16,
+                },
+            )?;
+            let output = crate::decompile::pipeline::run(
+                &graph,
+                &crate::decompile::pipeline::Context::current(),
+            );
+            assert_eq!(graph.format, dol::FORMAT);
+            assert_eq!(graph.architecture, dol::ARCHITECTURE);
+            assert_eq!(
+                crate::decompile::abi::AbiId::default_for(&graph.format, &graph.architecture),
+                Some(crate::decompile::abi::AbiId::Ppc32Sysv)
+            );
+            assert_eq!(
+                crate::decompile::calls::convention_for_image(&graph.format, &graph.architecture),
+                Some(crate::ir::CallConvention::Ppc32Sysv)
+            );
+            let text = output.decompilation.text();
+            assert!(text.contains("uint32_t"), "unexpected return type:\n{text}");
+            assert!(text.contains("return"), "unexpected decompilation:\n{text}");
+            assert!(
+                !text.contains("__opaque"),
+                "unexpected opaque in decompilation:\n{text}"
+            );
             Ok(())
         })();
         fs::remove_dir_all(directory)?;

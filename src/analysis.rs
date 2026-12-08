@@ -247,9 +247,10 @@ impl InstructionSet {
             {
                 crate::riscv::Xlen::for_architecture(architecture).map(Self::Riscv)
             }
-            crate::power::PPC32_ARCHITECTURE
-            | crate::power::PPC64_ARCHITECTURE
-            | crate::power::PPC64LE_ARCHITECTURE
+            crate::power::PPC32_ARCHITECTURE if matches!(format, "elf" | crate::dol::FORMAT) => {
+                Some(Self::Power(crate::power::Variant::Ppc32))
+            }
+            crate::power::PPC64_ARCHITECTURE | crate::power::PPC64LE_ARCHITECTURE
                 if format == "elf" =>
             {
                 crate::power::Variant::for_architecture(architecture).map(Self::Power)

@@ -26,6 +26,7 @@ use crate::{
     arm32::{ArmLocation, ArmMode},
     artifact::{self, FatSlice},
     cell_decode::CellIsa,
+    dol,
     dyld_cache::{self, DyldCacheBacking, DyldCacheStatus},
     dyld_sparse::SparseSource,
     go_pclntab,
@@ -485,6 +486,49 @@ enum RuntimeUnwindRead {
     VerifiedPeOwners,
 }
 
+pub(crate) fn dol_image_info(header: &dol::Header) -> ImageInfo {
+    let mut segments = Vec::with_capacity(header.sections.len() + usize::from(header.bss_size > 0));
+    for section in &header.sections {
+        let name = if section.executable {
+            format!(".text{}", section.index)
+        } else {
+            format!(".data{}", section.index)
+        };
+        segments.push(Segment {
+            name: Some(name),
+            address: section.address,
+            memory_size: section.size,
+            file_offset: section.file_offset,
+            file_size: section.size,
+            readable: true,
+            writable: !section.executable,
+            executable: section.executable,
+        });
+    }
+    if header.bss_size > 0 {
+        segments.push(Segment {
+            name: Some(".bss".to_owned()),
+            address: header.bss_address,
+            memory_size: header.bss_size,
+            file_offset: 0,
+            file_size: 0,
+            readable: true,
+            writable: true,
+            executable: false,
+        });
+    }
+    ImageInfo {
+        format: dol::FORMAT.to_owned(),
+        architecture: dol::ARCHITECTURE.to_owned(),
+        entry: Some(header.entry),
+        segments,
+        cli_directory: None,
+        encryption: None,
+        architecture_variant: None,
+        armv7_macho_entry: None,
+    }
+}
+
 pub(crate) fn xbe_image_info(header: &xbe::XbeInfo) -> ImageInfo {
     let header_segment = Segment {
         name: Some("XBE headers".to_owned()),
@@ -612,6 +656,26 @@ impl Image {
         } else {
             coff_object_kind(&mut source)?
         };
+        let dol_header = if &magic == b"\x7fELF"
+            || psx_exe
+            || &magic == xbe::MAGIC
+            || coff_object.is_some()
+            || magic.starts_with(b"MZ")
+            || matches!(
+                &magic,
+                b"\xfe\xed\xfa\xce"
+                    | b"\xce\xfa\xed\xfe"
+                    | b"\xfe\xed\xfa\xcf"
+                    | b"\xcf\xfa\xed\xfe"
+                    | b"\xca\xfe\xba\xbe"
+                    | b"\xbe\xba\xfe\xca"
+                    | b"\xca\xfe\xba\xbf"
+                    | b"\xbf\xba\xfe\xca"
+            ) {
+            None
+        } else {
+            dol_header_probe(&mut source)?
+        };
         let (info, elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
             let (info, elf_metadata) = parse_elf(&mut source)?;
             if info.architecture == crate::mips::R5900_ARCHITECTURE
@@ -693,6 +757,17 @@ impl Image {
                 armv7_macho_entry: None,
             };
             (info, ElfMetadata::default(), BTreeSet::new())
+        } else if let Some(header) = dol_header {
+            open_warnings.push(
+                "the DOL header declares code, data, and BSS sections and an entry point without \
+                 function symbols"
+                    .to_owned(),
+            );
+            (
+                dol_image_info(&header),
+                ElfMetadata::default(),
+                BTreeSet::new(),
+            )
         } else {
             let (info, high_vm_segments, symbols_hidden) =
                 parse_object(&source, &mut open_warnings)?;
@@ -7805,6 +7880,18 @@ fn coff_object_kind(source: &mut ImageInput) -> Result<Option<crate::coff_obj::C
     Ok(crate::coff_obj::probe(&head[..read], length))
 }
 
+/// Structurally probe a GameCube/Wii `.dol` executable header.
+fn dol_header_probe(source: &mut ImageInput) -> Result<Option<dol::Header>> {
+    let length = source.len()?;
+    if length < dol::HEADER_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut head = [0u8; dol::HEADER_SIZE];
+    source.seek(SeekFrom::Start(0))?;
+    source.read_exact(&mut head)?;
+    Ok(dol::probe(&head, length))
+}
+
 /// The open warning of a relocatable ELF object read as it is stored.
 fn raw_relocatable_warning(source: &mut ImageInput) -> Result<Option<String>> {
     let mut head = [0u8; 20];
@@ -7868,6 +7955,10 @@ pub fn unsupported_native_layout(error: &anyhow::Error) -> bool {
         || matches!(
             error.downcast_ref::<xbe::ParseError>(),
             Some(xbe::ParseError::Unsupported(_))
+        )
+        || matches!(
+            error.downcast_ref::<dol::ParseError>(),
+            Some(dol::ParseError::Unsupported(_))
         )
 }
 

@@ -100,6 +100,7 @@ pub mod img4_decode;
 pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
+mod dol;
 pub mod firmware_base;
 pub mod iboot;
 pub mod iboot_symbols;
