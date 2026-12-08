@@ -2905,6 +2905,25 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             });
             writes.push(register("mxcsr_status"));
         }
+        Effect::R5900Unaligned {
+            op,
+            address,
+            register: gpr,
+        } => {
+            if *gpr >= 32 || address.address_bits != 32 || address.segment.is_some() {
+                return Err(Stop::Malformed);
+            }
+            address_reads(address, &mut reads);
+            reads.insert(Variable::Memory);
+            if *gpr != 0 {
+                reads.insert(register(&r5900_gpr_slice(*gpr, 128).root));
+            }
+            if op.is_store() {
+                writes.push(Variable::Memory);
+            } else if *gpr != 0 {
+                writes.push(register(&r5900_gpr_slice(*gpr, 128).root));
+            }
+        }
         Effect::X86WideMultiply {
             multiplier, bits, ..
         } => {

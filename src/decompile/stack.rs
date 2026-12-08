@@ -127,6 +127,11 @@ impl<'a> Resolver<'a> {
                     &mut accesses,
                 );
             }
+            Effect::R5900Unaligned { op, address, .. } => {
+                let bits = if op.is_64() { 64 } else { 32 };
+                let kind = if op.is_store() { Write } else { Read };
+                self.observe(address, binding, bits, kind, 1, &mut accesses);
+            }
             Effect::StoreWords32 { address, values } => {
                 for value in values {
                     self.observe_value(value, binding, &mut accesses);

@@ -447,6 +447,28 @@ struct Printer<'a> {
     pointer_ok: Option<ValueId>,
     /// The propagated-types layer (`PassSet::PROPAGATED_TYPES`).
     propagated_types: bool,
+    /// True for an R5900 function that never observes bits 64..128 of any
+    /// 128-bit GPR, so 64-into-128 low-half inserts print as their 64-bit value.
+    r5900_scalar_only: bool,
+}
+
+fn is_r5900_scalar_only(function: &Function) -> bool {
+    let has_r5900 = function.vars.iter().any(|var| {
+        matches!(
+            &var.variable,
+            crate::ssa::Variable::Register { root } if root.starts_with("r5900_r")
+        )
+    });
+    if !has_r5900 {
+        return false;
+    }
+    !function.values.iter().any(|value| match &value.op {
+        Op::Store { v, .. } => function.value(*v).bits > 64,
+        Op::Extract { lo, .. } => u16::from(*lo) + value.bits > 64,
+        Op::Insert { lo, .. } => *lo > 0,
+        Op::Load { .. } | Op::Bin(..) | Op::Ext { .. } => value.bits > 64,
+        _ => false,
+    })
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -1837,6 +1859,9 @@ impl Printer<'_> {
                     if parens {
                         line.text.push(')');
                     }
+                } else if self.r5900_scalar_only && bits == 128 && width == 64 && *lo == 0 {
+                    self.cite(line, id);
+                    self.operand(line, *v, min);
                 } else {
                     let name = format!("__insert{width}_into{bits}_at{lo}");
                     self.call_like(line, id, &name, &[*into, *v]);
@@ -2696,6 +2721,44 @@ impl Printer<'_> {
             if self.source_operand(line, source, source_bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::R5900Unaligned {
+            op,
+            address,
+            register,
+        } = effect.as_ref()
+        {
+            let text = format!("__r5900_{}", op.name());
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            let read_of = |root: &str| {
+                reads
+                    .iter()
+                    .zip(args.iter())
+                    .find_map(|(&var, &arg)| (function.var_name(var) == root).then_some(arg))
+            };
+            if let Some(absolute) = address.absolute {
+                let _ = write!(line.text, "{absolute:#x}");
+            } else if let Some(base) = &address.base
+                && let Some(arg) = read_of(&base.root)
+            {
+                self.operand(line, arg, TERNARY + 1);
+                if address.displacement > 0 {
+                    let _ = write!(line.text, " + {:#x}", address.displacement);
+                } else if address.displacement < 0 {
+                    let _ = write!(line.text, " - {:#x}", address.displacement.unsigned_abs());
+                }
+            } else {
+                line.text.push_str("__invalid_intrinsic()");
+            }
+            line.text.push_str(", ");
+            if *register == 0 {
+                line.text.push('0');
+            } else if let Some(arg) = read_of(&format!("r5900_r{register}")) {
+                self.operand(line, arg, TERNARY + 1);
+            } else {
+                line.text.push_str("__invalid_intrinsic()");
+            }
+            first = false;
         } else {
             let text = match effect.as_ref() {
                 Effect::Aarch64System {
@@ -5829,6 +5892,7 @@ fn emit_with(
             arrays_used: vec![false; decls.global_arrays.len()],
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+            r5900_scalar_only: is_r5900_scalar_only(function),
         };
         printer.number_all(&tree.nodes);
         printer.header();
