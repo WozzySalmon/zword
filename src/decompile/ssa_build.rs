@@ -3076,6 +3076,46 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             writes.push(register("fpsr"));
         }
+        Effect::PowerFloat {
+            op,
+            operands,
+            destination,
+            cr_field,
+            ..
+        } => {
+            let valid = operands.len() == op.operand_count()
+                && if op.is_comparison() {
+                    destination.is_none() && cr_field.is_some_and(|field| field < 8)
+                } else if op.is_store() {
+                    cr_field.is_none()
+                        && matches!(destination, Some(Location::Memory { bits: 32, .. }))
+                } else {
+                    cr_field.is_none()
+                        && matches!(
+                            destination,
+                            Some(Location::Register { slice })
+                                if slice.low_bit == 0
+                                    && slice.bits == 64
+                                    && crate::power_ir::FPRS.contains(&slice.root.as_str())
+                        )
+                };
+            if !valid {
+                return Err(Stop::Malformed);
+            }
+            value_reads(operands, &mut reads)?;
+            if let Some(dest) = destination {
+                let output = location_variable(dest, &mut reads);
+                if matches!(dest, Location::Memory { .. }) {
+                    reads.insert(Variable::Memory);
+                }
+                writes.push(output);
+            } else if let Some(field) = cr_field {
+                let base = 4 * usize::from(*field);
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[base + bit]));
+                }
+            }
+        }
         Effect::X86FlagUpdate { flag, .. } => {
             let variable = match flag {
                 X86Flag::Carry => Variable::Flags,

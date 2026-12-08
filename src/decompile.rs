@@ -1046,6 +1046,42 @@ fn render_instructions(
                         }
                     }
                 }
+                Effect::PowerFloat {
+                    op,
+                    single,
+                    operands,
+                    destination,
+                    ..
+                } => {
+                    let args: Vec<_> = operands
+                        .iter()
+                        .map(|operand| expression.value(operand))
+                        .collect();
+                    let name = format!("ppc_{}", op.mnemonic(*single));
+                    match destination {
+                        Some(Location::Memory { address, .. }) => {
+                            let memory = expression.read(&Variable::Memory);
+                            let addr = expression.address(address);
+                            assignment(
+                                binding,
+                                format!("{name}({memory}, {addr}, {})", args.join(", ")),
+                            )
+                        }
+                        _ => {
+                            let rhs = format!("{name}({})", args.join(", "));
+                            match binding.writes.as_slice() {
+                                [single_write] => format!("d{single_write} = {rhs};"),
+                                [lt, gt, eq, so] if op.is_comparison() => {
+                                    format!("(d{lt}, d{gt}, d{eq}, d{so}) = {rhs};")
+                                }
+                                _ => {
+                                    expression.missing_outputs = true;
+                                    "unknown_effects();".to_owned()
+                                }
+                            }
+                        }
+                    }
+                }
                 Effect::Aarch64Bti { target } => match target {
                     Aarch64BtiTarget::None => "a64_bti();",
                     Aarch64BtiTarget::Call => "a64_bti_c();",
