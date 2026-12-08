@@ -244,6 +244,11 @@ impl ClassModel {
         self.by_name.get(name).copied()
     }
 
+    /// Width in bytes of a vtable slot / pointer for this model's architecture.
+    pub fn pointer_bytes(&self) -> u64 {
+        if self.architecture == "i386" { 4 } else { 8 }
+    }
+
     /// The class of a vtable or type descriptor at `address`, or the class
     /// whose vtables contain `address`.
     pub fn class_at(&self, address: u64) -> Option<usize> {
@@ -258,7 +263,7 @@ impl ClassModel {
         let vtable = &self.vtables[table];
         let end = vtable
             .address
-            .saturating_add(8 * vtable.slots.len().max(1) as u64);
+            .saturating_add(self.pointer_bytes() * vtable.slots.len().max(1) as u64);
         (address < end).then_some(vtable.class).flatten()
     }
 
@@ -392,11 +397,18 @@ pub(crate) struct Data {
     fixups: Option<Arc<crate::macho_fixups::FixupTable>>,
     /// Executable ranges, ascending and merged.
     code: Vec<(u64, u64)>,
+    /// Pointer width in bytes (4 for i386, 8 for 64-bit targets).
+    pub(crate) pointer_bytes: u64,
     pub complete: bool,
 }
 
 impl Data {
     fn read(image: &Image) -> Self {
+        let pointer_bytes = if image.info.architecture == "i386" {
+            4
+        } else {
+            8
+        };
         let mut code: Vec<(u64, u64)> = image
             .info
             .segments
@@ -424,6 +436,7 @@ impl Data {
             defined: HashMap::new(),
             fixups: None,
             code: merged,
+            pointer_bytes,
             complete: true,
         };
         let mut read = 0usize;
@@ -529,6 +542,14 @@ impl Data {
         Some(u64::from_le_bytes(self.bytes(address, 8)?.try_into().ok()?))
     }
 
+    pub(crate) fn raw_pointer(&self, address: u64) -> Option<u64> {
+        if self.pointer_bytes == 4 {
+            self.u32(address).map(u64::from)
+        } else {
+            self.raw64(address)
+        }
+    }
+
     pub(crate) fn u32(&self, address: u64) -> Option<u32> {
         Some(u32::from_le_bytes(self.bytes(address, 4)?.try_into().ok()?))
     }
@@ -582,7 +603,7 @@ impl Data {
                 _ => None,
             };
         }
-        self.raw64(address)
+        self.raw_pointer(address)
     }
 
     pub(crate) fn is_code(&self, address: u64) -> bool {
@@ -619,12 +640,13 @@ impl Data {
         String::from_utf8(read.bytes[..end].to_vec()).ok()
     }
 
-    /// Every 8-byte aligned word address of the data, with its block.
+    /// Every pointer-aligned word address of the data, with its block.
     pub(crate) fn words(&self) -> impl Iterator<Item = u64> + '_ {
-        self.blocks.iter().flat_map(|(start, bytes)| {
-            let first = start.next_multiple_of(8);
+        let step = self.pointer_bytes;
+        self.blocks.iter().flat_map(move |(start, bytes)| {
+            let first = start.next_multiple_of(step);
             let end = start + bytes.len() as u64;
-            (first..end.saturating_sub(7)).step_by(8)
+            (first..end.saturating_sub(step - 1)).step_by(step as usize)
         })
     }
 }
@@ -804,11 +826,11 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     let mut model = ClassModel::empty(image);
     let supported = matches!(
         (image.info.format.as_str(), image.info.architecture.as_str()),
-        ("pe" | "elf" | "macho", "x86_64") | ("elf" | "macho", "aarch64")
+        ("pe" | "elf" | "macho", "x86_64") | ("elf" | "macho", "aarch64") | ("pe", "i386")
     );
     if !supported {
         model.unsupported = Some(format!(
-            "C++ RTTI is read from 64-bit PE x86-64, ELF and Mach-O (x86-64, AArch64) images; \
+            "C++ RTTI is read from PE (x86-64, i386), ELF and Mach-O (x86-64, AArch64) images; \
              this is {} {}",
             image.info.format, image.info.architecture
         ));
@@ -828,10 +850,12 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     }
     if image.info.format == "pe" {
         let base = image.pe_discovery_exports(1).ok().map(|(base, _)| base);
-        if let Some(base) = base {
+        if data.pointer_bytes == 4 {
+            msvc::read(image, &data, base.unwrap_or(0), &mut model);
+        } else if let Some(base) = base {
             msvc::read(image, &data, base, &mut model);
         }
-        if model.classes.is_empty() {
+        if model.classes.is_empty() && data.pointer_bytes == 8 {
             itanium::mingw_pseudo_relocations(&mut data, &symbols, base.unwrap_or(0));
             model.vtables.clear();
             itanium::read(image, &data, &symbols, &mut model);
@@ -892,7 +916,8 @@ fn stores(
         }
         // A table without RTTI: at least two code pointers, not preceded
         // by a locator or typeinfo word of a table already known.
-        if row.target % 8 != 0
+        let word = data.pointer_bytes;
+        if !row.target.is_multiple_of(word)
             || model.vtables.len() >= MAX_VTABLES
             || !stored_after(image, row.source, row.size)
         {
@@ -902,7 +927,7 @@ fn stores(
         let mut slots = Vec::new();
         let mut end = "non_code_word";
         for slot in 0..MAX_SLOTS as u64 {
-            let at = row.target + 8 * slot;
+            let at = row.target + word * slot;
             if slot > 0 && (model.by_address.contains_key(&at) || referenced.contains(&at)) {
                 end = "next_table";
                 break;
@@ -916,7 +941,7 @@ fn stores(
             continue;
         }
         // Part of a table group RTTI already explains (its header words).
-        let span = row.target..row.target + 8 * slots.len() as u64 + 32;
+        let span = row.target..row.target + word * slots.len() as u64 + 4 * word;
         if model.by_address.range(span).next().is_some() {
             continue;
         }
@@ -1012,6 +1037,29 @@ fn stored_after(image: &Image, source: u64, size: u8) -> bool {
                 }
                 _ => false,
             }
+        }
+        "i386" => {
+            let Ok(bytes) = image.read_code(source, 16) else {
+                return false;
+            };
+            // Direct store of an immediate address: `mov dword ptr [m], imm32` (C7 /0).
+            if bytes.len() >= 6
+                && bytes[0] == 0xc7
+                && (bytes[1] >> 3) & 7 == 0
+                && bytes[1] >> 6 != 3
+            {
+                return true;
+            }
+            // Load of an immediate address `mov reg, imm32` (B8..=BF) followed by
+            // `mov [m], reg` (89 /r).
+            if bytes.len() >= 7 && (0xb8..=0xbf).contains(&bytes[0]) {
+                let register = bytes[0] - 0xb8;
+                let next = usize::from(size).max(5);
+                if let (Some(&0x89), Some(&modrm)) = (bytes.get(next), bytes.get(next + 1)) {
+                    return modrm >> 6 != 3 && ((modrm >> 3) & 7) == register;
+                }
+            }
+            false
         }
         "aarch64" => {
             let Ok(bytes) = image.read_code(source, 20) else {

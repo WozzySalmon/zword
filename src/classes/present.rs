@@ -172,7 +172,7 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         "site": hex(call.site),
         "class": class,
         "slot": call.slot,
-        "vtable_offset": hex(8 * call.slot as u64),
+        "vtable_offset": hex(model.pointer_bytes() * call.slot as u64),
         "name": name,
         "basis": call.basis.name(),
         "dynamic": call.basis.dynamic(),
@@ -1599,7 +1599,14 @@ fn virtual_layer(
                 continue;
             };
             let name = &call.name;
-            match replace_callee(text, 8 * call.slot as u64, name) {
+            let vtable_offset = call
+                .row
+                .get("vtable_offset")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.strip_prefix("0x"))
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                .unwrap_or(8 * call.slot as u64);
+            match replace_callee(text, vtable_offset, name) {
                 Some(replaced) => *text = replaced,
                 None => {
                     if !text.contains("// virtual: ") {

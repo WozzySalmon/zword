@@ -392,12 +392,15 @@ pub fn read_class(
             })?;
             let (_, &table) = model.by_address.range(..=address).next_back()?;
             let entry = &model.vtables[table];
-            (entry.class.is_none() && address < entry.address + 8 * entry.slots.len().max(1) as u64)
+            let word = model.pointer_bytes();
+            (entry.class.is_none()
+                && address < entry.address + word * entry.slots.len().max(1) as u64)
                 .then_some(table)
         })
         .flatten();
     let label = |address: u64| function_label(&index, address, macho);
     let slot_rows = |table: usize| {
+        let word = model.pointer_bytes();
         let entry = &model.vtables[table];
         let end = slot_offset
             .saturating_add(slot_limit)
@@ -409,7 +412,7 @@ pub fn read_class(
             .skip(slot_offset)
             .take(end.saturating_sub(slot_offset))
             .map(|(slot, target)| {
-                let mut row = json!({"index": slot, "offset": hex(8 * slot as u64)});
+                let mut row = json!({"index": slot, "offset": hex(word * slot as u64)});
                 match target {
                     SlotTarget::Code(function) => {
                         row["target"] = json!(hex(*function));

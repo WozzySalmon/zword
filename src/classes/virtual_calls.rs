@@ -594,10 +594,11 @@ impl<'a> Walk<'a> {
         let Op::Load { addr, mem } = self.op(table)? else {
             return None;
         };
-        if self.bits(table) != 64
+        let word = self.model.pointer_bytes() as i64;
+        if self.bits(table) != (word * 8) as u16
             || slot < 0
-            || slot % 8 != 0
-            || slot >= 8 * super::MAX_SLOTS as i64
+            || slot % word != 0
+            || slot >= word * super::MAX_SLOTS as i64
         {
             return None;
         }
@@ -605,7 +606,7 @@ impl<'a> Walk<'a> {
         Some(VptrLoad {
             root,
             offset,
-            slot: (slot / 8) as usize,
+            slot: (slot / word) as usize,
             value: table,
             mem: *mem,
         })
