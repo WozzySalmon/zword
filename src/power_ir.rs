@@ -1228,6 +1228,27 @@ impl Lifter {
         let first = rt(word);
         let base = ra(word);
         let displacement = i64::from(word as u16 as i16);
+        if word >> 26 != 46 && self.bits == 32 && first < 31 {
+            // Multiple `Effect::Write` to memory in one instruction triggers
+            // the SSA builder's conflicting-writes downgrade; pack consecutive
+            // 32-bit word stores into a single `Effect::StoreWords32` effect.
+            let address = self.address(base, displacement);
+            let values = (first..32)
+                .map(|register| {
+                    let value = self.read32(register);
+                    if !self.variant.little_endian() {
+                        Value::ByteSwap {
+                            value: Box::new(value),
+                            bits: 32,
+                            lane_bits: 32,
+                        }
+                    } else {
+                        value
+                    }
+                })
+                .collect();
+            return exact(vec![Effect::StoreWords32 { address, values }]);
+        }
         let mut effects = Vec::new();
         for (index, register) in (first..32).enumerate() {
             let address = self.address(base, displacement + 4 * index as i64);
@@ -2349,5 +2370,97 @@ mod tests {
         // Record form fadd. f1, f1, f2 stays honestly opaque (CR1 summary unmodelled).
         let lifted = lift_words(Variant::Ppc32, &[(0xfc21_102b, "next")]);
         assert_eq!(lifted[0].status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn stmw_uses_store_words32_and_decompiles_without_conflicting_writes() {
+        // stmw r29, 0x14(r1): 3 big-endian words packed into one StoreWords32.
+        let lifted = lift_words(Variant::Ppc32, &[(0xbfa1_0014, "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        let [Effect::StoreWords32 { address, values }] = lifted[0].effects.as_slice() else {
+            panic!("expected single StoreWords32, got {:?}", lifted[0].effects);
+        };
+        assert_eq!(address.address_bits, 32);
+        assert_eq!(address.displacement, 0x14);
+        assert_eq!(values.len(), 3);
+        assert!(
+            values
+                .iter()
+                .all(|value| matches!(value, Value::ByteSwap { bits: 32, .. }))
+        );
+
+        // Full prologue + epilogue with stmw/lmw: must decompile cleanly with
+        // zero conflicting-writes opaques and elided callee-saved stores.
+        let words: &[(u32, &str)] = &[
+            (0x9421_ffe0, "next"),   // stwu r1, -0x20(r1)
+            (0x7c08_02a6, "next"),   // mflr r0
+            (0x9001_0024, "next"),   // stw r0, 0x24(r1)
+            (0xbfa1_0014, "next"),   // stmw r29, 0x14(r1)
+            (0x3863_0007, "next"),   // addi r3, r3, 7
+            (0x8001_0024, "next"),   // lwz r0, 0x24(r1)
+            (0xbba1_0014, "next"),   // lmw r29, 0x14(r1)
+            (0x7c08_03a6, "next"),   // mtlr r0
+            (0x3821_0020, "next"),   // addi r1, r1, 0x20
+            (0x4e80_0020, "return"), // blr
+        ];
+        let instructions: Vec<InstructionRecord> = words
+            .iter()
+            .enumerate()
+            .map(|(index, &(word, flow))| {
+                let pc = 0x1000 + 4 * index as u64;
+                let mut rec = record(pc, word, Variant::Ppc32, flow);
+                if flow != "return" {
+                    rec.successors.push(pc + 4);
+                }
+                rec
+            })
+            .collect();
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            format: "elf".into(),
+            architecture: crate::power::PPC32_ARCHITECTURE.into(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            instruction_count: instructions.len(),
+            blocks: vec![Block {
+                start: 0x1000,
+                instructions,
+                successors: Vec::new(),
+            }],
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let output = crate::decompile::pipeline::run(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+        );
+        let text = output.decompilation.text();
+        assert!(
+            !text.contains("__opaque"),
+            "unexpected opaque in stmw decompilation:\n{text}"
+        );
+        let body = text.split_once('{').map_or(text.as_str(), |(_, rest)| rest);
+        assert!(
+            !body.contains("ppc32_r29")
+                && !body.contains("ppc32_r30")
+                && !body.contains("ppc32_r31"),
+            "stmw callee-saved registers were not hidden:\n{text}"
+        );
+        assert!(
+            text.contains("ppc32_r29") && text.contains("ppc32_r30") && text.contains("ppc32_r31"),
+            "expected hidden-save note for stmw registers:\n{text}"
+        );
+        assert!(
+            text.contains("return") && text.contains("7"),
+            "expected return expression with + 7:\n{text}"
+        );
     }
 }

@@ -519,13 +519,16 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
         _ => None,
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(var)
-            if (function.var_is(var, "xmm0") || function.var_is(var, "v0"))
-                && returned_value(function, var, value) =>
-        {
-            // The lane itself where the register holds it zero-extended;
-            // nothing where it holds a vector.
-            super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
+        RetLoc::Vector(var) if returned_value(function, var, value) => {
+            match function.var_name(var).as_str() {
+                "xmm0" | "v0" => {
+                    // The lane itself where the register holds it zero-extended;
+                    // nothing where it holds a vector.
+                    super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
+                }
+                "ppc_f1" => Some((loc, value)),
+                _ => None,
+            }
         }
         _ => None,
     });
@@ -557,7 +560,9 @@ pub fn float_returned_lane(
 ) -> Option<super::calls::FloatLane> {
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(_) => super::calls::float_lane(function, value).map(|(_, lane)| lane),
+        RetLoc::Vector(var) if function.var_name(var) == "xmm0" => {
+            super::calls::float_lane(function, value).map(|(_, lane)| lane)
+        }
         _ => None,
     })
 }
@@ -1097,7 +1102,9 @@ fn hide_saves(
                 CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
-            let width: u16 = if convention == CallConvention::Ppc32Sysv
+            let width: u16 = if power && root.starts_with("ppc_f") {
+                64
+            } else if convention == CallConvention::Ppc32Sysv
                 || matches!(convention, CallConvention::I386(_))
             {
                 32

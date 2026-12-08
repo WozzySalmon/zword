@@ -2763,7 +2763,7 @@ impl Traversal<'_> {
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
             InstructionSet::X86 | InstructionSet::X86_32 => 3,
-            InstructionSet::Aarch64 => 15,
+            InstructionSet::Aarch64 | InstructionSet::Power(crate::power::Variant::Ppc32) => 15,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI
             | InstructionSet::R5900
@@ -2824,6 +2824,20 @@ impl Traversal<'_> {
                         if self.isa.is_aligned(address)
                             && last_frame.is_none_or(|last| address > last)
                             && let Some(frame) = aarch64::frame_sequence(suffix)
+                        {
+                            last_frame = address.checked_add(frame as u64);
+                            self.candidate(
+                                address,
+                                CandidateConfidence::Speculative,
+                                CandidateEvidence::ProloguePattern,
+                            );
+                        }
+                        continue;
+                    }
+                    if let InstructionSet::Power(variant) = self.isa {
+                        if self.isa.is_aligned(address)
+                            && last_frame.is_none_or(|last| address > last)
+                            && let Some(frame) = crate::power::frame_sequence(variant, suffix)
                         {
                             last_frame = address.checked_add(frame as u64);
                             self.candidate(

@@ -3477,6 +3477,24 @@ const PRESERVED_CANDIDATES: &[&str] = &[
     "ppc32_r29",
     "ppc32_r30",
     "ppc32_r31",
+    "ppc_f14",
+    "ppc_f15",
+    "ppc_f16",
+    "ppc_f17",
+    "ppc_f18",
+    "ppc_f19",
+    "ppc_f20",
+    "ppc_f21",
+    "ppc_f22",
+    "ppc_f23",
+    "ppc_f24",
+    "ppc_f25",
+    "ppc_f26",
+    "ppc_f27",
+    "ppc_f28",
+    "ppc_f29",
+    "ppc_f30",
+    "ppc_f31",
     "sparc_sp",
     "sparc_l0",
     "sparc_l1",
@@ -4389,7 +4407,7 @@ impl<'a> Builder<'a> {
                 // convention. Every other return keeps the register live
                 // as the state an exit observes, without showing it.
                 if kind == ReturnKind::Register
-                    && let Some(var) = lookup("v0")
+                    && let Some(var) = lookup("v0").or_else(|| lookup("ppc_f1"))
                 {
                     let hidden = self
                         .instructions(block)
