@@ -1428,6 +1428,29 @@ impl Machine {
                     }
                 }
             }
+            Effect::R5900Float {
+                op,
+                destination,
+                sources,
+            } => {
+                let mut evaluated = Vec::with_capacity(sources.len());
+                let mut all_known = true;
+                for source in sources {
+                    match self.value(source)? {
+                        Some(v) => evaluated.push(v as u32),
+                        None => {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                }
+                let result = if all_known {
+                    op.eval(&evaluated).map(u128::from)
+                } else {
+                    None
+                };
+                self.stage_register(staged, index, destination, result, false)?;
+            }
             Effect::StoreWords32 { address, values } => {
                 if address.address_bits != 32 {
                     return unmodeled("word store address width");

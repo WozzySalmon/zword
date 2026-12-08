@@ -572,6 +572,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     if crate::power_ir::is_bit_root(root)
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
+        || matches!(root, "r5900_fp_cc" | "r5900_latched_fp_cc")
     {
         return 1;
     }
@@ -590,6 +591,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || root == "arm_ge"
         || root.starts_with("mips_")
         || root.starts_with("r5900_f")
+        || root == "r5900_acc"
         || root.starts_with("spu_r")
         || root == "spu_lslr"
         || root.starts_with("ppc32_")
@@ -2352,6 +2354,131 @@ pub enum Aarch64BtiTarget {
     CallOrJump,
 }
 
+/// R5900 COP1 single-precision floating-point operations.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    Rsqrt,
+    Abs,
+    Neg,
+    Max,
+    Min,
+    AddA,
+    SubA,
+    MulA,
+    Madd,
+    Msub,
+    MaddA,
+    MsubA,
+    CvtSW,
+    TruncWS,
+    CmpFalse,
+    CmpEq,
+    CmpLt,
+    CmpLe,
+}
+
+impl R5900FloatOp {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "adds",
+            Self::Sub => "subs",
+            Self::Mul => "muls",
+            Self::Div => "divs",
+            Self::Sqrt => "sqrts",
+            Self::Rsqrt => "rsqrts",
+            Self::Abs => "abss",
+            Self::Neg => "negs",
+            Self::Max => "maxs",
+            Self::Min => "mins",
+            Self::AddA => "addas",
+            Self::SubA => "subas",
+            Self::MulA => "mulas",
+            Self::Madd => "madds",
+            Self::Msub => "msubs",
+            Self::MaddA => "maddas",
+            Self::MsubA => "msubas",
+            Self::CvtSW => "cvtsw",
+            Self::TruncWS => "truncws",
+            Self::CmpFalse => "cfs",
+            Self::CmpEq => "ceqs",
+            Self::CmpLt => "clts",
+            Self::CmpLe => "cles",
+        }
+    }
+
+    pub(crate) const fn arity(self) -> usize {
+        match self {
+            Self::Sqrt | Self::Abs | Self::Neg | Self::CvtSW | Self::TruncWS => 1,
+            Self::Madd | Self::Msub | Self::MaddA | Self::MsubA => 3,
+            _ => 2,
+        }
+    }
+
+    pub(crate) const fn is_compare(self) -> bool {
+        matches!(
+            self,
+            Self::CmpFalse | Self::CmpEq | Self::CmpLt | Self::CmpLe
+        )
+    }
+
+    /// Evaluate an R5900 single-precision COP1 operation on raw 32-bit words.
+    /// Comparisons return `0` or `1`; arithmetic/conversions return raw f32/i32 bits.
+    pub(crate) fn eval(self, sources: &[u32]) -> Option<u32> {
+        if sources.len() != self.arity() {
+            return None;
+        }
+        let f = |i: usize| f32::from_bits(sources[i]);
+        let bits = match self {
+            Self::Add | Self::AddA => (f(0) + f(1)).to_bits(),
+            Self::Sub | Self::SubA => (f(0) - f(1)).to_bits(),
+            Self::Mul | Self::MulA => (f(0) * f(1)).to_bits(),
+            Self::Div => (f(0) / f(1)).to_bits(),
+            Self::Sqrt => f(0).sqrt().to_bits(),
+            Self::Rsqrt => (f(0) / f(1).sqrt()).to_bits(),
+            Self::Abs => sources[0] & 0x7fff_ffff,
+            Self::Neg => sources[0] ^ 0x8000_0000,
+            Self::Max => {
+                if f(0) >= f(1) {
+                    sources[0]
+                } else {
+                    sources[1]
+                }
+            }
+            Self::Min => {
+                if f(0) <= f(1) {
+                    sources[0]
+                } else {
+                    sources[1]
+                }
+            }
+            Self::Madd | Self::MaddA => (f(0) + f(1) * f(2)).to_bits(),
+            Self::Msub | Self::MsubA => (f(0) - f(1) * f(2)).to_bits(),
+            Self::CvtSW => ((sources[0] as i32) as f32).to_bits(),
+            Self::TruncWS => {
+                let x = f(0);
+                if x.is_nan() || x >= 2147483648.0_f32 {
+                    i32::MAX as u32
+                } else if x <= -2147483648.0_f32 {
+                    i32::MIN as u32
+                } else {
+                    (x.trunc() as i32) as u32
+                }
+            }
+            Self::CmpFalse => 0,
+            Self::CmpEq => u32::from(f(0) == f(1)),
+            Self::CmpLt => u32::from(f(0) < f(1)),
+            Self::CmpLe => u32::from(f(0) <= f(1)),
+        };
+        Some(bits)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
@@ -2397,6 +2524,15 @@ pub enum Effect {
         address: Box<Value>,
         register: u8,
         store: bool,
+    },
+    /// R5900 COP1 single-precision floating-point arithmetic, conversion, or
+    /// comparison. Every operation writes a single scalar destination register
+    /// (`r5900_f*`, `r5900_acc`, or 1-bit `r5900_fp_cc`) from its explicit
+    /// source operands.
+    R5900Float {
+        op: R5900FloatOp,
+        destination: RegisterSlice,
+        sources: Vec<Value>,
     },
     /// Store consecutive little-endian 32-bit words from pre-instruction
     /// values, adding four to the 32-bit address after each word. Models a
@@ -3434,8 +3570,27 @@ pub(crate) fn mips_divide_partial(instruction: &InstructionIr) -> bool {
     if instruction.status != LiftStatus::Partial {
         return false;
     }
+    let is_latched_target = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::Write {
+                destination: Location::Register { slice },
+                zero_extend_upper: false,
+                ..
+            } if slice.root == "r5900_latched_target"
+        )
+    };
     let [lo, hi] = match instruction.effects.as_slice() {
-        [lo, hi] => [lo, hi],
+        [lo, hi]
+        | [
+            lo,
+            hi,
+            Effect::Branch {
+                target: ControlTarget::Direct { .. },
+                condition: None,
+            },
+        ] => [lo, hi],
+        [latch, lo, hi] if is_latched_target(latch) => [lo, hi],
         [
             Effect::MipsDelaySlot { transfer_address },
             lo,
@@ -3459,25 +3614,66 @@ pub(crate) fn mips_divide_partial(instruction: &InstructionIr) -> bool {
     quotient == remainder
 }
 
-fn mips_divide_destination(effect: &Effect, high: bool) -> Option<(&Value, &Value, bool)> {
-    match effect {
-        Effect::Write {
-            destination: Location::Register { slice },
-            value:
-                Value::MipsDivide {
-                    left,
-                    right,
-                    signed,
-                    remainder,
-                },
-            zero_extend_upper: false,
-        } if *remainder == high
-            && slice.bits == 32
-            && slice.low_bit == 0
-            && slice.root == if high { "mips_hi" } else { "mips_lo" } =>
-        {
-            Some((left, right, *signed))
-        }
+fn mips_divide_destination(effect: &Effect, high: bool) -> Option<(u8, &Value, &Value, bool)> {
+    let Effect::Write {
+        destination: Location::Register { slice },
+        value,
+        zero_extend_upper: false,
+    } = effect
+    else {
+        return None;
+    };
+    if slice.low_bit != 0 {
+        return None;
+    }
+    let (pipe, inner) = match (slice.root.as_str(), slice.bits, value) {
+        ("mips_lo", 32, value) if !high => (0, value),
+        ("mips_hi", 32, value) if high => (0, value),
+        (
+            "r5900_lo",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if !high => (1, value.as_ref()),
+        (
+            "r5900_hi",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if high => (1, value.as_ref()),
+        (
+            "r5900_lo1",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if !high => (2, value.as_ref()),
+        (
+            "r5900_hi1",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if high => (2, value.as_ref()),
+        _ => return None,
+    };
+    match inner {
+        Value::MipsDivide {
+            left,
+            right,
+            signed,
+            remainder,
+        } if *remainder == high => Some((pipe, left, right, *signed)),
         _ => None,
     }
 }

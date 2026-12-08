@@ -2907,6 +2907,21 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             });
             writes.push(register("mxcsr_status"));
         }
+        Effect::R5900Float {
+            op,
+            destination,
+            sources,
+        } => {
+            let expected_bits = if op.is_compare() { 1 } else { 32 };
+            if sources.len() != op.arity()
+                || destination.low_bit != 0
+                || destination.bits != expected_bits
+            {
+                return Err(Stop::Malformed);
+            }
+            value_reads(sources, &mut reads)?;
+            writes.push(register(&destination.root));
+        }
         Effect::X86WideMultiply {
             multiplier, bits, ..
         } => {
