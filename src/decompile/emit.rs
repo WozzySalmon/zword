@@ -526,7 +526,7 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                     // nothing where it holds a vector.
                     super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
                 }
-                "ppc_f1" => Some((loc, value)),
+                "ppc_f1" | "r5900_f0" => Some((loc, value)),
                 _ => None,
             }
         }
@@ -1077,13 +1077,22 @@ fn hide_saves(
                 continue;
             };
             // A big-endian store writes the swapped register value; the
-            // swap is then part of the save.
+            // swap is then part of the save. On R5900 EABI64, `sd` saves the
+            // low 64-bit slice of a 128-bit GPR root.
             let stored = v;
+            let r5900 = convention == CallConvention::R5900Eabi64;
             let (v, swap) = match big_endian_memory(Some(convention))
                 .then(|| whole_byte_swap(function, v))
                 .flatten()
             {
                 Some(inner) => (inner, Some(stored)),
+                None if r5900 => match function.value(v) {
+                    val if val.bits == 64 => match val.op {
+                        Op::Extract { v: inner, lo: 0 } => (inner, Some(stored)),
+                        _ => (v, None),
+                    },
+                    _ => (v, None),
+                },
                 None => (v, None),
             };
             let Op::LiveIn(var) = function.value(v).op else {
@@ -1102,8 +1111,17 @@ fn hide_saves(
                 CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
+            let stored_bits = function.value(stored).bits;
             let width: u16 = if power && root.starts_with("ppc_f") {
                 64
+            } else if r5900 {
+                if root.starts_with("r5900_f") {
+                    32
+                } else if matches!(stored_bits, 64 | 128) {
+                    stored_bits
+                } else {
+                    64
+                }
             } else if convention == CallConvention::Ppc32Sysv
                 || matches!(convention, CallConvention::I386(_))
             {
@@ -1122,7 +1140,8 @@ fn hide_saves(
                 || (root == "ra" && convention == CallConvention::RiscvLp64))
                 && stack_pointer(convention) == Some("sp"))
                 || (power && matches!(root.as_str(), "ppc_lr" | "ppc32_lr"))
-                || (mips.is_some() && matches!(root.as_str(), "mips32_r31" | "mips64_r31"));
+                || (mips.is_some() && matches!(root.as_str(), "mips32_r31" | "mips64_r31"))
+                || (r5900 && root == "r5900_r31");
             // PowerPC's back chain: the entry stack pointer stored at the
             // new stack pointer by `stdu`/`stwu`, read only by unwinders.
             let back_chain = power && var == sp;
@@ -1145,7 +1164,7 @@ fn hide_saves(
                 && passes_on_entry_value(function, var);
             let end = if frame_spill { spill_end } else { end };
             if (var == sp && !back_chain)
-                || (bits != width && !frame_spill)
+                || ((if r5900 { stored_bits } else { bits }) != width && !frame_spill)
                 || !(convention.preserves_register(root) || link || home_spill || frame_spill)
                 || frame.escapes(offset)
                 || read

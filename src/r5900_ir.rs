@@ -6,8 +6,8 @@ use iced_x86::FlowControl;
 
 use crate::analysis::{Block, InstructionRecord, MIPS_BEFORE_SLOT, MIPS_SLOT_END};
 use crate::ir::{
-    BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, InstructionIr,
-    LiftStatus, Location, MipsPredicate, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
+    BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
+    InstructionIr, LiftStatus, Location, MipsPredicate, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
     R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, RegisterSlice,
     SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
 };
@@ -373,6 +373,7 @@ fn pair(
     if slot_decoded.control.is_some() || slot_decoded.flow != FlowControl::Next {
         return unknown();
     }
+    let eabi64_calls = schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
     let mut before = Vec::new();
     let (commit, link) = match decoded.control {
         Some(Control::Direct { link }) => {
@@ -437,6 +438,34 @@ fn pair(
         let return_pc = (record.address as u32).wrapping_add(8);
         if return_pc > i32::MAX as u32 {
             return unknown();
+        }
+        // Under PS2 EABI64, emit the delay slot's effects on `record` and
+        // place `Effect::AbiCall` alone on `slot` (matching `mips64_ir`),
+        // provided the delay slot does not touch `$ra`.
+        if eabi64_calls
+            && link == 31
+            && (slot_decoded.reads | slot_decoded.writes) & (1 << 31) == 0
+            && let Effect::Call { target } = commit
+        {
+            let slot_status = after.status;
+            let mut slot_effects = before;
+            if slot_status == LiftStatus::Opaque {
+                slot_effects.retain(|effect| !matches!(effect, Effect::Nop));
+            }
+            slot_effects.extend(after.effects);
+            return [
+                instruction(record, slot_status, slot_effects),
+                instruction(
+                    slot,
+                    LiftStatus::Partial,
+                    vec![Effect::AbiCall {
+                        target,
+                        convention: CallConvention::R5900Eabi64,
+                        link_address: Some(u64::from(return_pc)),
+                        go_evidence: None,
+                    }],
+                ),
+            ];
         }
         before.push(put(link, constant(u64::from(return_pc), 64)));
         after.status = LiftStatus::Partial;
@@ -999,5 +1028,93 @@ mod tests {
                 Effect::Branch { target: ControlTarget::Indirect { value: Value::Read { location } }, condition: None },
             ] if matches!(location.as_ref(), Location::Register { slice } if slice.root == "r5900_latched_target")
         ));
+    }
+
+    #[test]
+    fn eabi64_call_preserves_saved_registers_and_recovers_args_and_return() {
+        // addiu $sp, $sp, -0x20; sd $s0, 0($sp); sd $ra, 0x10($sp);
+        // move $s0, $a0; jal 0x102000; addiu $a0, $a0, 1;
+        // addu $v0, $v0, $s0; ld $ra, 0x10($sp); ld $s0, 0($sp);
+        // jr $ra; addiu $sp, $sp, 0x20
+        let raw: &[(u32, &str, Vec<u64>)] = &[
+            (0x27bd_ffe0, "next", vec![0x100004]),
+            (0xffb0_0000, "next", vec![0x100008]),
+            (0xffbf_0010, "next", vec![0x10000c]),
+            (0x0080_802d, "next", vec![0x100010]),
+            (0x0c04_0800, MIPS_BEFORE_SLOT, vec![0x100014]),
+            (0x2484_0001, MIPS_SLOT_END, vec![0x100018]),
+            (0x0050_1021, "next", vec![0x10001c]),
+            (0xdfbf_0010, "next", vec![0x100020]),
+            (0xdfb0_0000, "next", vec![0x100024]),
+            (0x03e0_0008, MIPS_BEFORE_SLOT, vec![0x100028]),
+            (0x27bd_0020, MIPS_SLOT_END, vec![]),
+        ];
+        let instructions: Vec<InstructionRecord> = raw
+            .iter()
+            .enumerate()
+            .map(|(idx, (word, flow, succs))| {
+                let mut rec = record(*word);
+                rec.address = 0x100000 + 4 * idx as u64;
+                rec.flow = (*flow).to_owned();
+                rec.successors = succs.clone();
+                rec
+            })
+            .collect();
+        let block = Block {
+            start: 0x100000,
+            instructions: instructions.clone(),
+            successors: vec![],
+        };
+        let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+        assert!(matches!(
+            lifted[5].effects.as_slice(),
+            [Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x102000 },
+                convention: CallConvention::R5900Eabi64,
+                link_address: Some(0x100018),
+                ..
+            }]
+        ));
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            format: "elf".into(),
+            architecture: crate::mips::R5900_ARCHITECTURE.into(),
+            arm_mode: None,
+            entry: 0x100000,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            instruction_count: instructions.len(),
+            blocks: vec![block],
+            exception_cleanup: None,
+            call_targets: vec![0x102000],
+            warnings: vec![],
+        };
+        let output = crate::decompile::pipeline::run(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+        );
+        let text = output.decompilation.text();
+        assert!(
+            !text.contains("__opaque"),
+            "unexpected opaque in R5900 EABI64 decompilation:\n{text}"
+        );
+        assert!(
+            text.contains("sub_102000("),
+            "expected recovered call to sub_102000:\n{text}"
+        );
+        assert!(
+            text.contains("return"),
+            "expected recovered return value:\n{text}"
+        );
+        let body = text.split_once('{').map_or(text.as_str(), |(_, rest)| rest);
+        assert!(
+            !body.contains("r5900_r16") && !body.contains("r5900_r31"),
+            "expected callee-saved $s0/$ra stores hidden:\n{text}"
+        );
     }
 }

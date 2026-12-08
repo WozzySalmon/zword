@@ -1237,6 +1237,8 @@ pub enum CallConvention {
     MipsN64,
     /// MIPS N64, big-endian memory.
     MipsN64Be,
+    /// PlayStation 2 Emotion Engine (R5900) EABI64, little-endian.
+    R5900Eabi64,
     GoInternalAmd64,
     GoInternalArm64,
     GoStackI386,
@@ -1276,6 +1278,7 @@ impl CallConvention {
             ("elf" | "pe" | "macho" | "raw_firmware", isa) if crate::aarch64::is_aarch64(isa) => {
                 Some(Self::Aapcs64)
             }
+            ("elf", crate::mips::R5900_ARCHITECTURE) => Some(Self::R5900Eabi64),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64),
             (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
@@ -1321,6 +1324,7 @@ impl CallConvention {
             Self::MipsN32Be => "mips_n32_be",
             Self::MipsN64 => "mips_n64",
             Self::MipsN64Be => "mips_n64_be",
+            Self::R5900Eabi64 => "r5900_eabi64",
             Self::GoInternalAmd64 => "go_internal_amd64",
             Self::GoInternalArm64 => "go_internal_arm64",
             Self::GoStackI386 => "go_stack_i386",
@@ -1410,6 +1414,17 @@ impl CallConvention {
                 "mips64_r10",
                 "mips64_r11",
                 "mips64_r25",
+            ],
+            Self::R5900Eabi64 => &[
+                "r5900_r29",
+                "r5900_r4",
+                "r5900_r5",
+                "r5900_r6",
+                "r5900_r7",
+                "r5900_r8",
+                "r5900_r9",
+                "r5900_r10",
+                "r5900_r11",
             ],
             Self::GoInternalAmd64 => &[
                 "rsp", "rax", "rbx", "rcx", "rdi", "rsi", "r8", "r9", "r10", "r11", "rdx", "xmm0",
@@ -1602,6 +1617,16 @@ impl CallConvention {
                         .is_ok_and(|n| matches!(n, 16..=23 | 28 | 29 | 30))
                 }) || root.strip_prefix("mips64_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (24..=31).contains(&n))
+                })
+            }
+            // PS2 R5900 EABI64: $s0-$s7, $gp, $sp, $fp and $f20-$f31.
+            Self::R5900Eabi64 => {
+                root.strip_prefix("r5900_r").is_some_and(|number| {
+                    number
+                        .parse::<u8>()
+                        .is_ok_and(|n| matches!(n, 16..=23 | 28 | 29 | 30))
+                }) || root.strip_prefix("r5900_f").is_some_and(|number| {
+                    number.parse::<u8>().is_ok_and(|n| (20..=31).contains(&n))
                 })
             }
             Self::MipsO32 => matches!(
@@ -3258,6 +3283,119 @@ pub(crate) fn r5900_float_memory_partial(instruction: &InstructionIr) -> bool {
                 && address.displacement == i64::from(offset)
                 && address.absolute.is_none()
         }
+    }
+}
+
+/// A successful R5900 scalar memory access (`lh`, `lhu`, `lw`, `lwu`, `ld`,
+/// `sh`, `sw`, `sd`) or `lwc1`/`swc1` in an indirect-call delay slot has only
+/// the recorded memory transfer (and optional latched indirect-call target).
+/// The partial status keeps its unmodeled alignment-fault path visible.
+pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
+    if instruction.status != LiftStatus::Partial || instruction.size != 4 {
+        return false;
+    }
+    let is_latched_target = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::Write {
+                destination: Location::Register { slice },
+                zero_extend_upper: false,
+                ..
+            } if slice.root == "r5900_latched_target"
+        )
+    };
+    let transfer = match instruction.effects.as_slice() {
+        [transfer]
+        | [
+            transfer,
+            Effect::Branch {
+                target: ControlTarget::Direct { .. },
+                condition: None,
+            },
+        ] => transfer,
+        [latch, transfer] if is_latched_target(latch) => transfer,
+        [
+            Effect::MipsDelaySlot { transfer_address },
+            transfer,
+            Effect::Branch {
+                condition: None, ..
+            }
+            | Effect::MipsBranch { .. }
+            | Effect::MipsReturn { .. },
+        ] if transfer_address.checked_add(4) == Some(instruction.address) => transfer,
+        _ => return false,
+    };
+    let is_r5900_address = |address: &EffectiveAddress| {
+        address.address_bits == 32
+            && address.linear_bits.is_none()
+            && address.segment.is_none()
+            && address.index.is_none()
+            && !address.index_signed
+            && address.scale == 1
+            && match (&address.base, address.absolute) {
+                (None, Some(_)) => address.displacement == 0,
+                (Some(slice), None) => {
+                    slice.low_bit == 0
+                        && slice.bits == 32
+                        && matches!(r5900_register_index(&slice.root, "r5900_r"), Some(1..=31))
+                }
+                _ => false,
+            }
+    };
+    match transfer {
+        Effect::DiscardLoad { address, bits } => {
+            matches!(*bits, 16 | 32 | 64) && is_r5900_address(address)
+        }
+        Effect::Write {
+            destination: Location::Memory { address, bits },
+            value,
+            zero_extend_upper: false,
+        } => {
+            matches!(*bits, 16 | 32 | 64)
+                && is_r5900_address(address)
+                && match value {
+                    Value::Constant { value: 0, .. } => true,
+                    Value::Read { location } => matches!(
+                        location.as_ref(),
+                        Location::Register { slice }
+                            if slice.low_bit == 0
+                                && (r5900_register_index(&slice.root, "r5900_r").is_some()
+                                    || r5900_register_index(&slice.root, "r5900_f").is_some())
+                    ),
+                    _ => false,
+                }
+        }
+        Effect::Write {
+            destination: Location::Register { slice },
+            value,
+            zero_extend_upper: false,
+        } => {
+            let is_gpr = slice.low_bit == 0
+                && slice.bits == 64
+                && matches!(r5900_register_index(&slice.root, "r5900_r"), Some(1..=31));
+            let is_fpr = slice.low_bit == 0
+                && slice.bits == 32
+                && r5900_register_index(&slice.root, "r5900_f").is_some();
+            if !is_gpr && !is_fpr {
+                return false;
+            }
+            let inner = match value {
+                Value::Extend {
+                    value, bits: 64, ..
+                } if is_gpr => value.as_ref(),
+                other => other,
+            };
+            matches!(
+                inner,
+                Value::Read { location }
+                    if matches!(
+                        location.as_ref(),
+                        Location::Memory { address, bits }
+                            if matches!(*bits, 16 | 32 | 64) && is_r5900_address(address)
+                    )
+            )
+        }
+        _ => false,
     }
 }
 
