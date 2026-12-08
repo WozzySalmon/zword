@@ -9,7 +9,8 @@ use crate::ir::{
     BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
     InstructionIr, LiftStatus, Location, MipsPredicate, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
     R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, R5900FloatOp,
-    RegisterSlice, SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
+    R5900UnalignedOp, RegisterSlice, SelectCondition, Value, decode_hex_into, opaque,
+    r5900_gpr_slice as slice,
 };
 use crate::mips::{BranchCondition, Control, Decoded};
 
@@ -71,19 +72,109 @@ fn extend(value: Value, bits: u16, signed: bool) -> Value {
     }
 }
 
-fn less_than(mut left: Value, mut right: Value, signed: bool) -> Value {
-    use BinaryOp::{And, Or, ShiftRight, Subtract, Xor};
-    // Signed ordering becomes unsigned ordering after both sign bits flip.
-    if signed {
-        left = binary(Xor, left, constant(1 << 63, 64), 64);
-        right = binary(Xor, right, constant(1 << 63, 64), 64);
+fn less_than(left: Value, right: Value, signed: bool) -> Value {
+    Value::Select {
+        condition: SelectCondition::Compare {
+            predicate: if signed {
+                MipsPredicate::Lt
+            } else {
+                MipsPredicate::Ltu
+            },
+            operands: Box::new([left, right]),
+        },
+        when_true: Box::new(constant(1, 64)),
+        when_false: Box::new(constant(0, 64)),
+        bits: 64,
     }
-    let not = |value| binary(Xor, value, constant(u64::MAX, 64), 64);
-    let generate = binary(And, not(left.clone()), right.clone(), 64);
-    let propagate = not(binary(Xor, left.clone(), right.clone(), 64));
-    let difference = binary(Subtract, left, right, 64);
-    let borrow = binary(Or, generate, binary(And, propagate, difference, 64), 64);
-    binary(ShiftRight, borrow, constant(63, 64), 64)
+}
+
+fn reg_hi64(index: u8) -> Value {
+    if index == 0 {
+        constant(0, 64)
+    } else {
+        read(Location::Register {
+            slice: RegisterSlice {
+                root: format!("r5900_r{index}").into(),
+                low_bit: 64,
+                bits: 64,
+            },
+        })
+    }
+}
+
+fn put128(index: u8, value: Value) -> Effect {
+    if index == 0 {
+        Effect::Nop
+    } else {
+        write(
+            Location::Register {
+                slice: slice(index, 128),
+            },
+            value,
+        )
+    }
+}
+
+fn mmi_vector_op(word: u32) -> Option<Effect> {
+    let rs = ((word >> 21) & 31) as u8;
+    let rt = ((word >> 16) & 31) as u8;
+    let rd = ((word >> 11) & 31) as u8;
+    match word & 0x7ff {
+        // por: 128-bit bitwise OR (`por rd, rs, $zero` is a 128-bit move).
+        0x4a9 => Some(if rt == 0 {
+            put128(rd, reg(rs, 128))
+        } else if rs == 0 {
+            put128(rd, reg(rt, 128))
+        } else {
+            put128(rd, binary(BinaryOp::Or, reg(rs, 128), reg(rt, 128), 128))
+        }),
+        // pand: 128-bit bitwise AND.
+        0x489 => Some(put128(
+            rd,
+            binary(BinaryOp::And, reg(rs, 128), reg(rt, 128), 128),
+        )),
+        // pxor: 128-bit bitwise XOR.
+        0x4c9 => Some(put128(
+            rd,
+            binary(BinaryOp::Xor, reg(rs, 128), reg(rt, 128), 128),
+        )),
+        // pnor: 128-bit bitwise NOR.
+        0x4e9 => {
+            let all_ones = extend(constant(u64::MAX, 64), 128, true);
+            Some(put128(
+                rd,
+                binary(
+                    BinaryOp::Xor,
+                    binary(BinaryOp::Or, reg(rs, 128), reg(rt, 128), 128),
+                    all_ones,
+                    128,
+                ),
+            ))
+        }
+        // pcpyld: rd[127:64] = rs[63:0], rd[63:0] = rt[63:0].
+        0x389 => {
+            let hi = binary(
+                BinaryOp::ShiftLeft,
+                extend(reg(rs, 64), 128, false),
+                constant(64, 128),
+                128,
+            );
+            let lo = extend(reg(rt, 64), 128, false);
+            Some(put128(rd, binary(BinaryOp::Or, hi, lo, 128)))
+        }
+        // pcpyud: rd[127:64] = rt[127:64], rd[63:0] = rs[127:64].
+        0x3a9 => {
+            let hi = binary(
+                BinaryOp::ShiftLeft,
+                extend(reg_hi64(rt), 128, false),
+                constant(64, 128),
+                128,
+            );
+            let lo = extend(reg_hi64(rs), 128, false);
+            Some(put128(rd, binary(BinaryOp::Or, hi, lo, 128)))
+        }
+        _ => None,
+    }
 }
 
 fn address(base: u8, offset: i16) -> EffectiveAddress {
@@ -664,6 +755,32 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
             rt,
             constant(((u32::from(imm) << 16) as i32 as i64) as u64, 64),
         ),
+        0x1c if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION => {
+            if let Some(effect) = mmi_vector_op(word) {
+                effect
+            } else {
+                return opaque(record, "R5900 instruction effects are unmodeled");
+            }
+        }
+        0x1a | 0x1b | 0x22 | 0x26 | 0x2a | 0x2c | 0x2d | 0x2e
+            if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION =>
+        {
+            let unaligned = match op {
+                0x22 => R5900UnalignedOp::Lwl,
+                0x26 => R5900UnalignedOp::Lwr,
+                0x2a => R5900UnalignedOp::Swl,
+                0x2e => R5900UnalignedOp::Swr,
+                0x1a => R5900UnalignedOp::Ldl,
+                0x1b => R5900UnalignedOp::Ldr,
+                0x2c => R5900UnalignedOp::Sdl,
+                _ => R5900UnalignedOp::Sdr,
+            };
+            Effect::R5900Unaligned {
+                op: unaligned,
+                address: address(rs, imm as i16),
+                register: rt,
+            }
+        }
         0x1e | 0x1f if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION => {
             // The EE masks the low four bits after forming the address.
             // This effect describes the successful memory access.
@@ -1703,5 +1820,103 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn unaligned_pairs_round_trip_at_every_byte_offset_and_mmi_ops_lift() {
+        // Test sdl/sdr followed by ldl/ldr at every byte offset 0..8.
+        let value_64: u64 = 0x0123_4567_89ab_cdef;
+        for align in 0_i16..8 {
+            let base = 0x2000_u64;
+            let sdl_word = (0x2c_u32 << 26) | (4 << 21) | (5 << 16) | (((align + 7) as u16) as u32);
+            let sdr_word = (0x2d_u32 << 26) | (4 << 21) | (5 << 16) | ((align as u16) as u32);
+            let ldl_word = (0x1a_u32 << 26) | (4 << 21) | (6 << 16) | (((align + 7) as u16) as u32);
+            let ldr_word = (0x1b_u32 << 26) | (4 << 21) | (6 << 16) | ((align as u16) as u32);
+            let setup = instruction(
+                &record(0),
+                LiftStatus::Exact,
+                vec![put(4, constant(base, 64)), put(5, constant(value_64, 64))],
+            );
+            let mut insns = vec![setup];
+            for (idx, word) in [sdl_word, sdr_word, ldl_word, ldr_word]
+                .into_iter()
+                .enumerate()
+            {
+                let mut rec = record(word);
+                rec.address = 0x100004 + 4 * idx as u64;
+                let lifted = scalar(&rec, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+                assert_eq!(lifted.status, LiftStatus::Exact);
+                insns.push(lifted);
+            }
+            let mut ir = function(vec![IrBlock {
+                start: 0x100000,
+                successors: vec![],
+                instructions: insns,
+            }]);
+            ir.entry = 0x100000;
+            ir.schema_version = R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
+            let trace = run_ir(&ir, 1, 16).unwrap();
+            assert_eq!(trace.exit, Exit::Unresolved);
+            assert_eq!(
+                trace.machine.register("r5900_r6").unwrap() as u64,
+                value_64,
+                "unaligned 64-bit round-trip failed at offset {align}"
+            );
+        }
+
+        // Test swl/swr followed by lwl/lwr (including sign-extension) at every offset 0..4.
+        let value_32: u32 = 0x89ab_cdef;
+        for align in 0_i16..4 {
+            let base = 0x3000_u64;
+            let swl_word = (0x2a_u32 << 26) | (4 << 21) | (5 << 16) | (((align + 3) as u16) as u32);
+            let swr_word = (0x2e_u32 << 26) | (4 << 21) | (5 << 16) | ((align as u16) as u32);
+            let lwl_word = (0x22_u32 << 26) | (4 << 21) | (6 << 16) | (((align + 3) as u16) as u32);
+            let lwr_word = (0x26_u32 << 26) | (4 << 21) | (6 << 16) | ((align as u16) as u32);
+            let setup = instruction(
+                &record(0),
+                LiftStatus::Exact,
+                vec![
+                    put(4, constant(base, 64)),
+                    put(5, constant(u64::from(value_32), 64)),
+                ],
+            );
+            let mut insns = vec![setup];
+            for (idx, word) in [swl_word, swr_word, lwl_word, lwr_word]
+                .into_iter()
+                .enumerate()
+            {
+                let mut rec = record(word);
+                rec.address = 0x100004 + 4 * idx as u64;
+                let lifted = scalar(&rec, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+                assert_eq!(lifted.status, LiftStatus::Exact);
+                insns.push(lifted);
+            }
+            let mut ir = function(vec![IrBlock {
+                start: 0x100000,
+                successors: vec![],
+                instructions: insns,
+            }]);
+            ir.entry = 0x100000;
+            ir.schema_version = R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
+            let trace = run_ir(&ir, 1, 16).unwrap();
+            assert_eq!(
+                trace.machine.register("r5900_r6").unwrap() as u64,
+                (value_32 as i32 as i64) as u64,
+                "unaligned 32-bit round-trip failed at offset {align}"
+            );
+        }
+
+        // MMI 128-bit pcpyld, pcpyud, por, pand, pxor, pnor all lift Exact.
+        for word in [
+            0x7085_1389_u32, // pcpyld $v0, $a0, $a1
+            0x7085_13a9,     // pcpyud $v0, $a0, $a1
+            0x7080_14a9,     // por $v0, $a0, $zero
+            0x7043_1489,     // pand $v0, $v0, $v1
+            0x7043_14c9,     // pxor $v0, $v0, $v1
+            0x7043_14e9,     // pnor $v0, $v0, $v1
+        ] {
+            let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.status, LiftStatus::Exact, "MMI 0x{word:08x}");
+        }
     }
 }

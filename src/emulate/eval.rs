@@ -984,6 +984,70 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 };
                 self.write_slice(destination, u128::from(bits));
             }
+            Effect::R5900Unaligned {
+                op,
+                address,
+                register,
+            } => {
+                if *register >= 32 || address.address_bits != 32 {
+                    return Err(Stop::Unmodeled("malformed R5900 unaligned transfer".into()));
+                }
+                let ea = (self.address(address)? as u32) as u64;
+                let width: usize = if op.is_64() { 8 } else { 4 };
+                let k = (ea & (width as u64 - 1)) as usize;
+                let aligned = ea & !(width as u64 - 1);
+                if op.is_store() {
+                    let source = if *register == 0 {
+                        0_u64
+                    } else {
+                        self.read(&Location::Register {
+                            slice: crate::ir::r5900_gpr_slice(*register, 64),
+                        })? as u64
+                    };
+                    let reg_bytes = source.to_le_bytes();
+                    if op.is_left() {
+                        let count = k + 1;
+                        for i in 0..count {
+                            self.store(
+                                aligned + i as u64,
+                                8,
+                                u128::from(reg_bytes[width - count + i]),
+                            )?;
+                        }
+                    } else {
+                        let count = width - k;
+                        for i in 0..count {
+                            self.store(ea + i as u64, 8, u128::from(reg_bytes[i]))?;
+                        }
+                    }
+                } else if *register != 0 {
+                    let prev = self.read(&Location::Register {
+                        slice: crate::ir::r5900_gpr_slice(*register, 64),
+                    })? as u64;
+                    let mut bytes = prev.to_le_bytes();
+                    if op.is_left() {
+                        let count = k + 1;
+                        for i in 0..count {
+                            bytes[width - count + i] = self.load(aligned + i as u64, 8)? as u8;
+                        }
+                    } else {
+                        let count = width - k;
+                        for i in 0..count {
+                            bytes[i] = self.load(ea + i as u64, 8)? as u8;
+                        }
+                    }
+                    let merged = u64::from_le_bytes(bytes);
+                    let final_val = if !op.is_64() && (op.is_left() || k == 0) {
+                        (merged as u32 as i32 as i64) as u64
+                    } else {
+                        merged
+                    };
+                    self.write_slice(
+                        &crate::ir::r5900_gpr_slice(*register, 64),
+                        u128::from(final_val),
+                    );
+                }
+            }
             Effect::X86BitCount {
                 op,
                 destination,

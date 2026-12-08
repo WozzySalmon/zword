@@ -1451,6 +1451,111 @@ impl Machine {
                 };
                 self.stage_register(staged, index, destination, result, false)?;
             }
+            Effect::R5900Unaligned {
+                op,
+                address,
+                register,
+            } => {
+                if *register >= 32 || address.address_bits != 32 {
+                    return unmodeled("malformed R5900 unaligned transfer");
+                }
+                let ea = self.address(address)?;
+                let width: usize = if op.is_64() { 8 } else { 4 };
+                if op.is_store() {
+                    let source = if *register == 0 {
+                        Some(0_u64)
+                    } else {
+                        self.slice(&r5900_gpr_slice(*register, 64))?
+                            .map(|v| v as u64)
+                    };
+                    if let Some(ea) = ea {
+                        let ea = (ea as u32) as u64;
+                        let k = (ea & (width as u64 - 1)) as usize;
+                        let aligned = ea & !(width as u64 - 1);
+                        let reg_bytes = source.map(u64::to_le_bytes);
+                        if op.is_left() {
+                            let count = k + 1;
+                            for i in 0..count {
+                                let byte = reg_bytes.map(|b| u128::from(b[width - count + i]));
+                                self.stage_store(
+                                    staged,
+                                    index,
+                                    Some(u128::from(aligned + i as u64)),
+                                    8,
+                                    byte,
+                                )?;
+                            }
+                        } else {
+                            let count = width - k;
+                            for i in 0..count {
+                                let byte = reg_bytes.map(|b| u128::from(b[i]));
+                                self.stage_store(
+                                    staged,
+                                    index,
+                                    Some(u128::from(ea + i as u64)),
+                                    8,
+                                    byte,
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.stage_store(staged, index, None, (width * 8) as u16, None)?;
+                    }
+                } else if *register != 0 {
+                    let prev = self
+                        .slice(&r5900_gpr_slice(*register, 64))?
+                        .map(|v| v as u64);
+                    let result = match (ea, prev) {
+                        (Some(ea), Some(prev)) => {
+                            let ea = (ea as u32) as u64;
+                            let k = (ea & (width as u64 - 1)) as usize;
+                            let aligned = ea & !(width as u64 - 1);
+                            let mut bytes = prev.to_le_bytes();
+                            let mut ok = true;
+                            if op.is_left() {
+                                let count = k + 1;
+                                for i in 0..count {
+                                    match self.load(aligned + i as u64, 8) {
+                                        Some(b) => bytes[width - count + i] = b as u8,
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let count = width - k;
+                                for i in 0..count {
+                                    match self.load(ea + i as u64, 8) {
+                                        Some(b) => bytes[i] = b as u8,
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            ok.then(|| {
+                                let merged = u64::from_le_bytes(bytes);
+                                let final_val = if !op.is_64() && (op.is_left() || k == 0) {
+                                    (merged as u32 as i32 as i64) as u64
+                                } else {
+                                    merged
+                                };
+                                u128::from(final_val)
+                            })
+                        }
+                        _ => None,
+                    };
+                    self.stage_register(
+                        staged,
+                        index,
+                        &r5900_gpr_slice(*register, 64),
+                        result,
+                        false,
+                    )?;
+                }
+            }
             Effect::StoreWords32 { address, values } => {
                 if address.address_bits != 32 {
                     return unmodeled("word store address width");

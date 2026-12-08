@@ -840,6 +840,23 @@ fn render_instructions(
                     let args: Vec<String> = sources.iter().map(|s| expression.value(s)).collect();
                     assignment(binding, format!("r5900_{}({})", op.name(), args.join(", ")))
                 }
+                Effect::R5900Unaligned {
+                    op,
+                    address,
+                    register,
+                } => {
+                    let memory = expression.read(&Variable::Memory);
+                    let address = expression.address(address);
+                    let value = if *register == 0 {
+                        "0".to_owned()
+                    } else {
+                        expression.slice(&crate::ir::r5900_gpr_slice(*register, 64))
+                    };
+                    assignment(
+                        binding,
+                        format!("r5900_{}({memory}, {address}, {value})", op.name()),
+                    )
+                }
                 Effect::StoreWords32 { address, values } => {
                     use std::fmt::Write as _;
 

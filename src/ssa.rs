@@ -922,6 +922,27 @@ fn effect_access(
             value_reads(sources, &mut access.reads, remaining_nodes)?;
             access.writes = Writes::One(register(&destination.root));
         }
+        Effect::R5900Unaligned {
+            op,
+            address,
+            register: gpr,
+        } => {
+            if *gpr >= 32 || address.address_bits != 32 || address.segment.is_some() {
+                return Err(SsaIssue::SourceSchema);
+            }
+            address_reads(address, &mut access.reads);
+            access.reads.insert(Variable::Memory);
+            if *gpr != 0 {
+                access
+                    .reads
+                    .insert(register(&r5900_gpr_slice(*gpr, 128).root));
+            }
+            if op.is_store() {
+                access.writes = Writes::One(Variable::Memory);
+            } else if *gpr != 0 {
+                access.writes = Writes::One(register(&r5900_gpr_slice(*gpr, 128).root));
+            }
+        }
         Effect::StoreWords32 { address, values } => {
             // ARM32 VFP register lists can store up to 32 words.
             let max_words = if schema_version >= ARM32_TRANSFERS_IR_SCHEMA_VERSION {

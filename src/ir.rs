@@ -2479,6 +2479,47 @@ impl R5900FloatOp {
     }
 }
 
+/// R5900 little-endian unaligned partial-word / partial-doubleword transfers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900UnalignedOp {
+    Lwl,
+    Lwr,
+    Swl,
+    Swr,
+    Ldl,
+    Ldr,
+    Sdl,
+    Sdr,
+}
+
+impl R5900UnalignedOp {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Lwl => "lwl",
+            Self::Lwr => "lwr",
+            Self::Swl => "swl",
+            Self::Swr => "swr",
+            Self::Ldl => "ldl",
+            Self::Ldr => "ldr",
+            Self::Sdl => "sdl",
+            Self::Sdr => "sdr",
+        }
+    }
+
+    pub(crate) const fn is_store(self) -> bool {
+        matches!(self, Self::Swl | Self::Swr | Self::Sdl | Self::Sdr)
+    }
+
+    pub(crate) const fn is_64(self) -> bool {
+        matches!(self, Self::Ldl | Self::Ldr | Self::Sdl | Self::Sdr)
+    }
+
+    pub(crate) const fn is_left(self) -> bool {
+        matches!(self, Self::Lwl | Self::Swl | Self::Ldl | Self::Sdl)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
@@ -2533,6 +2574,13 @@ pub enum Effect {
         op: R5900FloatOp,
         destination: RegisterSlice,
         sources: Vec<Value>,
+    },
+    /// Little-endian R5900 unaligned partial-word or partial-doubleword load
+    /// or store (`lwl`, `lwr`, `swl`, `swr`, `ldl`, `ldr`, `sdl`, `sdr`).
+    R5900Unaligned {
+        op: R5900UnalignedOp,
+        address: EffectiveAddress,
+        register: u8,
     },
     /// Store consecutive little-endian 32-bit words from pre-instruction
     /// values, adding four to the 32-bit address after each word. Models a
