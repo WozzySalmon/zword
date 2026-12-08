@@ -158,10 +158,12 @@ pub enum AbiId {
     MipsN32,
     /// Scalar subset of MIPS N64 (either byte order).
     MipsN64,
+    /// PlayStation 2 Emotion Engine (R5900) EABI64.
+    R5900Eabi64,
 }
 
 impl AbiId {
-    pub const ALL: [AbiId; 23] = [
+    pub const ALL: [AbiId; 24] = [
         Self::SysvAmd64,
         Self::MicrosoftX64,
         Self::Aapcs64,
@@ -185,6 +187,7 @@ impl AbiId {
         Self::Mips32O32,
         Self::MipsN32,
         Self::MipsN64,
+        Self::R5900Eabi64,
     ];
 
     pub const fn model(self) -> &'static AbiModel {
@@ -212,6 +215,7 @@ impl AbiId {
             Self::Mips32O32 => &MIPS32_O32,
             Self::MipsN32 => &MIPS_N32,
             Self::MipsN64 => &MIPS_N64,
+            Self::R5900Eabi64 => &R5900_EABI64,
         }
     }
 
@@ -248,6 +252,7 @@ impl AbiId {
             ("pe", _) if arm32 => Some(Self::Aapcs32Vfp),
             ("elf" | "macho", _) if arm32 => Some(Self::Aapcs32),
             ("elf" | "ps-x-exe", "mipsel") => Some(Self::MipsO32),
+            ("elf", crate::mips::R5900_ARCHITECTURE) => Some(Self::R5900Eabi64),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64d),
             ("elf", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
             ("elf", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
@@ -767,6 +772,75 @@ pub static MIPS_N64: AbiModel = AbiModel {
     paired_slots: false,
     stack_packing: StackPacking::Slots,
     variadic: VariadicRule::FloatsAsIntegers,
+};
+
+/// PlayStation 2 Emotion Engine (R5900) EABI64: 8 integer argument registers
+/// (`$a0-$a7` = `$4-$11`), 8 single-precision float argument registers
+/// (`$f12-$f19`), `$v0-$v1`/`$f0` return registers, and `$s0-$s7`, `$gp`, `$sp`,
+/// `$fp`, `$f20-$f31` callee-saved.
+pub static R5900_EABI64: AbiModel = AbiModel {
+    id: AbiId::R5900Eabi64,
+    name: "r5900_eabi64",
+    data_model: DataModel::Ilp32,
+    int_args: &[
+        "r5900_r4",
+        "r5900_r5",
+        "r5900_r6",
+        "r5900_r7",
+        "r5900_r8",
+        "r5900_r9",
+        "r5900_r10",
+        "r5900_r11",
+    ],
+    fp_args: &[
+        "r5900_f12",
+        "r5900_f13",
+        "r5900_f14",
+        "r5900_f15",
+        "r5900_f16",
+        "r5900_f17",
+        "r5900_f18",
+        "r5900_f19",
+    ],
+    int_ret: &["r5900_r2", "r5900_r3"],
+    fp_ret: &["r5900_f0"],
+    preserved: &[
+        "r5900_r16",
+        "r5900_r17",
+        "r5900_r18",
+        "r5900_r19",
+        "r5900_r20",
+        "r5900_r21",
+        "r5900_r22",
+        "r5900_r23",
+        "r5900_r28",
+        "r5900_r29",
+        "r5900_r30",
+        "r5900_f20",
+        "r5900_f21",
+        "r5900_f22",
+        "r5900_f23",
+        "r5900_f24",
+        "r5900_f25",
+        "r5900_f26",
+        "r5900_f27",
+        "r5900_f28",
+        "r5900_f29",
+        "r5900_f30",
+        "r5900_f31",
+    ],
+    partially_preserved: &[],
+    indirect_result: None,
+    extra_inputs: &[],
+    stack_pointer: "r5900_r29",
+    return_address_bytes: 0,
+    stack_arg_base: 0,
+    stack_slot: 8,
+    shadow: 0,
+    callee_pops: false,
+    paired_slots: false,
+    stack_packing: StackPacking::Slots,
+    variadic: VariadicRule::SameAsNamed,
 };
 
 /// MIPS N32: N64's registers and slots with 32-bit pointers; the even
@@ -1461,7 +1535,7 @@ pub fn assign(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         AbiId::Ppc64ElfV2 | AbiId::Ppc64ElfV1 | AbiId::Ppc32Sysv => power(model, shape),
         AbiId::Sparc32 | AbiId::Sparc64 => sparc(model, shape),
         AbiId::Mips32O32 => mips_o32(model, shape),
-        AbiId::MipsN32 | AbiId::MipsN64 => mips_n64(model, shape),
+        AbiId::MipsN32 | AbiId::MipsN64 | AbiId::R5900Eabi64 => mips_n64(model, shape),
     };
     let incomplete = out.params.iter().any(|param| {
         !param.certain
@@ -2662,7 +2736,7 @@ mod tests {
     use super::*;
     use crate::ir::CallConvention;
 
-    fn ir_pairs() -> [(CallConvention, &'static AbiModel); 15] {
+    fn ir_pairs() -> [(CallConvention, &'static AbiModel); 16] {
         [
             (CallConvention::Sparc32, &SPARC32),
             (CallConvention::Sparc64, &SPARC64),
@@ -2673,6 +2747,7 @@ mod tests {
             (CallConvention::Mips32O32, &MIPS32_O32),
             (CallConvention::MipsN32, &MIPS_N32),
             (CallConvention::MipsN64, &MIPS_N64),
+            (CallConvention::R5900Eabi64, &R5900_EABI64),
             (CallConvention::SysvAmd64, &SYSV_AMD64),
             (CallConvention::MicrosoftX64, &MICROSOFT_X64),
             (CallConvention::Aapcs64, &AAPCS64),
@@ -2731,7 +2806,9 @@ mod tests {
                     .map(|name| format!("{prefix}{}", &name["sparc_".len()..])),
             );
         }
-        for prefix in ["mips32_r", "mips32_f", "mips64_r", "mips64_f"] {
+        for prefix in [
+            "mips32_r", "mips32_f", "mips64_r", "mips64_f", "r5900_r", "r5900_f",
+        ] {
             universe.extend((0..32).map(|n| format!("{prefix}{n}")));
         }
         universe.extend(
@@ -2756,8 +2833,8 @@ mod tests {
     fn every_id_resolves_to_its_own_model() {
         for id in AbiId::ALL {
             assert_eq!(id.model().id, id);
-            // N32: 32-bit pointers in 8-byte argument slots.
-            if id == AbiId::MipsN32 {
+            // N32 and PS2 EABI64: 32-bit pointers in 8-byte argument slots.
+            if matches!(id, AbiId::MipsN32 | AbiId::R5900Eabi64) {
                 continue;
             }
             assert_eq!(

@@ -80,6 +80,7 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => &["mips64_r3", "mips64_f0", "mips64_f2"],
+        CallConvention::R5900Eabi64 => &["r5900_r3", "r5900_f0"],
         CallConvention::GoInternalArm64 => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",

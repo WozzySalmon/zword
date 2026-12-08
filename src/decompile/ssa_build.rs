@@ -347,6 +347,7 @@ fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
     if instruction.status != LiftStatus::Exact
         && !crate::ir::mips_divide_partial(instruction)
         && !crate::ir::r5900_float_memory_partial(instruction)
+        && !crate::ir::r5900_scalar_memory_partial(instruction)
         && !crate::ir::power_defined_domain_partial(instruction)
         && !crate::mips64_ir::defined_domain_partial(instruction)
     {
@@ -3515,6 +3516,29 @@ const PRESERVED_CANDIDATES: &[&str] = &[
     "mips64_r28",
     "mips64_r29",
     "mips64_r30",
+    "r5900_r16",
+    "r5900_r17",
+    "r5900_r18",
+    "r5900_r19",
+    "r5900_r20",
+    "r5900_r21",
+    "r5900_r22",
+    "r5900_r23",
+    "r5900_r28",
+    "r5900_r29",
+    "r5900_r30",
+    "r5900_f20",
+    "r5900_f21",
+    "r5900_f22",
+    "r5900_f23",
+    "r5900_f24",
+    "r5900_f25",
+    "r5900_f26",
+    "r5900_f27",
+    "r5900_f28",
+    "r5900_f29",
+    "r5900_f30",
+    "r5900_f31",
 ];
 
 const MIPS_PRESERVED: &[&str] = &[
@@ -4326,7 +4350,7 @@ impl<'a> Builder<'a> {
                     .unwrap_or(ReturnKind::X86);
                 let integer = match kind {
                     ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")),
-                    ReturnKind::Mips => lookup("mips_r2"),
+                    ReturnKind::Mips => lookup("mips_r2").or_else(|| lookup("r5900_r2")),
                     ReturnKind::Register | ReturnKind::Arm32 => lookup("x0")
                         .or_else(|| lookup("arm_r0"))
                         .or_else(|| lookup("a0"))
@@ -4355,6 +4379,11 @@ impl<'a> Builder<'a> {
                         .last()
                         .is_some_and(|last| self.float_sites.returns.contains(&last.address))
                     && let Some(var) = lookup("xmm0")
+                {
+                    result.push((RetLoc::Vector(var), var));
+                }
+                if kind == ReturnKind::Mips
+                    && let Some(var) = lookup("r5900_f0")
                 {
                     result.push((RetLoc::Vector(var), var));
                 }
@@ -5485,6 +5514,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => Some("mips64_r2"),
+        CallConvention::R5900Eabi64 => Some("r5900_r2"),
         CallConvention::GoInternalAmd64 => Some("rax"),
         // The runtime write barrier's buffer pointer.
         CallConvention::GoWriteBarrierAmd64 => Some("r11"),

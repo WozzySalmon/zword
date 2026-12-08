@@ -459,6 +459,43 @@ pub(crate) fn decode(address: u64, bytes: &[u8]) -> Option<Decoded> {
     Some(decoded)
 }
 
+/// Standard Emotion Engine non-leaf function prologue at the start of `bytes`:
+/// `addiu $sp, $sp, -N` (negative 8-byte-aligned frame `>= 16`) followed within
+/// five instructions by `sd`, `sq`, or `sw` of `$ra` at a non-negative offset
+/// from `$sp`.
+///
+/// Returns the byte offset of the `$ra` save instruction so the scanner
+/// advances past it without emitting duplicate candidates inside the frame.
+pub(crate) fn frame_sequence(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let word = |index: usize| -> Option<u32> {
+        let start = index * 4;
+        Some(u32::from_le_bytes(
+            bytes.get(start..start + 4)?.try_into().ok()?,
+        ))
+    };
+    let w0 = word(0)?;
+    // addiu $sp, $sp, -N where N >= 16 and 8-byte aligned.
+    if (w0 & 0xffff_8007) != 0x27bd_8000 || (w0 & 0xffff) > 0xfff0 {
+        return None;
+    }
+    for index in 1..=5 {
+        let Some(wk) = word(index) else {
+            break;
+        };
+        let op = wk >> 26;
+        let rs = (wk >> 21) & 31;
+        let rt = (wk >> 16) & 31;
+        let offset = (wk as u16) as i16;
+        if rs == 29 && rt == 31 && matches!(op, 0x3f | 0x1f | 0x2b) && offset >= 0 {
+            return Some(index * 4);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +538,25 @@ mod tests {
         assert!(!is_branch_likely(0x4501_fffe));
         assert!(!is_branch_likely(0x58c1_0004));
         assert!(!is_branch_likely(0x4507_0004));
+    }
+
+    #[test]
+    fn recognizes_r5900_non_leaf_frame_prologues() {
+        let encode =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        // addiu $sp, $sp, -0x30; sd $s0, 0x10($sp); sd $ra, 0x20($sp)
+        let sd_prologue = encode(&[0x27bd_ffd0, 0xffb0_0010, 0xffbf_0020]);
+        assert_eq!(frame_sequence(&sd_prologue), Some(8));
+        // addiu $sp, $sp, -0x40; sq $ra, 0x20($sp)
+        let sq_prologue = encode(&[0x27bd_ffc0, 0x7fbf_0020]);
+        assert_eq!(frame_sequence(&sq_prologue), Some(4));
+        // Positive stack adjustment (epilogue) is rejected.
+        let epilogue = encode(&[0x27bd_0030, 0xffbf_0020]);
+        assert_eq!(frame_sequence(&epilogue), None);
+        // Unaligned frame or missing $ra save is rejected.
+        let unaligned = encode(&[0x27bd_ffec, 0xffbf_0010]);
+        assert_eq!(frame_sequence(&unaligned), None);
+        let no_ra = encode(&[0x27bd_ffd0, 0xffb0_0010, 0x0000_0000]);
+        assert_eq!(frame_sequence(&no_ra), None);
     }
 }

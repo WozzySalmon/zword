@@ -392,6 +392,7 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
         ("elf" | "pe" | "macho", isa) if crate::aarch64::is_aarch64(isa) => {
             Some(CallConvention::Aapcs64)
         }
+        ("elf", crate::mips::R5900_ARCHITECTURE) => Some(CallConvention::R5900Eabi64),
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
         ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
             .map(crate::power_ir::convention)
@@ -827,6 +828,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => super::abi::MIPS_N64.int_args,
+        CallConvention::R5900Eabi64 => super::abi::R5900_EABI64.int_args,
         // Go's register ABI (`ABIInternal`, Go 1.17 and later): the integer
         // argument registers in assignment order, as the Go internal ABI
         // specification lists them.
@@ -870,6 +872,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => Some("mips64_r29"),
+        CallConvention::R5900Eabi64 => Some("r5900_r29"),
         CallConvention::I386(_) => Some("esp"),
         _ => None,
     }
@@ -903,7 +906,8 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsN32
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
-        | CallConvention::MipsN64Be => Some(0),
+        | CallConvention::MipsN64Be
+        | CallConvention::R5900Eabi64 => Some(0),
         // i386: the arguments start at the stack pointer of the call.
         CallConvention::I386(_) => Some(0),
         _ => None,
@@ -939,7 +943,8 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsN32
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
-        | CallConvention::MipsN64Be => Some(0),
+        | CallConvention::MipsN64Be
+        | CallConvention::R5900Eabi64 => Some(0),
         // i386: above the four-byte return address.
         CallConvention::I386(_) => Some(4),
         _ => None,
@@ -2280,19 +2285,54 @@ fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option
 
 /// `value` as an offset from the stack pointer at function entry.
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    let value = function.values.get(value as usize)?;
-    let leaf = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
-        Some(Op::LiveIn(var)) if *var == sp => Some(None),
-        Some(Op::Const(constant)) => Some(Some(constant.get())),
-        _ => None,
+    // Unwrap zero-offset width conversions (`Ext`, `Extract`, `Insert`) that
+    // wrap 32/64-bit stack offsets inside wider register roots (e.g. 128-bit
+    // R5900 GPRs).
+    let mut value_id = value;
+    for _ in 0..4 {
+        let current = function.values.get(value_id as usize)?;
+        match current.op {
+            Op::Ext { v, .. } | Op::Extract { v, lo: 0 } | Op::Insert { v, lo: 0, .. } if !matches!(current.op, Op::Extract { .. } if matches!(function.values.get(v as usize).map(|inner| &inner.op), Some(Op::LiveIn(var)) if *var == sp)) =>
+            {
+                value_id = v;
+            }
+            _ => break,
+        }
+    }
+    let value = function.values.get(value_id as usize)?;
+    let is_sp = |id: ValueId| match function.values.get(id as usize) {
+        Some(v) if matches!(v.op, Op::LiveIn(var) if var == sp) => true,
+        // Wide register roots (such as 128-bit R5900 GPRs) address memory
+        // through their low 32- or 64-bit slice.
+        Some(v) if matches!(v.bits, 32 | 64) => match v.op {
+            Op::Extract { v: inner, lo: 0 } => matches!(
+                function.values.get(inner as usize).map(|inner| &inner.op),
+                Some(Op::LiveIn(var)) if *var == sp
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+    let leaf = |id: ValueId| {
+        if is_sp(id) {
+            Some(None)
+        } else if let Some(Op::Const(constant)) =
+            function.values.get(id as usize).map(|value| &value.op)
+        {
+            Some(Some(constant.get()))
+        } else {
+            None
+        }
     };
     let signed = |constant: u128| match value.bits {
         64 => Some(constant as u64 as i64),
         32 => Some(i64::from(constant as u32 as i32)),
         _ => None,
     };
+    if is_sp(value_id) {
+        return Some(0);
+    }
     match &value.op {
-        Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
             (None, Some(constant)) | (Some(constant), None) => signed(constant),
             _ => None,
@@ -2360,10 +2400,14 @@ impl Frame {
                         }
                     }
                 }
-                // The parts of a stack address are not uses of it.
+                // The parts of a stack address (and width-reshaping wrappers
+                // around them) are not uses of it; any consumer that stores or
+                // passes the wrapped value marks it escaped via
+                // `entry_stack_offset`.
                 Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                     if matches!(function.value(*b).op, Op::Const(_))
                         || matches!(function.value(*a).op, Op::Const(_)) => {}
+                Op::Ext { .. } | Op::Extract { lo: 0, .. } | Op::Insert { lo: 0, .. } => {}
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
         }
@@ -2609,6 +2653,7 @@ fn reads_are_asked(convention: CallConvention) -> bool {
             | CallConvention::MipsN32Be
             | CallConvention::MipsN64
             | CallConvention::MipsN64Be
+            | CallConvention::R5900Eabi64
     )
 }
 
