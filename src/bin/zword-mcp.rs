@@ -9176,6 +9176,7 @@ impl Zword {
                     artifact::ArtifactKind::Elf
                         | artifact::ArtifactKind::Pe
                         | artifact::ArtifactKind::PsxExe
+                        | artifact::ArtifactKind::Dol
                         | artifact::ArtifactKind::Xbe
                         | artifact::ArtifactKind::CoffObject
                         | artifact::ArtifactKind::MachO
@@ -13220,12 +13221,12 @@ const IMPORT_NEXT_INSPECT: &str =
 /// Only headers are read. No index is built and no code is decoded. A file
 /// whose kind cannot be read gets no summary: the import itself succeeded.
 fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
-    use artifact::ArtifactKind::{Elf, MachO, Pe, PsxExe};
+    use artifact::ArtifactKind::{Dol, Elf, MachO, Pe, PsxExe};
     let Ok(kind) = artifact::kind(path) else {
         return (None, IMPORT_NEXT_INSPECT);
     };
     let mut observed = json!({ "kind": kind });
-    if !matches!(kind, Elf | Pe | MachO | PsxExe) {
+    if !matches!(kind, Elf | Pe | MachO | PsxExe | Dol) {
         return (Some(observed), IMPORT_NEXT_INSPECT);
     }
     // The same header read as inspect_artifact, with no member or table page.

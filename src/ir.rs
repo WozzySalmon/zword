@@ -1277,6 +1277,7 @@ impl CallConvention {
                 Some(Self::Aapcs64)
             }
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64),
+            (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
                 .map(crate::power_ir::convention)
                 .or_else(|| {
@@ -3485,7 +3486,11 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                 .filter(|_| graph.format == "elf")
                 .map(|xlen| crate::riscv_ir::lift_block(block, xlen).into_iter());
             let mut power = crate::power::Variant::for_architecture(&graph.architecture)
-                .filter(|_| graph.format == "elf")
+                .filter(|&variant| {
+                    graph.format == "elf"
+                        || (graph.format == crate::dol::FORMAT
+                            && variant == crate::power::Variant::Ppc32)
+                })
                 .map(|variant| {
                     crate::power_ir::lift_block(block, variant, graph.entry).into_iter()
                 });

@@ -188,8 +188,8 @@ fn analyzer_version(
         return RISCV_ANALYZER;
     }
     if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::power::Variant::for_architecture(architecture).is_some()
+        && ((format == "elf" && crate::power::Variant::for_architecture(architecture).is_some())
+            || (format == crate::dol::FORMAT && architecture == crate::power::PPC32_ARCHITECTURE))
     {
         return POWER_ANALYZER;
     }
