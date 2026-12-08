@@ -250,6 +250,46 @@ pub(crate) fn call_target(image: &crate::image::Image, variant: Variant, target:
         .unwrap_or(target)
 }
 
+/// Standard 32-bit PowerPC non-leaf function prologue at the start of `bytes`:
+/// - `stwu r1, -N(r1)` (negative 8-byte-aligned frame `>= 16`) followed within
+///   three instructions by `mflr r0`, or
+/// - `mflr r0` followed by `stwu r1, -N(r1)` or `stw r0, 4(r1); stwu r1, -N(r1)`.
+///
+/// Returns the byte offset of the second landmark instruction so the scanner
+/// advances past it and does not emit a duplicate candidate inside the frame.
+pub(crate) fn frame_sequence(variant: Variant, bytes: &[u8]) -> Option<usize> {
+    if variant != Variant::Ppc32 || bytes.len() < 8 {
+        return None;
+    }
+    let word = |index: usize| -> Option<u32> {
+        let start = index * 4;
+        Some(variant.word(bytes.get(start..start + 4)?.try_into().ok()?))
+    };
+    let is_stwu_sp_neg = |w: u32| (w & 0xffff_8007) == 0x9421_8000 && (w & 0xffff) <= 0xfff0;
+    const MFLR_R0: u32 = 0x7c08_02a6;
+    const STW_R0_4_R1: u32 = 0x9001_0004;
+
+    let w0 = word(0)?;
+    if is_stwu_sp_neg(w0) {
+        for index in 1..=3 {
+            if word(index) == Some(MFLR_R0) {
+                return Some(index * 4);
+            }
+        }
+        return None;
+    }
+    if w0 == MFLR_R0 {
+        let w1 = word(1)?;
+        if is_stwu_sp_neg(w1) {
+            return Some(4);
+        }
+        if w1 == STW_R0_4_R1 && word(2).is_some_and(is_stwu_sp_neg) {
+            return Some(8);
+        }
+    }
+    None
+}
+
 /// The instruction words of a record's hex bytes (file order), for the
 /// lifter and scanners.
 pub(crate) fn record_words(variant: Variant, hex: &str) -> Option<(u32, Option<u32>)> {
@@ -333,5 +373,26 @@ mod tests {
         // Other words, or 32-bit code, keep the target.
         assert_eq!(global_entry(Variant::Ppc64Le, 0x1001_02e8, &[0; 8]), None);
         assert_eq!(global_entry(Variant::Ppc32, 0x1001_02e8, &before), None);
+    }
+
+    #[test]
+    fn recognizes_ppc32_non_leaf_frame_prologues() {
+        let encode =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_be_bytes()).collect() };
+        // stwu r1, -0x20(r1); mflr r0
+        let stwu_mflr = encode(&[0x9421_ffe0, 0x7c08_02a6]);
+        assert_eq!(frame_sequence(Variant::Ppc32, &stwu_mflr), Some(4));
+        assert_eq!(frame_sequence(Variant::Ppc64, &stwu_mflr), None);
+        // stwu r1, -0x40(r1); stmw r29, 0x34(r1); mflr r0
+        let stwu_stmw_mflr = encode(&[0x9421_ffc0, 0xbfa1_0034, 0x7c08_02a6]);
+        assert_eq!(frame_sequence(Variant::Ppc32, &stwu_stmw_mflr), Some(8));
+        // mflr r0; stw r0, 4(r1); stwu r1, -0x18(r1)
+        let mflr_stw_stwu = encode(&[0x7c08_02a6, 0x9001_0004, 0x9421_ffe8]);
+        assert_eq!(frame_sequence(Variant::Ppc32, &mflr_stw_stwu), Some(8));
+        // Positive stack adjustment or unaligned frame is rejected.
+        let positive = encode(&[0x9421_0020, 0x7c08_02a6]);
+        assert_eq!(frame_sequence(Variant::Ppc32, &positive), None);
+        let unaligned = encode(&[0x9421_ffec, 0x7c08_02a6]);
+        assert_eq!(frame_sequence(Variant::Ppc32, &unaligned), None);
     }
 }
