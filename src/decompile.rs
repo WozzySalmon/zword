@@ -816,6 +816,10 @@ fn render_instructions(
                         assignment(binding, format!("load128({memory}, {address})"))
                     }
                 }
+                Effect::R5900Float { op, sources, .. } => {
+                    let args: Vec<String> = sources.iter().map(|s| expression.value(s)).collect();
+                    assignment(binding, format!("r5900_{}({})", op.name(), args.join(", ")))
+                }
                 Effect::StoreWords32 { address, values } => {
                     use std::fmt::Write as _;
 

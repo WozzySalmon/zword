@@ -969,6 +969,20 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 self.pending.push(Pending::Flags(flags));
             }
+            Effect::R5900Float {
+                op,
+                destination,
+                sources,
+            } => {
+                let mut evaluated = Vec::with_capacity(sources.len());
+                for source in sources {
+                    evaluated.push(self.value(source)? as u32);
+                }
+                let Some(bits) = op.eval(&evaluated) else {
+                    return Err(Stop::Unmodeled(format!("malformed r5900_{}", op.name())));
+                };
+                self.write_slice(destination, u128::from(bits));
+            }
             Effect::X86BitCount {
                 op,
                 destination,

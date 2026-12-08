@@ -8,8 +8,8 @@ use crate::analysis::{Block, InstructionRecord, MIPS_BEFORE_SLOT, MIPS_SLOT_END}
 use crate::ir::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, InstructionIr,
     LiftStatus, Location, MipsPredicate, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
-    R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, RegisterSlice,
-    SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
+    R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, R5900FloatOp,
+    RegisterSlice, SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
 };
 use crate::mips::{BranchCondition, Control, Decoded};
 
@@ -123,6 +123,277 @@ fn decode(record: &InstructionRecord) -> Option<(u32, Decoded)> {
         .map(|decoded| (u32::from_le_bytes(bytes), decoded))
 }
 
+fn fpr_slice(index: u8) -> RegisterSlice {
+    RegisterSlice {
+        root: format!("r5900_f{index}").into(),
+        low_bit: 0,
+        bits: 32,
+    }
+}
+
+fn read_fpr(index: u8) -> Value {
+    read(Location::Register {
+        slice: fpr_slice(index),
+    })
+}
+
+fn acc_slice() -> RegisterSlice {
+    RegisterSlice {
+        root: "r5900_acc".into(),
+        low_bit: 0,
+        bits: 32,
+    }
+}
+
+fn fp_cc_slice() -> RegisterSlice {
+    RegisterSlice {
+        root: "r5900_fp_cc".into(),
+        low_bit: 0,
+        bits: 1,
+    }
+}
+
+fn hilo_loc(name: &'static str) -> Location {
+    Location::Register {
+        slice: RegisterSlice {
+            root: name.into(),
+            low_bit: 0,
+            bits: 64,
+        },
+    }
+}
+
+fn multiply_effects(
+    lo_name: &'static str,
+    hi_name: &'static str,
+    rs: u8,
+    rt: u8,
+    rd: u8,
+    signed: bool,
+    accumulate: bool,
+) -> Vec<Effect> {
+    let product = binary(
+        BinaryOp::Multiply,
+        extend(reg(rs, 32), 64, signed),
+        extend(reg(rt, 32), 64, signed),
+        64,
+    );
+    let total = if accumulate {
+        let acc_hi = binary(
+            BinaryOp::ShiftLeft,
+            read(hilo_loc(hi_name)),
+            constant(32, 64),
+            64,
+        );
+        let acc_lo = binary(
+            BinaryOp::And,
+            read(hilo_loc(lo_name)),
+            constant(u64::from(u32::MAX), 64),
+            64,
+        );
+        binary(
+            BinaryOp::Add,
+            binary(BinaryOp::Or, acc_hi, acc_lo, 64),
+            product,
+            64,
+        )
+    } else {
+        product
+    };
+    let lo = binary(
+        BinaryOp::ShiftArithmeticRight,
+        binary(BinaryOp::ShiftLeft, total.clone(), constant(32, 64), 64),
+        constant(32, 64),
+        64,
+    );
+    let hi = binary(BinaryOp::ShiftArithmeticRight, total, constant(32, 64), 64);
+    let mut effects = vec![
+        write(hilo_loc(lo_name), lo.clone()),
+        write(hilo_loc(hi_name), hi),
+    ];
+    if rd != 0 {
+        effects.push(put(rd, lo));
+    }
+    effects
+}
+
+fn divide_effects(
+    lo_name: &'static str,
+    hi_name: &'static str,
+    rs: u8,
+    rt: u8,
+    signed: bool,
+) -> Vec<Effect> {
+    let half = |remainder| {
+        extend(
+            Value::MipsDivide {
+                left: Box::new(reg(rs, 32)),
+                right: Box::new(reg(rt, 32)),
+                signed,
+                remainder,
+            },
+            64,
+            true,
+        )
+    };
+    vec![
+        write(hilo_loc(lo_name), half(false)),
+        write(hilo_loc(hi_name), half(true)),
+    ]
+}
+
+fn cop1_scalar(word: u32) -> Option<Effect> {
+    let rs = ((word >> 21) & 31) as u8;
+    let rt = ((word >> 16) & 31) as u8;
+    let rd = ((word >> 11) & 31) as u8;
+    let fd = ((word >> 6) & 31) as u8;
+    let function = word & 63;
+    match rs {
+        0 if word & 0x7ff == 0 => Some(put(rt, extend(read_fpr(rd), 64, true))),
+        4 if word & 0x7ff == 0 => Some(write(
+            Location::Register {
+                slice: fpr_slice(rd),
+            },
+            reg(rt, 32),
+        )),
+        0x14 if function == 0x20 && rt == 0 => Some(Effect::R5900Float {
+            op: R5900FloatOp::CvtSW,
+            destination: fpr_slice(fd),
+            sources: vec![read_fpr(rd)],
+        }),
+        0x10 => {
+            if function == 0x06 && rt == 0 {
+                return Some(write(
+                    Location::Register {
+                        slice: fpr_slice(fd),
+                    },
+                    read_fpr(rd),
+                ));
+            }
+            let (op, destination, sources) = match function {
+                0x00 => (
+                    R5900FloatOp::Add,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x01 => (
+                    R5900FloatOp::Sub,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x02 => (
+                    R5900FloatOp::Mul,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x03 => (
+                    R5900FloatOp::Div,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                // On the EE, sqrt.s reads ft (not fs).
+                0x04 if rd == 0 => (R5900FloatOp::Sqrt, fpr_slice(fd), vec![read_fpr(rt)]),
+                0x05 if rt == 0 => (R5900FloatOp::Abs, fpr_slice(fd), vec![read_fpr(rd)]),
+                0x07 if rt == 0 => (R5900FloatOp::Neg, fpr_slice(fd), vec![read_fpr(rd)]),
+                0x16 => (
+                    R5900FloatOp::Rsqrt,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x18 if fd == 0 => (
+                    R5900FloatOp::AddA,
+                    acc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x19 if fd == 0 => (
+                    R5900FloatOp::SubA,
+                    acc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x1a if fd == 0 => (
+                    R5900FloatOp::MulA,
+                    acc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x1c => (
+                    R5900FloatOp::Madd,
+                    fpr_slice(fd),
+                    vec![
+                        read(Location::Register { slice: acc_slice() }),
+                        read_fpr(rd),
+                        read_fpr(rt),
+                    ],
+                ),
+                0x1d => (
+                    R5900FloatOp::Msub,
+                    fpr_slice(fd),
+                    vec![
+                        read(Location::Register { slice: acc_slice() }),
+                        read_fpr(rd),
+                        read_fpr(rt),
+                    ],
+                ),
+                0x1e if fd == 0 => (
+                    R5900FloatOp::MaddA,
+                    acc_slice(),
+                    vec![
+                        read(Location::Register { slice: acc_slice() }),
+                        read_fpr(rd),
+                        read_fpr(rt),
+                    ],
+                ),
+                0x1f if fd == 0 => (
+                    R5900FloatOp::MsubA,
+                    acc_slice(),
+                    vec![
+                        read(Location::Register { slice: acc_slice() }),
+                        read_fpr(rd),
+                        read_fpr(rt),
+                    ],
+                ),
+                0x24 if rt == 0 => (R5900FloatOp::TruncWS, fpr_slice(fd), vec![read_fpr(rd)]),
+                0x28 => (
+                    R5900FloatOp::Max,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x29 => (
+                    R5900FloatOp::Min,
+                    fpr_slice(fd),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x30 if fd == 0 => (
+                    R5900FloatOp::CmpFalse,
+                    fp_cc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x32 if fd == 0 => (
+                    R5900FloatOp::CmpEq,
+                    fp_cc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x34 if fd == 0 => (
+                    R5900FloatOp::CmpLt,
+                    fp_cc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                0x36 if fd == 0 => (
+                    R5900FloatOp::CmpLe,
+                    fp_cc_slice(),
+                    vec![read_fpr(rd), read_fpr(rt)],
+                ),
+                _ => return None,
+            };
+            Some(Effect::R5900Float {
+                op,
+                destination,
+                sources,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     if record.flow == "r5900_syscall_resume" {
         return opaque(
@@ -144,6 +415,156 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let signed = i64::from(imm as i16) as u64;
     let op = word >> 26;
     let conditional_moves = schema_version >= R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION;
+    let extended_ee = schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
+    if extended_ee {
+        match op {
+            0 => match word & 63 {
+                0x0f if rs == 0 && rt == 0 && rd == 0 => {
+                    return instruction(record, LiftStatus::Exact, vec![Effect::Nop]);
+                }
+                0x10 if rs == 0 && rt == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![put(rd, read(hilo_loc("r5900_hi")))],
+                    );
+                }
+                0x11 if rt == 0 && rd == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![write(hilo_loc("r5900_hi"), reg(rs, 64))],
+                    );
+                }
+                0x12 if rs == 0 && rt == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![put(rd, read(hilo_loc("r5900_lo")))],
+                    );
+                }
+                0x13 if rt == 0 && rd == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![write(hilo_loc("r5900_lo"), reg(rs, 64))],
+                    );
+                }
+                0x18 | 0x19 if sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        multiply_effects(
+                            "r5900_lo",
+                            "r5900_hi",
+                            rs,
+                            rt,
+                            rd,
+                            word & 63 == 0x18,
+                            false,
+                        ),
+                    );
+                }
+                0x1a | 0x1b if rd == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Partial,
+                        divide_effects("r5900_lo", "r5900_hi", rs, rt, word & 63 == 0x1a),
+                    );
+                }
+                _ => {}
+            },
+            0x11 => {
+                if let Some(effect) = cop1_scalar(word) {
+                    return instruction(record, LiftStatus::Exact, vec![effect]);
+                }
+            }
+            0x1c => match word & 63 {
+                0x00 | 0x01 if sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        multiply_effects(
+                            "r5900_lo",
+                            "r5900_hi",
+                            rs,
+                            rt,
+                            rd,
+                            word & 63 == 0x00,
+                            true,
+                        ),
+                    );
+                }
+                0x10 if rs == 0 && rt == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![put(rd, read(hilo_loc("r5900_hi1")))],
+                    );
+                }
+                0x11 if rt == 0 && rd == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![write(hilo_loc("r5900_hi1"), reg(rs, 64))],
+                    );
+                }
+                0x12 if rs == 0 && rt == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![put(rd, read(hilo_loc("r5900_lo1")))],
+                    );
+                }
+                0x13 if rt == 0 && rd == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        vec![write(hilo_loc("r5900_lo1"), reg(rs, 64))],
+                    );
+                }
+                0x18 | 0x19 if sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        multiply_effects(
+                            "r5900_lo1",
+                            "r5900_hi1",
+                            rs,
+                            rt,
+                            rd,
+                            word & 63 == 0x18,
+                            false,
+                        ),
+                    );
+                }
+                0x1a | 0x1b if rd == 0 && sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Partial,
+                        divide_effects("r5900_lo1", "r5900_hi1", rs, rt, word & 63 == 0x1a),
+                    );
+                }
+                0x20 | 0x21 if sa == 0 => {
+                    return instruction(
+                        record,
+                        LiftStatus::Exact,
+                        multiply_effects(
+                            "r5900_lo1",
+                            "r5900_hi1",
+                            rs,
+                            rt,
+                            rd,
+                            word & 63 == 0x20,
+                            true,
+                        ),
+                    );
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
     let register_binary = |operator, bits: u8| {
         let value = binary(operator, reg(rs, bits), reg(rt, bits), u16::from(bits));
         put(
@@ -367,7 +788,7 @@ fn pair(
             scalar(slot, schema_version),
         ]
     };
-    let (Some((_, decoded)), Some((_, slot_decoded))) = (decode(record), decode(slot)) else {
+    let (Some((word, decoded)), Some((_, slot_decoded))) = (decode(record), decode(slot)) else {
         return unknown();
     };
     if slot_decoded.control.is_some() || slot_decoded.flow != FlowControl::Next {
@@ -431,6 +852,37 @@ fn pair(
                 None,
             )
         }
+        Some(Control::Coprocessor { likely: false })
+            if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+                && (word >> 26) == 0x11
+                && ((word >> 21) & 31) == 8
+                && matches!((word >> 16) & 31, 0 | 1) =>
+        {
+            let Some(target) = decoded.target else {
+                return unknown();
+            };
+            let latched = scratch("r5900_latched_fp_cc", 1);
+            before.push(write(
+                latched.clone(),
+                read(Location::Register {
+                    slice: fp_cc_slice(),
+                }),
+            ));
+            let predicate = if ((word >> 16) & 31) == 0 {
+                MipsPredicate::Eq
+            } else {
+                MipsPredicate::Ne
+            };
+            (
+                Effect::MipsBranch {
+                    target,
+                    predicate,
+                    left: extend(read(latched), 64, false),
+                    right: Box::new(constant(0, 64)),
+                },
+                None,
+            )
+        }
         _ => return unknown(),
     };
     if let Some(link) = link {
@@ -484,6 +936,38 @@ pub(super) fn lift_block(block: &Block, schema_version: u32) -> Vec<InstructionI
                     predicate,
                     left: reg(lhs, 64),
                     right: Box::new(reg(rhs, 64)),
+                }],
+            ));
+        } else if record.flow == "conditional_branch"
+            && schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+            && let Some((word, decoded)) = decode(record)
+            && crate::r5900::is_branch_likely(word)
+            && let Some(Control::Coprocessor { likely: true }) = decoded.control
+            && (word >> 26) == 0x11
+            && ((word >> 21) & 31) == 8
+            && matches!((word >> 16) & 31, 2 | 3)
+            && let Some(slot) = record.address.checked_add(4)
+            && record.successors.contains(&slot)
+        {
+            let predicate = if ((word >> 16) & 31) == 2 {
+                MipsPredicate::Eq
+            } else {
+                MipsPredicate::Ne
+            };
+            lifted.push(instruction(
+                record,
+                LiftStatus::Exact,
+                vec![Effect::MipsBranch {
+                    target: slot,
+                    predicate,
+                    left: extend(
+                        read(Location::Register {
+                            slice: fp_cc_slice(),
+                        }),
+                        64,
+                        false,
+                    ),
+                    right: Box::new(constant(0, 64)),
                 }],
             ));
         } else {
@@ -998,6 +1482,109 @@ mod tests {
                 Effect::R5900Quadword { register: 2, store: false, .. },
                 Effect::Branch { target: ControlTarget::Indirect { value: Value::Read { location } }, condition: None },
             ] if matches!(location.as_ref(), Location::Register { slice } if slice.root == "r5900_latched_target")
+        ));
+    }
+
+    #[test]
+    fn r5900_mul_div_cop1_float_and_bc1_lift_and_evaluate() {
+        // 3-operand EE mult $t4, $t0, $a3 (0x0107_6018) writes lo, hi, and rd.
+        let mult3 = scalar(
+            &record(0x0107_6018),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(mult3.status, LiftStatus::Exact);
+        assert_eq!(mult3.effects.len(), 3);
+
+        // div $a0, $a1 (0x0085_001a) is a recognized partial divide writing r5900_lo/hi.
+        let div = scalar(
+            &record(0x0085_001a),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(div.status, LiftStatus::Partial);
+        assert!(crate::ir::mips_divide_partial(&div));
+
+        // div1 $a0, $a1 (0x7085_001a) writes r5900_lo1/hi1.
+        let div1 = scalar(
+            &record(0x7085_001a),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(div1.status, LiftStatus::Partial);
+        assert!(crate::ir::mips_divide_partial(&div1));
+
+        // COP1: add.s $f0, $f12, $f13 (0x460d_6000) and c.lt.s $f12, $f13 (0x460d_6034).
+        let adds = scalar(
+            &record(0x460d_6000),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(adds.status, LiftStatus::Exact);
+        assert!(matches!(
+            adds.effects.as_slice(),
+            [Effect::R5900Float {
+                op: R5900FloatOp::Add,
+                destination,
+                sources,
+            }] if destination.root == "r5900_f0" && sources.len() == 2
+        ));
+        let clts = scalar(
+            &record(0x460d_6034),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(clts.status, LiftStatus::Exact);
+        assert!(matches!(
+            clts.effects.as_slice(),
+            [Effect::R5900Float {
+                op: R5900FloatOp::CmpLt,
+                destination,
+                ..
+            }] if destination.root == "r5900_fp_cc" && destination.bits == 1
+        ));
+
+        // IEEE-754 evaluation checks: (2.5 + 1.5) == 4.0, 2.5 < 1.5 == 0, madd(1.0 + 2.0*3.0) == 7.0.
+        assert_eq!(
+            R5900FloatOp::Add.eval(&[2.5_f32.to_bits(), 1.5_f32.to_bits()]),
+            Some(4.0_f32.to_bits())
+        );
+        assert_eq!(
+            R5900FloatOp::CmpLt.eval(&[2.5_f32.to_bits(), 1.5_f32.to_bits()]),
+            Some(0)
+        );
+        assert_eq!(
+            R5900FloatOp::CmpLt.eval(&[1.5_f32.to_bits(), 2.5_f32.to_bits()]),
+            Some(1)
+        );
+        assert_eq!(
+            R5900FloatOp::Madd.eval(&[1.0_f32.to_bits(), 2.0_f32.to_bits(), 3.0_f32.to_bits()]),
+            Some(7.0_f32.to_bits())
+        );
+        assert_eq!(
+            R5900FloatOp::CvtSW.eval(&[(-42_i32) as u32]),
+            Some((-42.0_f32).to_bits())
+        );
+        assert_eq!(
+            R5900FloatOp::TruncWS.eval(&[(-3.9_f32).to_bits()]),
+            Some((-3_i32) as u32)
+        );
+
+        // bc1t +8 ; nop lifts using r5900_latched_fp_cc.
+        let mut bc1t = record(0x4501_0002);
+        bc1t.flow = MIPS_BEFORE_SLOT.to_owned();
+        let mut slot = record(0x0000_0000);
+        slot.address = bc1t.address + 4;
+        slot.flow = MIPS_SLOT_END.to_owned();
+        let block = Block {
+            start: bc1t.address,
+            successors: vec![bc1t.address + 8, bc1t.address + 12],
+            instructions: vec![bc1t, slot],
+        };
+        let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert_eq!(lifted[1].status, LiftStatus::Exact);
+        assert!(matches!(
+            lifted[1].effects.last(),
+            Some(Effect::MipsBranch {
+                predicate: MipsPredicate::Ne,
+                ..
+            })
         ));
     }
 }

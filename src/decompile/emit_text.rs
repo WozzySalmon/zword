@@ -2696,6 +2696,33 @@ impl Printer<'_> {
             if self.source_operand(line, source, source_bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::R5900Float { op, sources, .. } = effect.as_ref() {
+            let text = format!("__r5900_{}", op.name());
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            for source in sources {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                match source {
+                    crate::ir::Value::Constant { value, .. } => {
+                        let _ = write!(line.text, "{value:#x}");
+                    }
+                    crate::ir::Value::Read { location } => {
+                        if let crate::ir::Location::Register { slice } = location.as_ref()
+                            && let Some(arg) =
+                                reads.iter().zip(args.iter()).find_map(|(&var, &arg)| {
+                                    (function.var_name(var) == slice.root).then_some(arg)
+                                })
+                        {
+                            self.operand(line, arg, TERNARY + 1);
+                        } else {
+                            line.text.push_str("__invalid_intrinsic()");
+                        }
+                    }
+                    _ => line.text.push_str("__invalid_intrinsic()"),
+                }
+            }
         } else {
             let text = match effect.as_ref() {
                 Effect::Aarch64System {

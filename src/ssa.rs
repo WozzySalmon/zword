@@ -778,6 +778,21 @@ fn effect_access(
                 access.writes = Writes::One(register(&r5900_gpr_slice(*gpr, 128).root));
             }
         }
+        Effect::R5900Float {
+            op,
+            destination,
+            sources,
+        } => {
+            let expected_bits = if op.is_compare() { 1 } else { 32 };
+            if sources.len() != op.arity()
+                || destination.low_bit != 0
+                || destination.bits != expected_bits
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(sources, &mut access.reads, remaining_nodes)?;
+            access.writes = Writes::One(register(&destination.root));
+        }
         Effect::StoreWords32 { address, values } => {
             // ARM32 VFP register lists can store up to 32 words.
             let max_words = if schema_version >= ARM32_TRANSFERS_IR_SCHEMA_VERSION {
