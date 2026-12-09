@@ -1160,6 +1160,15 @@ impl Planner<'_> {
                 else {
                     continue;
                 };
+                // A big-endian PowerPC store writes the byte swap of the
+                // value the call shows (`calls::arguments`).
+                let stored = if super::emit::big_endian_memory(site.convention)
+                    && super::emit::power_float_rules(function)
+                {
+                    super::emit::whole_byte_swap(function, v).unwrap_or(v)
+                } else {
+                    v
+                };
                 // The very slot the argument is read from, with the value
                 // stored there: a store of the same value elsewhere in the
                 // frame is not what the call shows.
@@ -1170,7 +1179,7 @@ impl Planner<'_> {
                             .iter()
                             .any(|arg| match arg.place {
                                 super::calls::ArgPlace::Stack { offset: place } => {
-                                    arg.value == v
+                                    arg.value == stored
                                         && sp_at_call.checked_add(i64::from(place)) == Some(offset)
                                 }
                                 super::calls::ArgPlace::Register(_) => false,

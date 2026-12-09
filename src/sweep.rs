@@ -7690,6 +7690,88 @@ mod tests {
     }
 
     #[test]
+    fn dol_stack_arguments_print_their_values_not_byte_swaps() -> Result<()> {
+        let mut file = vec![0_u8; 0x300];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        // Text 0: file 0x100, address 0x80003100, size 0x100.
+        put(&mut file, 0x00, 0x100);
+        put(&mut file, 0x48, 0x8000_3100);
+        put(&mut file, 0x90, 0x100);
+        // Data 0: file 0x200, address 0x80004000, size 0x100.
+        put(&mut file, 0x1c, 0x200);
+        put(&mut file, 0x64, 0x8000_4000);
+        put(&mut file, 0xac, 0x100);
+        put(&mut file, 0xe0, 0x8000_3100);
+        // mflr r0; stwu r1, -0x20(r1); stw r0, 0x24(r1); li r3..r10, 1..8;
+        // li r0, 0xa8; stw r0, 8(r1); bl 0x80003148; lwz r0, 0x24(r1);
+        // addi r1, r1, 0x20; mtlr r0; blr. 0x80003148: blr.
+        let words: [u32; 19] = [
+            0x7c08_02a6,
+            0x9421_ffe0,
+            0x9001_0024,
+            0x3860_0001,
+            0x3880_0002,
+            0x38a0_0003,
+            0x38c0_0004,
+            0x38e0_0005,
+            0x3900_0006,
+            0x3920_0007,
+            0x3940_0008,
+            0x3800_00a8,
+            0x9001_0008,
+            0x4800_0015,
+            0x8001_0024,
+            0x3821_0020,
+            0x7c08_03a6,
+            0x4e80_0020,
+            0x4e80_0020,
+        ];
+        for (index, word) in words.iter().enumerate() {
+            put(&mut file, 0x100 + 4 * index, *word);
+        }
+        let root = std::env::temp_dir().join(format!(
+            "zword-sweep-dol-stack-arguments-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root)?;
+        let path = root.join("stack_arguments.dol");
+        fs::write(&path, &file)?;
+        let image = crate::image::Image::open(&path)?;
+        let _ = fs::remove_dir_all(&root);
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+        let graph = crate::analysis::analyze_function(&image, 0x8000_3100, limits)?;
+        let text = crate::decompile::pipeline::run_with(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        // The ninth argument is the word the callee reads with its own
+        // big-endian load, and its store is shown only as that argument.
+        assert!(
+            text.contains("sub_80003148(1, 2, 3, 4, 5, 6, 7, 8, /*?*/ 0xa8)"),
+            "expected the stored value as the stack argument:\n{text}"
+        );
+        assert!(
+            !text.contains("__byte_swap") && !text.contains("= 0xa8;"),
+            "expected no byte swap and no separate store:\n{text}"
+        );
+        assert!(
+            text.contains("1 store of stack arguments shown only as the arguments of their calls"),
+            "expected the store to be folded into the call:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn dol_recovers_r0_switch_blr_leaf_clean_loads_and_float_params() -> Result<()> {
         let mut file = vec![0_u8; 0x300];
         let put = |buf: &mut [u8], offset: usize, word: u32| {

@@ -1275,6 +1275,47 @@ pub(crate) fn whole_byte_swap(function: &Function, id: ValueId) -> Option<ValueI
     }
 }
 
+/// Values whose every reader is a store of that value (not its address and
+/// not a join, a terminator or any other operation).
+fn read_only_as_stored_values(function: &Function) -> Vec<bool> {
+    let count = function.values.len();
+    let mut stored = vec![false; count];
+    let mut other = vec![false; count];
+    for block in &function.blocks {
+        for &phi in &block.phis {
+            function
+                .value(phi)
+                .op
+                .for_each_operand(|operand| other[operand as usize] = true);
+        }
+        for &id in &block.body {
+            let op = &function.value(id).op;
+            match op {
+                Op::Store { v, .. } => {
+                    let mut seen = false;
+                    op.for_each_operand(|operand| {
+                        if operand == *v && !seen {
+                            seen = true;
+                        } else {
+                            other[operand as usize] = true;
+                        }
+                    });
+                    stored[*v as usize] = true;
+                }
+                _ => op.for_each_operand(|operand| other[operand as usize] = true),
+            }
+        }
+        block
+            .term
+            .for_each_operand(|operand| other[operand as usize] = true);
+    }
+    stored
+        .iter()
+        .zip(&other)
+        .map(|(&stored, &other)| stored && !other)
+        .collect()
+}
+
 /// Code whose memory is big-endian (32-bit and big-endian 64-bit PowerPC,
 /// big-endian MIPS): its loads and stores print in the target's byte order.
 pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
@@ -1782,6 +1823,11 @@ fn inline_conversions(
     };
     // Nodes each inlined expression prints, so that inlining stays small.
     let mut size = vec![1u8; function.values.len()];
+    let only_stored = if power_float_rules(function) {
+        read_only_as_stored_values(function)
+    } else {
+        Vec::new()
+    };
     // Operands before their readers.
     for &block in &graph.dom.rpo {
         for &id in &function.blocks[block as usize].body {
@@ -1824,6 +1870,12 @@ fn inline_conversions(
                         // dereference only while the Load has no variable.
                         kind[inner as usize] = Kind::Var;
                         var_of[inner as usize] = var;
+                        kind[slot] = Kind::Trivial;
+                        var_of[slot] = NONE;
+                    } else if only_stored.get(slot).copied().unwrap_or(false) {
+                        // Only big-endian stores read the swap, and they
+                        // print its operand: a variable for it would be a
+                        // dead `vN = __byte_swap(...)` line.
                         kind[slot] = Kind::Trivial;
                         var_of[slot] = NONE;
                     }

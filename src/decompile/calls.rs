@@ -3335,6 +3335,8 @@ fn arguments(
     let mut slots: Vec<Option<ValueId>> = vec![None; wanted.min(MAX_STACK_ARGUMENTS)];
     let slot_bytes = stack_argument_slot_bytes(convention);
     let max_offset = slot_bytes * slots.len() as i64;
+    let big_endian_power = super::emit::big_endian_memory(Some(convention))
+        && super::emit::power_float_rules(function);
     let mut memory = site.mem;
     for _ in 0..MAX_STORE_WALK {
         let Some(Op::Store { mem_in, addr, v }) =
@@ -3358,7 +3360,14 @@ fn arguments(
                     && slots[slot].is_none()
                     && frame.is_outgoing(offset, slot_bytes)
                 {
-                    slots[slot] = Some(*v);
+                    // A big-endian PowerPC store writes the byte swap of its
+                    // value; the callee's big-endian load reads the value.
+                    let value = if big_endian_power {
+                        super::emit::whole_byte_swap(function, *v).unwrap_or(*v)
+                    } else {
+                        *v
+                    };
+                    slots[slot] = Some(value);
                 }
             }
         } else if mips_o32 {
