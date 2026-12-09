@@ -376,6 +376,12 @@ struct ElfMetadata {
     arm32_modes: ArmModeCache,
     r5900_elf_flags: Option<u32>,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
+    /// R5900: address ranges of allocated, file-backed ELF sections without
+    /// `SHF_WRITE` (such as `.rodata`), minus any byte a writable allocated
+    /// section also covers. PS2 linkers often map `.text`, `.rodata`,
+    /// `.data` and `.bss` into one RWX LOAD segment, so segment flags alone
+    /// cannot show that a table is read-only.
+    r5900_readonly_ranges: Option<Vec<Range<u64>>>,
     cell_isa: Option<CellIsa>,
     cell_code_ranges: Option<Vec<Range<u64>>>,
     ppu_entry: Option<ps3_ppu::PpuDescriptor>,
@@ -2552,6 +2558,21 @@ impl Image {
         self.elf_metadata.r5900_code_ranges.as_deref()
     }
 
+    /// Whether `start..end` lies inside one read-only allocated ELF section
+    /// range (such as `.rodata`) that no writable section overlaps.
+    pub(crate) fn r5900_readonly_section_contains(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self
+                .elf_metadata
+                .r5900_readonly_ranges
+                .as_deref()
+                .is_some_and(|ranges| {
+                    ranges
+                        .get(ranges.partition_point(|range| range.end <= start))
+                        .is_some_and(|range| range.start <= start && end <= range.end)
+                })
+    }
+
     pub(crate) fn r5900_elf_flags(&self) -> Option<u32> {
         self.elf_metadata.r5900_elf_flags
     }
@@ -4526,11 +4547,8 @@ impl Image {
         }
         let offset = segment_file_offset(segment, address, size)
             .context("R5900 table lacks a complete file-backed LOAD mapping")?;
-        Ok((
-            offset,
-            self.read_elf_metadata(address, size)?,
-            segment.writable,
-        ))
+        let writable = segment.writable && !self.r5900_readonly_section_contains(address, end);
+        Ok((offset, self.read_elf_metadata(address, size)?, writable))
     }
 
     /// Reads the on-disk bytes and their file offset under the ELF loader model
@@ -9431,6 +9449,10 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         elf_metadata.r5900_code_ranges =
             r5900_elf_code_ranges(file, &segments, false).ok().flatten();
     }
+    if r5900 && section_offset != 0 {
+        elf_metadata.r5900_readonly_ranges =
+            r5900_elf_readonly_ranges(file, &segments).ok().flatten();
+    }
     let mut display_entry = (entry != 0).then_some(entry);
     if power == Some(crate::power::Variant::Ppc64) {
         // The ABI field of `e_flags` says ELFv1 (1) or ELFv2 (2), but some
@@ -9593,6 +9615,95 @@ fn r5900_elf_code_ranges(
     Ok(merge_instruction_ranges(
         sections.into_iter().map(|(start, end)| start..end),
     ))
+}
+
+/// Address ranges of R5900 ELF sections that are allocated, file-backed
+/// (`SHT_PROGBITS`), not writable, and whose file bytes are exactly the
+/// bytes of the LOAD segment that maps them. Bytes that any writable
+/// allocated section also covers are removed.
+fn r5900_elf_readonly_ranges(
+    file: &ImageInput,
+    segments: &[Segment],
+) -> Result<Option<Vec<Range<u64>>>> {
+    let cache = object::read::ReadCache::new(file.try_clone()?);
+    let bounded = BoundedObjectRead::new(&cache, None);
+    let object = object::File::parse(&bounded)?;
+    let mut readonly = Vec::new();
+    let mut writable = Vec::new();
+    for (count, section) in object.sections().enumerate() {
+        if count == 16_384 {
+            bail!("ELF section table exceeds R5900 section limits");
+        }
+        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+            continue;
+        };
+        if !sh_flags.contains(elf::SHF_ALLOC) || sh_flags.contains(elf::SHF_COMPRESSED) {
+            continue;
+        }
+        let start = section.address();
+        let Some(end) = start
+            .checked_add(section.size())
+            .filter(|_| section.size() != 0)
+        else {
+            continue;
+        };
+        if sh_flags.contains(elf::SHF_WRITE)
+            || section.kind() != object::SectionKind::ReadOnlyData
+                && section.kind() != object::SectionKind::ReadOnlyString
+                && section.kind() != object::SectionKind::Text
+        {
+            // Writable, uninitialized, or of an unknown kind: never
+            // read-only evidence, and any overlap cancels read-only bytes.
+            writable.push(start..end);
+            continue;
+        }
+        let Some((file_offset, file_size)) = section.file_range() else {
+            writable.push(start..end);
+            continue;
+        };
+        let mapped = file_size == section.size()
+            && segments.iter().any(|segment| {
+                segment.readable
+                    && start.checked_sub(segment.address).is_some_and(|delta| {
+                        end - segment.address <= segment.file_size.min(segment.memory_size)
+                            && segment.file_offset.checked_add(delta) == Some(file_offset)
+                    })
+            });
+        if mapped {
+            readonly.push(start..end);
+        } else {
+            writable.push(start..end);
+        }
+    }
+    readonly.sort_unstable_by_key(|range| (range.start, range.end));
+    let Some(merged) = merge_instruction_ranges(readonly) else {
+        return Ok(None);
+    };
+    let mut ranges = Vec::new();
+    for range in merged {
+        let mut pieces = vec![range];
+        for cut in &writable {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| {
+                    if cut.end <= piece.start || cut.start >= piece.end {
+                        return vec![piece];
+                    }
+                    let mut left = Vec::new();
+                    if piece.start < cut.start {
+                        left.push(piece.start..cut.start);
+                    }
+                    if cut.end < piece.end {
+                        left.push(cut.end..piece.end);
+                    }
+                    left
+                })
+                .collect();
+        }
+        ranges.extend(pieces);
+    }
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    Ok((!ranges.is_empty()).then_some(ranges))
 }
 
 fn merge_instruction_ranges(

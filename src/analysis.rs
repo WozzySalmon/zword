@@ -1773,6 +1773,47 @@ pub(crate) fn analyze_function_by_handler_kind(
     )
 }
 
+/// Rounds of R5900 jump-table re-validation before giving up on settling.
+const R5900_TABLE_SETTLE_ROUNDS: usize = 16;
+
+/// Re-validate recovered R5900 jump tables against the graph they produced.
+///
+/// Each round keeps only the tables `valid` still recovers from the current
+/// graph and rebuilds the graph from them, until a round drops nothing. If
+/// the cap is hit before that, one more check runs on the last graph; if it
+/// would still drop a table, every table is dropped and the graph is
+/// rebuilt without any. A table never verified against the graph it shapes
+/// must not survive.
+fn settle_r5900_tables<G, D, K: PartialEq, E>(
+    mut tables: Vec<D>,
+    mut graph: G,
+    valid: impl Fn(&G) -> Vec<K>,
+    key: impl Fn(&D) -> K,
+    rebuild: impl Fn(&[D]) -> Result<G, E>,
+) -> Result<(Vec<D>, G), E> {
+    for _ in 0..R5900_TABLE_SETTLE_ROUNDS {
+        if tables.is_empty() {
+            return Ok((tables, graph));
+        }
+        let valid = valid(&graph);
+        let before = tables.len();
+        tables.retain(|existing| valid.contains(&key(existing)));
+        if tables.len() == before {
+            return Ok((tables, graph));
+        }
+        graph = rebuild(&tables)?;
+    }
+    // The last round rebuilt the graph without checking it. Keep the tables
+    // only if that graph still recovers every one of them.
+    let valid = valid(&graph);
+    if tables.iter().all(|existing| valid.contains(&key(existing))) {
+        return Ok((tables, graph));
+    }
+    tables.clear();
+    let graph = rebuild(&tables)?;
+    Ok((tables, graph))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_function_as(
     image: &Image,
@@ -1925,34 +1966,19 @@ fn analyze_function_as(
         }
         // Re-validate recovered jump tables against the final graph so any
         // dispatch invalidated by newly discovered predecessors is dropped.
-        let mut settled = false;
-        for _ in 0..16 {
-            if tables.is_empty() {
-                settled = true;
-                break;
-            }
-            let valid = crate::r5900_jump_table::infer_all(image, &graph);
-            let before = tables.len();
-            tables.retain(|existing| {
-                valid
-                    .iter()
-                    .any(|dispatch| dispatch.jump_address == existing.jump_address)
-            });
-            if tables.len() == before {
-                settled = true;
-                break;
-            }
-            graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
-        }
-        if !settled && !tables.is_empty() {
-            let valid = crate::r5900_jump_table::infer_all(image, &graph);
-            tables.retain(|existing| {
-                valid
-                    .iter()
-                    .any(|dispatch| dispatch.jump_address == existing.jump_address)
-            });
-            graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
-        }
+        let (_, settled_graph) = settle_r5900_tables(
+            tables,
+            graph,
+            |graph| {
+                crate::r5900_jump_table::infer_all(image, graph)
+                    .into_iter()
+                    .map(|dispatch| dispatch.jump_address)
+                    .collect()
+            },
+            |dispatch| dispatch.jump_address,
+            |tables| mips_delay::analyze_r5900_with_tables(image, entry, limits, tables),
+        )?;
+        graph = settled_graph;
         graph.format = image.info.format.clone();
         graph.architecture = image.info.architecture.clone();
         graph.boundary_confidence = boundary_confidence(image, &graph);
@@ -5428,6 +5454,73 @@ mod tests {
             0x8000_3100,
         );
         assert!(!decoder.decode().text(&mut formatter).starts_with("psq_l"));
+    }
+
+    #[test]
+    fn r5900_table_settling_keeps_tables_that_survive_their_own_graph() {
+        // Graph "generation" counts rebuilds; every table stays valid.
+        let (tables, graph) = settle_r5900_tables(
+            vec![1_u64, 2, 3],
+            0_u32,
+            |_| vec![1, 2, 3],
+            |table| *table,
+            |_| Ok::<_, ()>(99),
+        )
+        .unwrap();
+        assert_eq!((tables, graph), (vec![1, 2, 3], 0));
+
+        // One table drops once, then the rest settle on the rebuilt graph.
+        let (tables, graph) = settle_r5900_tables(
+            vec![1_u64, 2, 3],
+            0_u32,
+            |_| vec![1, 3],
+            |table| *table,
+            |tables| Ok::<_, ()>(tables.len() as u32),
+        )
+        .unwrap();
+        assert_eq!((tables, graph), (vec![1, 3], 2));
+    }
+
+    #[test]
+    fn r5900_table_settling_drops_every_table_when_the_cap_is_hit() {
+        use std::cell::Cell;
+        // Each rebuilt graph drops exactly one more table, so 16 rounds
+        // cannot settle 40 tables. The final check still drops one, so no
+        // table may survive and the graph is rebuilt without tables.
+        let rebuilds = Cell::new(0_u32);
+        let (tables, graph) = settle_r5900_tables(
+            (0..40_u64).collect(),
+            40_usize,
+            |graph| (0..*graph as u64 - 1).collect(),
+            |table| *table,
+            |tables| {
+                rebuilds.set(rebuilds.get() + 1);
+                Ok::<_, ()>(tables.len())
+            },
+        )
+        .unwrap();
+        assert!(tables.is_empty());
+        assert_eq!(graph, 0);
+        assert_eq!(rebuilds.get(), R5900_TABLE_SETTLE_ROUNDS as u32 + 1);
+
+        // If the final check on the last rebuilt graph drops nothing, the
+        // tables are verified and kept.
+        let (tables, graph) = settle_r5900_tables(
+            (0..40_u64).collect(),
+            40_usize,
+            |graph| {
+                let keep = (*graph as u64).max(40 - R5900_TABLE_SETTLE_ROUNDS as u64);
+                (0..keep
+                    .saturating_sub(1)
+                    .max(40 - R5900_TABLE_SETTLE_ROUNDS as u64))
+                    .collect()
+            },
+            |table| *table,
+            |tables| Ok::<_, ()>(tables.len()),
+        )
+        .unwrap();
+        assert_eq!(tables.len(), 40 - R5900_TABLE_SETTLE_ROUNDS);
+        assert_eq!(graph, 40 - R5900_TABLE_SETTLE_ROUNDS);
     }
 
     #[test]

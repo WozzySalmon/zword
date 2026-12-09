@@ -59,19 +59,22 @@ pub enum DataModel {
     Llp64,
     /// 32-bit `long` and pointers.
     Ilp32,
+    /// 32-bit `int` and pointers with 64-bit `long` (PlayStation 2 EE-GCC
+    /// and the Sony SDK headers: `sizeof(long) == 8` on 64-bit GPRs).
+    Ilp32Long64,
 }
 
 impl DataModel {
     pub const fn pointer_bytes(self) -> u8 {
         match self {
             Self::Lp64 | Self::Llp64 => 8,
-            Self::Ilp32 => 4,
+            Self::Ilp32 | Self::Ilp32Long64 => 4,
         }
     }
 
     pub const fn long_bytes(self) -> u8 {
         match self {
-            Self::Lp64 => 8,
+            Self::Lp64 | Self::Ilp32Long64 => 8,
             Self::Llp64 | Self::Ilp32 => 4,
         }
     }
@@ -81,6 +84,7 @@ impl DataModel {
             Self::Lp64 => "lp64",
             Self::Llp64 => "llp64",
             Self::Ilp32 => "ilp32",
+            Self::Ilp32Long64 => "ilp32_long64",
         }
     }
 }
@@ -781,7 +785,7 @@ pub static MIPS_N64: AbiModel = AbiModel {
 pub static R5900_EABI64: AbiModel = AbiModel {
     id: AbiId::R5900Eabi64,
     name: "r5900_eabi64",
-    data_model: DataModel::Ilp32,
+    data_model: DataModel::Ilp32Long64,
     int_args: &[
         "r5900_r4",
         "r5900_r5",
@@ -2959,6 +2963,24 @@ mod tests {
             assert!(matches!(assigned.status, AssignStatus::Unsupported(_)));
             assert_eq!(assigned.params, [ParamLoc::UNKNOWN; 2]);
         }
+    }
+
+    #[test]
+    fn r5900_eabi64_has_32_bit_pointers_and_64_bit_long() {
+        let model = AbiId::R5900Eabi64.model().data_model;
+        assert_eq!(model, DataModel::Ilp32Long64);
+        assert_eq!(model.pointer_bytes(), 4);
+        assert_eq!(model.long_bytes(), 8);
+        assert_eq!(model.name(), "ilp32_long64");
+        use crate::decompile::protos::IntKind;
+        assert_eq!(IntKind::Int.bytes(model), 4);
+        assert_eq!(IntKind::Long.bytes(model), 8);
+        assert_eq!(IntKind::UnsignedLong.bytes(model), 8);
+        assert_eq!(IntKind::LongLong.bytes(model), 8);
+        assert_eq!(IntKind::IntPtr.bytes(model), 4);
+        // Other 32-bit models keep a 32-bit `long`.
+        assert_eq!(DataModel::Ilp32.long_bytes(), 4);
+        assert_eq!(AbiId::MipsO32.model().data_model.long_bytes(), 4);
     }
 
     #[test]

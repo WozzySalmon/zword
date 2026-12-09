@@ -102,8 +102,10 @@ const MACHO_CALLEE_WRITES_ANALYZER: &str =
 const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v28");
 const R5900_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
 /// PS2 R5900 graphs with jump-table recovery, fixed returning syscall set,
-/// and quiet `break` termination.
-const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v2");
+/// and quiet `break` termination; v3: tables inside read-only ELF sections
+/// carry no writable-table assumption, and jump-table settling never keeps
+/// an unverified table.
+const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v3");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs of sweep profile v104, which reach the analyzer as

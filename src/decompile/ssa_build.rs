@@ -362,6 +362,7 @@ fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
         && !crate::ir::power_defined_domain_partial(instruction)
         && !crate::ir::power_paired_memory_partial(instruction)
         && !crate::mips64_ir::defined_domain_partial(instruction)
+        && !crate::ir::r5900_defined_domain_partial(instruction)
     {
         return Unknowns::All;
     }

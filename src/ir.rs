@@ -18,6 +18,7 @@ use crate::pe_import_calls::PeImportTransfer;
 
 #[path = "r5900_ir.rs"]
 mod r5900_ir;
+pub(crate) use r5900_ir::r5900_defined_domain_partial;
 
 #[path = "aarch64_intrinsic.rs"]
 pub(crate) mod aarch64_intrinsic;
@@ -4029,6 +4030,12 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                     | crate::mips64::MIPS64LE_ARCHITECTURE
             );
     let mut coverage = std::collections::BTreeMap::<String, [usize; 3]>::new();
+    // R5900: partial lifts that model their success path exactly (see
+    // `r5900_ir::r5900_defined_domain_partial`) do not make the function's
+    // IR coverage partial.
+    let r5900_defined_domain = schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+        && graph.architecture == crate::mips::R5900_ARCHITECTURE;
+    let mut defined_domain_count = 0_usize;
     // MIPS32/64: the entry whose `$t9` is the function's address, unless
     // some edge re-enters the entry block (then `$t9` may hold anything).
     let mips64_entry = if graph
@@ -4217,7 +4224,14 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                     }
                     match lifted.status {
                         LiftStatus::Exact => exact_count += 1,
-                        LiftStatus::Partial => partial_count += 1,
+                        LiftStatus::Partial => {
+                            partial_count += 1;
+                            if r5900_defined_domain
+                                && r5900_ir::r5900_defined_domain_partial(&lifted)
+                            {
+                                defined_domain_count += 1;
+                            }
+                        }
                         LiftStatus::Opaque => opaque_count += 1,
                     }
                     if track_coverage {
@@ -4249,7 +4263,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
         source_schema_version: graph.schema_version,
         entry: graph.entry,
         status: if graph.status == AnalysisStatus::Complete
-            && partial_count == 0
+            && partial_count == defined_domain_count
             && opaque_count == 0
         {
             AnalysisStatus::Complete

@@ -57,7 +57,67 @@ enum Sym {
     Row { table: u32 },
 }
 
-fn step(state: &mut [Sym; 32], word: u32) {
+/// Symbolic GPR state for the straight-line dispatch walk.
+///
+/// A call (`jal`, `jalr`, `bltzal`/`bgezal`/`bltzall`/`bgezall`) takes
+/// effect only after its delay slot: the slot still reads the pre-call
+/// values, and anything the slot writes is clobbered by the callee. So a
+/// call word only marks the clobber as pending; the next stepped word (the
+/// delay slot) applies its own effects and then every register is cleared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct State {
+    regs: [Sym; 32],
+    pending_call: bool,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            regs: [Sym::Unknown; 32],
+            pending_call: false,
+        }
+    }
+
+    /// The value of `reg` once every stepped word has taken effect. A call
+    /// whose delay slot has not been stepped yet still clobbers it.
+    fn get(&self, reg: usize) -> Sym {
+        if self.pending_call {
+            Sym::Unknown
+        } else {
+            self.regs[reg]
+        }
+    }
+
+    fn set(&mut self, reg: usize, value: Sym) {
+        self.regs[reg] = value;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+fn is_call(word: u32) -> bool {
+    let op = word >> 26;
+    let rt = (word >> 16) & 31;
+    op == 0x03 || (op == 0x00 && (word & 63) == 0x09) || (op == 0x01 && matches!(rt, 0x10..=0x13))
+}
+
+fn step(state: &mut State, word: u32) {
+    let clobber_after = std::mem::take(&mut state.pending_call);
+    step_registers(&mut state.regs, word);
+    if clobber_after {
+        // This word was a call's delay slot: the call now takes effect.
+        state.regs = [Sym::Unknown; 32];
+    }
+    if is_call(word) {
+        // Calls can clobber any GPR without a verified ABI summary; the
+        // clobber lands after the delay slot.
+        state.pending_call = true;
+    }
+}
+
+fn step_registers(state: &mut [Sym; 32], word: u32) {
     let op = word >> 26;
     let rs = ((word >> 21) & 31) as usize;
     let rt = ((word >> 16) & 31) as usize;
@@ -67,10 +127,20 @@ fn step(state: &mut [Sym; 32], word: u32) {
     let imm_u = word & 0xffff;
     let imm_s = i32::from(word as i16);
 
-    // Calls (`jal`, `jalr`, `bltzal`/`bgezal`/`bltzall`/`bgezall`) can clobber
-    // any GPR without a verified ABI summary: clear all tracked registers.
-    if op == 0x03 || (op == 0x00 && func == 0x09) || (op == 0x01 && matches!(rt, 0x10..=0x13)) {
-        *state = [Sym::Unknown; 32];
+    // `jal` and `jalr` write the link register; the full call clobber is
+    // applied by `step` after the delay slot.
+    if op == 0x03 {
+        state[31] = Sym::Unknown;
+        return;
+    }
+    if op == 0x00 && func == 0x09 {
+        if rd != 0 {
+            state[rd] = Sym::Unknown;
+        }
+        return;
+    }
+    if op == 0x01 && matches!(rt, 0x10..=0x13) {
+        state[31] = Sym::Unknown;
         return;
     }
 
@@ -383,7 +453,7 @@ fn infer_from_guard(
     // Seed symbolic state across `lookback` (straight-line instructions from
     // the guard block's unique predecessor + guard prefix) so hoisted `lui`
     // table bases and pre-guard `sll $idx, $sel, 2` are tracked soundly.
-    let mut state = [Sym::Unknown; 32];
+    let mut state = State::new();
     let compare_idx = lookback
         .iter()
         .rposition(|rec| rec.address == compare_address)
@@ -394,18 +464,18 @@ fn infer_from_guard(
         .map_or(0, |idx| idx + 1);
     for (idx, rec) in lookback.iter().enumerate() {
         if idx == sel_live_from {
-            state[usize::from(selector)] = Sym::Selector;
+            state.set(usize::from(selector), Sym::Selector);
         }
         if let Some(word) = word_of(rec) {
             step(&mut state, word);
         } else {
-            state = [Sym::Unknown; 32];
+            state.reset();
         }
     }
     if sel_live_from >= lookback.len() {
-        state[usize::from(selector)] = Sym::Selector;
+        state.set(usize::from(selector), Sym::Selector);
     }
-    if state[usize::from(selector)] != Sym::Selector {
+    if state.get(usize::from(selector)) != Sym::Selector {
         return None;
     }
 
@@ -449,7 +519,7 @@ fn infer_from_guard(
                 }
                 let jr_word = word_of(jr)?;
                 let target_reg = ((jr_word >> 21) & 31) as usize;
-                let Sym::Row { table } = state[target_reg] else {
+                let Sym::Row { table } = state.get(target_reg) else {
                     return None;
                 };
                 // Delay slot of `jr` must not have control flow; any normal slot is fine
@@ -541,4 +611,63 @@ fn infer_from_guard(
             assumptions,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LUI_V0_0X12: u32 = 0x3c02_0012; // lui $v0, 0x12
+    const ADDIU_V1_V0_0X34: u32 = 0x2443_0034; // addiu $v1, $v0, 0x34
+    const JAL: u32 = 0x0c04_0000; // jal 0x100000
+    const JALR_T9: u32 = 0x0320_f809; // jalr $t9
+    const NOP: u32 = 0;
+
+    fn run(words: &[u32]) -> State {
+        let mut state = State::new();
+        for &word in words {
+            step(&mut state, word);
+        }
+        state
+    }
+
+    #[test]
+    fn a_call_delay_slot_write_does_not_survive_the_call() {
+        // `jal f; lui $v0, %hi(tbl)`: the slot runs before the callee, so the
+        // callee may overwrite `$v0`.
+        for call in [JAL, JALR_T9] {
+            let state = run(&[call, LUI_V0_0X12]);
+            assert!(state.get(2) == Sym::Unknown, "0x{call:08x}");
+            // A later write is tracked again.
+            let state = run(&[call, NOP, LUI_V0_0X12]);
+            assert!(state.get(2) == Sym::Upper(0x0012_0000), "0x{call:08x}");
+        }
+    }
+
+    #[test]
+    fn a_call_delay_slot_reads_the_values_from_before_the_call() {
+        // `lui $v0, 0x12; jal f; addiu $v1, $v0, 0x34`: the slot sees the
+        // pre-call `$v0`. Its result is still clobbered by the call.
+        let mut state = State::new();
+        step(&mut state, LUI_V0_0X12);
+        step(&mut state, JAL);
+        // Until the slot is stepped, the pending call clobbers everything.
+        assert!(state.get(2) == Sym::Unknown);
+        assert!(state.regs[2] == Sym::Upper(0x0012_0000));
+        let mut slot_only = state;
+        slot_only.pending_call = false;
+        step(&mut slot_only, ADDIU_V1_V0_0X34);
+        assert!(slot_only.get(3) == Sym::Base(0x0012_0034));
+        step(&mut state, ADDIU_V1_V0_0X34);
+        assert!(state.get(2) == Sym::Unknown);
+        assert!(state.get(3) == Sym::Unknown);
+        assert!(!state.pending_call);
+    }
+
+    #[test]
+    fn non_call_words_keep_tracked_values() {
+        let state = run(&[LUI_V0_0X12, NOP, ADDIU_V1_V0_0X34]);
+        assert!(state.get(3) == Sym::Base(0x0012_0034));
+        assert!(state.get(2) == Sym::Upper(0x0012_0000));
+    }
 }

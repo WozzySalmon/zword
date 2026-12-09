@@ -1607,6 +1607,294 @@ fn pair(
     [instruction(record, LiftStatus::Exact, before), after]
 }
 
+/// A partial R5900 instruction whose effects describe its success path
+/// exactly, so it does not make the function's IR coverage partial:
+///
+/// - the PS2 EABI64 call slot (`Effect::AbiCall` alone);
+/// - divisions, whose results are exact on the defined domain (no zero
+///   divisor);
+/// - scalar, COP1 and `lqc2`/`sqc2` memory accesses, exact on their
+///   non-faulting (aligned, mapped) path;
+/// - trapping `add`/`addi`/`sub`/`dadd`/`daddi`/`dsub`, exact on their
+///   non-overflowing path.
+///
+/// `BoundedOpaque` (VU0 macro arithmetic, COP0, MMI fallback, syscalls,
+/// VU control registers) and every other partial lift still leave the
+/// coverage partial.
+pub(crate) fn r5900_defined_domain_partial(instruction: &InstructionIr) -> bool {
+    instruction.status == LiftStatus::Partial
+        && (matches!(
+            instruction.effects.as_slice(),
+            [Effect::AbiCall {
+                convention: CallConvention::R5900Eabi64,
+                ..
+            }]
+        ) || crate::ir::mips_divide_partial(instruction)
+            || crate::ir::r5900_float_memory_partial(instruction)
+            || crate::ir::r5900_scalar_memory_partial(instruction))
+}
+
+/// Memory an instruction word may touch, relative to its base register,
+/// for the unaligned-pair merge below.
+#[derive(Clone, Copy)]
+enum WordMemory {
+    /// No memory access (register-only, or `pref`).
+    None,
+    /// A load or store through GPR `base`, covering bytes
+    /// `base + start .. base + end` when the range is known.
+    Access {
+        base: u8,
+        range: Option<(i64, i64)>,
+        store: bool,
+    },
+    /// Anything an unaligned pair must never move across.
+    Barrier,
+}
+
+fn word_memory(word: u32) -> WordMemory {
+    let op = word >> 26;
+    let base = ((word >> 21) & 31) as u8;
+    let offset = i64::from(word as i16);
+    let span = |size: i64| Some((offset, offset + size));
+    // `lwl`/`ldl` touch the bytes from the aligned unit's start up to the
+    // address; `lwr`/`ldr` from the address up to the unit's end.
+    let left = |width: i64| Some((offset - (width - 1), offset + 1));
+    let right = |width: i64| Some((offset, offset + width));
+    let (range, store) = match op {
+        0x20 | 0x24 => (span(1), false),
+        0x21 | 0x25 => (span(2), false),
+        0x23 | 0x27 | 0x31 => (span(4), false),
+        0x37 => (span(8), false),
+        0x36 => (span(16), false),
+        0x22 => (left(4), false),
+        0x26 => (right(4), false),
+        0x1a => (left(8), false),
+        0x1b => (right(8), false),
+        // `lq`/`sq` clear the low four address bits.
+        0x1e => (None, false),
+        0x28 => (span(1), true),
+        0x29 => (span(2), true),
+        0x2b | 0x39 => (span(4), true),
+        0x3f => (span(8), true),
+        0x3e => (span(16), true),
+        0x2a => (left(4), true),
+        0x2e => (right(4), true),
+        0x2c => (left(8), true),
+        0x2d => (right(8), true),
+        0x1f => (None, true),
+        0x33 => return WordMemory::None,
+        // `cache`, COP0 and COP2 (VU0 may load or store, and VU state is
+        // shared), traps, `syscall`, `break` and `sync`.
+        0x2f | 0x10 | 0x12 => return WordMemory::Barrier,
+        0x01 if matches!((word >> 16) & 31, 0x08..=0x0f) => return WordMemory::Barrier,
+        0x00 if matches!(word & 63, 0x0c | 0x0d | 0x0f | 0x30..=0x36) => {
+            return WordMemory::Barrier;
+        }
+        _ => return WordMemory::None,
+    };
+    WordMemory::Access { base, range, store }
+}
+
+/// One unaligned half of a pair, as lifted on its own.
+#[derive(Clone)]
+struct UnalignedHalf {
+    op: R5900UnalignedOp,
+    address: EffectiveAddress,
+    register: u8,
+    base: u8,
+    offset: i64,
+}
+
+fn unaligned_half(record: &InstructionRecord, lifted: &InstructionIr) -> Option<UnalignedHalf> {
+    let [
+        Effect::R5900Unaligned {
+            op,
+            address,
+            register,
+        },
+    ] = lifted.effects.as_slice()
+    else {
+        return None;
+    };
+    let (word, decoded) = decode(record)?;
+    // The record's own word must be this transfer (a call record also
+    // carries its delay slot's effects).
+    let expected = match op {
+        R5900UnalignedOp::Lwl => 0x22,
+        R5900UnalignedOp::Lwr => 0x26,
+        R5900UnalignedOp::Swl => 0x2a,
+        R5900UnalignedOp::Swr => 0x2e,
+        R5900UnalignedOp::Ldl => 0x1a,
+        R5900UnalignedOp::Ldr => 0x1b,
+        R5900UnalignedOp::Sdl => 0x2c,
+        R5900UnalignedOp::Sdr => 0x2d,
+    };
+    if lifted.status != LiftStatus::Exact
+        || word >> 26 != expected
+        || ((word >> 16) & 31) as u8 != *register
+        || decoded.control.is_some()
+        || decoded.flow != FlowControl::Next
+    {
+        return None;
+    }
+    Some(UnalignedHalf {
+        op: *op,
+        address: address.clone(),
+        register: *register,
+        base: ((word >> 21) & 31) as u8,
+        offset: i64::from(word as i16),
+    })
+}
+
+/// The ordinary access that a left/right pair performs together, or
+/// `None` when the two halves do not cover exactly one unit.
+fn merged_unaligned(first: &UnalignedHalf, second: &UnalignedHalf) -> Option<(Effect, i64)> {
+    let (left, right) = if first.op.is_left() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let width: i64 = if first.op.is_64() { 8 } else { 4 };
+    if !left.op.is_left()
+        || right.op.is_left()
+        || left.op.is_64() != right.op.is_64()
+        || left.op.is_store() != right.op.is_store()
+        || left.register != right.register
+        || left.base != right.base
+        || left.offset != right.offset + (width - 1)
+    {
+        return None;
+    }
+    let register = right.register;
+    let bits = (width * 8) as u16;
+    let address = right.address.clone();
+    let effect = if right.op.is_store() {
+        write(
+            Location::Memory { address, bits },
+            reg(register, bits as u8),
+        )
+    } else {
+        // A load must not overwrite its own base between the halves, and a
+        // load into `$zero` has no value to show.
+        if register == 0 || register == right.base {
+            return None;
+        }
+        let value = read(Location::Memory { address, bits });
+        put(
+            register,
+            if width == 8 {
+                value
+            } else {
+                extend(value, 64, true)
+            },
+        )
+    };
+    Some((effect, right.offset))
+}
+
+/// Instructions an unaligned pair may look past for its other half.
+const UNALIGNED_PAIR_WINDOW: usize = 16;
+
+/// Merge little-endian `lwl`+`lwr`, `ldl`+`ldr`, `swl`+`swr` and
+/// `sdl`+`sdr` pairs on one base register and register, at `off + w - 1`
+/// and `off` (either order), into one ordinary 32-bit (sign-extended) or
+/// 64-bit load or store of the unit at `off`.
+///
+/// The merged access is placed on the later half and the earlier half
+/// becomes a no-op. That moves the earlier half's effect down to the later
+/// one, so each instruction in between must commute with it: no control
+/// flow or barrier, no write of the register or the base, no read of a
+/// load's register (it would see a partial value), and no memory access
+/// that may overlap the unit unless both are loads.
+fn merge_unaligned_pairs(block: &Block, lifted: &mut [InstructionIr]) {
+    if block.instructions.len() != lifted.len() {
+        return;
+    }
+    let halves: Vec<Option<UnalignedHalf>> = block
+        .instructions
+        .iter()
+        .zip(lifted.iter())
+        .map(|(record, lifted)| unaligned_half(record, lifted))
+        .collect();
+    // Per index: a merged unit's range (relative to its base) or a removed
+    // half, which later checks must see instead of the original word.
+    let mut merged_range: Vec<Option<(u8, i64, i64, bool)>> = vec![None; lifted.len()];
+    let mut removed = vec![false; lifted.len()];
+    for first in 0..lifted.len() {
+        let Some(head) = halves[first].as_ref() else {
+            continue;
+        };
+        if removed[first] || merged_range[first].is_some() {
+            continue;
+        }
+        let width: i64 = if head.op.is_64() { 8 } else { 4 };
+        let store = head.op.is_store();
+        let guarded =
+            crate::mips::register_mask(head.register) | crate::mips::register_mask(head.base);
+        let last = (first + 1 + UNALIGNED_PAIR_WINDOW).min(lifted.len());
+        for second in first + 1..last {
+            if let Some(tail) = halves[second].as_ref()
+                && !removed[second]
+                && merged_range[second].is_none()
+                && let Some((effect, offset)) = merged_unaligned(head, tail)
+            {
+                lifted[second].effects = vec![effect];
+                lifted[second].status = LiftStatus::Exact;
+                lifted[first].effects = vec![Effect::Nop];
+                lifted[first].status = LiftStatus::Exact;
+                merged_range[second] = Some((head.base, offset, offset + width, store));
+                removed[first] = true;
+                break;
+            }
+            // `second` lies between the halves: it must commute with `head`.
+            if removed[second] {
+                continue;
+            }
+            let Some((word, decoded)) = decode(&block.instructions[second]) else {
+                break;
+            };
+            if decoded.control.is_some()
+                || decoded.flow != FlowControl::Next
+                || decoded.writes & guarded != 0
+                || (!store && decoded.reads & crate::mips::register_mask(head.register) != 0)
+            {
+                break;
+            }
+            let access = match merged_range[second] {
+                Some((base, start, end, store)) => WordMemory::Access {
+                    base,
+                    range: Some((start, end)),
+                    store,
+                },
+                None => word_memory(word),
+            };
+            let commutes = match access {
+                WordMemory::None => true,
+                WordMemory::Barrier => false,
+                WordMemory::Access {
+                    store: other_store, ..
+                } if !store && !other_store => true,
+                WordMemory::Access {
+                    base,
+                    range: Some((start, end)),
+                    ..
+                } => {
+                    let (unit_start, unit_end) = if head.op.is_left() {
+                        (head.offset - (width - 1), head.offset + 1)
+                    } else {
+                        (head.offset, head.offset + width)
+                    };
+                    base == head.base && (end <= unit_start || unit_end <= start)
+                }
+                WordMemory::Access { range: None, .. } => false,
+            };
+            if !commutes {
+                break;
+            }
+        }
+    }
+}
+
 pub(super) fn lift_block(block: &Block, schema_version: u32) -> Vec<InstructionIr> {
     let mut lifted = Vec::with_capacity(block.instructions.len());
     let mut rows = block.instructions.iter().peekable();
@@ -1684,6 +1972,9 @@ pub(super) fn lift_block(block: &Block, schema_version: u32) -> Vec<InstructionI
             }
             lifted.push(result);
         }
+    }
+    if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION {
+        merge_unaligned_pairs(block, &mut lifted);
     }
     lifted
 }
@@ -2396,6 +2687,215 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn unaligned_word(op: u32, base: u8, rt: u8, offset: i16) -> u32 {
+        (op << 26) | (u32::from(base) << 21) | (u32::from(rt) << 16) | u32::from(offset as u16)
+    }
+
+    fn straight_block(words: &[u32]) -> Block {
+        let instructions = words
+            .iter()
+            .enumerate()
+            .map(|(index, &word)| {
+                let mut row = record(word);
+                row.address = 0x100004 + 4 * index as u64;
+                row.successors = vec![row.address + 4];
+                row
+            })
+            .collect();
+        Block {
+            start: 0x100004,
+            successors: Vec::new(),
+            instructions,
+        }
+    }
+
+    /// Run `lifted` after `$a0 = 0x2000 + skew`, `$a1 = 0x3000 + skew`.
+    fn run_lifted(lifted: Vec<InstructionIr>, seed: u64, skew: u64) -> Machine {
+        let setup = instruction(
+            &record(0),
+            LiftStatus::Exact,
+            vec![
+                put(4, constant(0x2000 + skew, 64)),
+                put(5, constant(0x3000 + skew, 64)),
+            ],
+        );
+        let mut instructions = vec![setup];
+        instructions.extend(lifted);
+        let mut ir = function(vec![IrBlock {
+            start: 0x100000,
+            successors: vec![],
+            instructions,
+        }]);
+        ir.entry = 0x100000;
+        ir.schema_version = R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
+        run_ir(&ir, seed, 16).unwrap().machine
+    }
+
+    /// The pair-merged block and the same words lifted one at a time end in
+    /// the same registers and memory.
+    fn assert_merge_preserves_state(words: &[u32]) {
+        let block = straight_block(words);
+        let merged = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+        let separate: Vec<_> = block
+            .instructions
+            .iter()
+            .map(|row| scalar(row, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION))
+            .collect();
+        for seed in 0..8 {
+            for skew in 0..8 {
+                let a = run_lifted(merged.clone(), seed, skew);
+                let b = run_lifted(separate.clone(), seed, skew);
+                for index in 1..32 {
+                    let root = format!("r5900_r{index}");
+                    assert_eq!(a.register(&root), b.register(&root), "{root} {words:08x?}");
+                }
+                for address in (0x1fe0..0x2040).chain(0x2fe0..0x3040) {
+                    assert_eq!(a.load(address, 8), b.load(address, 8), "{address:#x}");
+                }
+            }
+        }
+    }
+
+    fn unaligned_effects(lifted: &[InstructionIr]) -> usize {
+        lifted
+            .iter()
+            .filter(|row| matches!(row.effects.as_slice(), [Effect::R5900Unaligned { .. }]))
+            .count()
+    }
+
+    #[test]
+    fn unaligned_pairs_merge_into_one_ordinary_access_at_every_offset() {
+        // (left op, right op, width): ldl/ldr, lwl/lwr, sdl/sdr, swl/swr.
+        for (left, right, width) in [
+            (0x1a, 0x1b, 8_i16),
+            (0x22, 0x26, 4),
+            (0x2c, 0x2d, 8),
+            (0x2a, 0x2e, 4),
+        ] {
+            let store = left >= 0x28;
+            for offset in [-9_i16, 0, 1, 3, 8, 0x101] {
+                let l = unaligned_word(left, 4, 6, offset + width - 1);
+                let r = unaligned_word(right, 4, 6, offset);
+                for words in [[l, r], [r, l]] {
+                    let block = straight_block(&words);
+                    let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+                    assert_eq!(unaligned_effects(&lifted), 0, "{words:08x?}");
+                    assert!(matches!(lifted[0].effects.as_slice(), [Effect::Nop]));
+                    let bits = (width * 8) as u16;
+                    match &lifted[1].effects[..] {
+                        [
+                            Effect::Write {
+                                destination: Location::Memory { address, bits: b },
+                                ..
+                            },
+                        ] if store => {
+                            assert_eq!(*b, bits);
+                            assert_eq!(address.displacement, i64::from(offset));
+                        }
+                        [
+                            Effect::Write {
+                                destination: Location::Register { slice },
+                                ..
+                            },
+                        ] if !store => assert_eq!(slice.root, "r5900_r6"),
+                        other => panic!("{words:08x?}: {other:?}"),
+                    }
+                    assert!(lifted.iter().all(|row| row.status == LiftStatus::Exact));
+                    assert_merge_preserves_state(&words);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_struct_copy_pairs_merge() {
+        // ldl t0,7(a0); ldl t1,15(a0); ldr t0,0(a0); ldr t1,8(a0);
+        // sdl t0,7(a1); sdr t0,0(a1); sdl t1,15(a1); sdr t1,8(a1)
+        let words = [
+            unaligned_word(0x1a, 4, 8, 7),
+            unaligned_word(0x1a, 4, 9, 15),
+            unaligned_word(0x1b, 4, 8, 0),
+            unaligned_word(0x1b, 4, 9, 8),
+            unaligned_word(0x2c, 5, 8, 7),
+            unaligned_word(0x2d, 5, 8, 0),
+            unaligned_word(0x2c, 5, 9, 15),
+            unaligned_word(0x2d, 5, 9, 8),
+        ];
+        let lifted = lift_block(
+            &straight_block(&words),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(unaligned_effects(&lifted), 0);
+        assert_merge_preserves_state(&words);
+        // sdl t0,7(a1); sdl t1,15(a1); sdr t0,0(a1); sdr t1,8(a1): the
+        // stores between the halves are on the same base and disjoint.
+        let words = [
+            unaligned_word(0x2c, 5, 8, 7),
+            unaligned_word(0x2c, 5, 9, 15),
+            unaligned_word(0x2d, 5, 8, 0),
+            unaligned_word(0x2d, 5, 9, 8),
+        ];
+        let lifted = lift_block(
+            &straight_block(&words),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(unaligned_effects(&lifted), 0);
+        assert_merge_preserves_state(&words);
+    }
+
+    #[test]
+    fn unaligned_pairs_stay_separate_when_merging_could_change_results() {
+        let ldl = unaligned_word(0x1a, 4, 6, 7);
+        let ldr = unaligned_word(0x1b, 4, 6, 0);
+        let sdl = unaligned_word(0x2c, 4, 6, 7);
+        let sdr = unaligned_word(0x2d, 4, 6, 0);
+        for words in [
+            // A store through another base may alias the loaded unit.
+            vec![ldl, 0xaca7_0000, ldr], // sw a3,0(a1)
+            // A store through the same base that overlaps the unit.
+            vec![ldl, 0xac87_0004, ldr], // sw a3,4(a0)
+            // A load between store halves may see the partial store.
+            vec![sdl, 0x8ca7_0000, sdr], // lw a3,0(a1)
+            // Reading the half-loaded register.
+            vec![ldl, 0x00c0_3825, ldr], // or a3,a2,zero
+            // Writing the register or the base between the halves.
+            vec![ldl, 0x2406_0001, ldr], // addiu a2,zero,1
+            vec![sdl, 0x2406_0001, sdr],
+            vec![ldl, 0x2484_0010, ldr], // addiu a0,a0,16
+            vec![sdl, 0x2484_0010, sdr],
+            // A barrier (sync) between the halves.
+            vec![ldl, 0x0000_000f, ldr],
+            // Offsets that are not one unit apart, and mismatched registers.
+            vec![unaligned_word(0x1a, 4, 6, 6), ldr],
+            vec![unaligned_word(0x1a, 4, 7, 7), ldr],
+            vec![unaligned_word(0x1a, 5, 6, 7), ldr],
+            vec![unaligned_word(0x22, 4, 6, 7), ldr],
+            // A load whose register is its base.
+            vec![unaligned_word(0x1a, 6, 6, 7), unaligned_word(0x1b, 6, 6, 0)],
+            // Two left halves.
+            vec![ldl, ldl],
+        ] {
+            let lifted = lift_block(
+                &straight_block(&words),
+                R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+            );
+            let expected = words
+                .iter()
+                .filter(|&&word| matches!(word >> 26, 0x1a | 0x1b | 0x22 | 0x2c | 0x2d))
+                .count();
+            assert_eq!(unaligned_effects(&lifted), expected, "{words:08x?}");
+        }
+        // A load through another base between load halves cannot alias a
+        // store, so the halves merge.
+        let words = [ldl, 0x8ca7_0000, ldr];
+        let lifted = lift_block(
+            &straight_block(&words),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(unaligned_effects(&lifted), 0);
+        assert_merge_preserves_state(&words);
     }
 
     #[test]
