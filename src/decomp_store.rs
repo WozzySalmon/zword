@@ -2321,7 +2321,10 @@ impl std::error::Error for StaleArtifact {}
 /// otherwise unchanged: for a frozen profile a mismatch is a defect.
 fn stale_unless_frozen(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
     if UNFROZEN_PROFILES.contains(&semantic_profile)
-        || profile::base_profile_id(semantic_profile) == profile::R5900_QUADWORD_MEMORY_PROFILE
+        || matches!(
+            profile::base_profile_id(semantic_profile),
+            profile::R5900_QUADWORD_MEMORY_PROFILE | profile::MIPS_HI_LO_PROFILE
+        )
     {
         StaleArtifact {
             semantic_profile,

@@ -117,11 +117,8 @@ pub(crate) fn parse(header: &[u8], file_size: u64) -> Result<Header, ParseError>
                 word(header, addresses_at + 4 * slot).ok_or(Malformed("truncated header"))?;
             let size = word(header, sizes_at + 4 * slot).ok_or(Malformed("truncated header"))?;
             if size == 0 {
-                if file_offset != 0 || address != 0 {
-                    return Err(Malformed(
-                        "unused section slot has non-zero offset or address",
-                    ));
-                }
+                // Dolphin and decomp-toolkit skip zero-sized slots even when
+                // DOL patchers leave stale offsets or addresses behind.
                 continue;
             }
             if file_offset < HEADER_SIZE as u64 {
@@ -342,5 +339,25 @@ mod tests {
         ));
 
         assert!(probe(&[0_u8; HEADER_SIZE], HEADER_SIZE as u64).is_none());
+    }
+
+    #[test]
+    fn dol_image_info_subtracts_declared_sections_from_enclosing_bss() {
+        let mut header = minimal_fixture();
+        // Metrowerks-style BSS spanning [0x80003180, 0x80003300), enclosing .data0 [0x80003200, 0x80003220).
+        put(&mut header, BSS_ADDRESS_AT, 0x8000_3180);
+        put(&mut header, BSS_SIZE_AT, 0x180);
+        let parsed = parse(&header, 0x160).unwrap();
+        let info = crate::image::dol_image_info(&parsed);
+        let bss_ranges: Vec<(u64, u64)> = info
+            .segments
+            .iter()
+            .filter(|s| s.file_size == 0)
+            .map(|s| (s.address, s.address + s.memory_size))
+            .collect();
+        assert_eq!(
+            bss_ranges,
+            vec![(0x8000_3180, 0x8000_3200), (0x8000_3220, 0x8000_3300)]
+        );
     }
 }

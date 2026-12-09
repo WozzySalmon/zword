@@ -513,6 +513,33 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// (`returned_value`): whether that path returns the function's first
 /// floating-point parameter or nothing is not known, and the function
 /// keeps its issue.
+fn has_non_return_reader(function: &Function, target: ValueId) -> bool {
+    let mut read = false;
+    for value in &function.values {
+        value.op.for_each_operand(|op| {
+            if op == target {
+                read = true;
+            }
+        });
+        if read {
+            return true;
+        }
+    }
+    for block in &function.blocks {
+        if !matches!(block.term, Terminator::Return { .. }) {
+            block.term.for_each_operand(|op| {
+                if op == target {
+                    read = true;
+                }
+            });
+            if read {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
     let integer = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Integer(var) if returned_value(function, var, value) => Some((loc, value)),
@@ -526,7 +553,12 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                     // nothing where it holds a vector.
                     super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
                 }
-                "ppc_f1" | "r5900_f0" => Some((loc, value)),
+                "ppc_f1" => (!super::calls::leftover(function, value, true)
+                    && !has_non_return_reader(function, value))
+                .then_some((loc, value)),
+                "r5900_f0" => (!super::calls::leftover(function, value, true)
+                    && !has_non_return_reader(function, value))
+                .then_some((loc, value)),
                 _ => None,
             }
         }
@@ -560,9 +592,12 @@ pub fn float_returned_lane(
 ) -> Option<super::calls::FloatLane> {
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(var) if function.var_name(var) == "xmm0" => {
-            super::calls::float_lane(function, value).map(|(_, lane)| lane)
-        }
+        RetLoc::Vector(var) => match function.var_name(var).as_str() {
+            "xmm0" | "v0" => super::calls::float_lane(function, value).map(|(_, lane)| lane),
+            "ppc_f1" => Some(super::calls::FloatLane::Double),
+            "r5900_f0" => Some(super::calls::FloatLane::Float),
+            _ => None,
+        },
         _ => None,
     })
 }

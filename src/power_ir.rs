@@ -32,7 +32,7 @@ use crate::ir::{
     InstructionIr, LiftStatus, Location, MipsPredicate, PowerFloatOp, RegisterSlice,
     SelectCondition, Value, opaque,
 };
-use crate::power::{Insn, Op, Variant, decode::decode as decode_words, record_words};
+use crate::power::{Insn, Op, Variant, decode::decode_with_gekko as decode_words, record_words};
 
 /// Condition-register bits, one 1-bit root each, by CR bit number (CR0 LT
 /// is bit 0): a compare writes four of them and a branch reads one, so a
@@ -156,7 +156,7 @@ pub(crate) fn names(variant: Variant) -> &'static Names {
 /// The calling convention of an image's code.
 pub(crate) fn convention(variant: Variant) -> CallConvention {
     match variant {
-        Variant::Ppc32 => CallConvention::Ppc32Sysv,
+        Variant::Ppc32 | Variant::Ppc32Gekko => CallConvention::Ppc32Sysv,
         Variant::Ppc64 => CallConvention::Ppc64ElfV1,
         Variant::Ppc64Le => CallConvention::Ppc64ElfV2,
     }
@@ -217,7 +217,13 @@ fn decode(record: &InstructionRecord, variant: Variant) -> Option<Insn> {
         return None;
     }
     let (word, next) = record_words(variant, &record.bytes)?;
-    let instruction = decode_words(word, next, record.address, variant.wide())?;
+    let instruction = decode_words(
+        word,
+        next,
+        record.address,
+        variant.wide(),
+        variant.is_gekko(),
+    )?;
     (u32::from(instruction.len) == record.size).then_some(instruction)
 }
 
@@ -576,7 +582,10 @@ impl Lifter {
                     destination: Location::Register { slice },
                     ..
                 } => written.push(slice.root.as_str()),
-                Effect::Write { .. } | Effect::Nop | Effect::RiscvBranch { .. } => {}
+                Effect::Write { .. }
+                | Effect::StoreWords32 { .. }
+                | Effect::Nop
+                | Effect::RiscvBranch { .. } => {}
                 Effect::Branch { .. } => {}
                 Effect::Aarch64Divide { destination, .. } => {
                     written.push(destination.root.as_str())
@@ -633,6 +642,9 @@ impl Lifter {
         let m = instruction.mnemonic;
         if instruction.len == 8 {
             return self.prefixed(instruction, pc);
+        }
+        if self.variant.is_gekko() && matches!(word >> 26, 4 | 56 | 57 | 60 | 61) {
+            return self.gekko_ps(word, instruction);
         }
         match word >> 26 {
             7 => {
@@ -1431,13 +1443,77 @@ impl Lifter {
             "fcfidu" | "fcfidus" => (PowerFloatOp::FromInt64 { signed: false }, single, vec![fb]),
             _ => return None,
         };
-        exact(vec![Effect::PowerFloat {
+        let partial_domain = matches!(
             op,
-            single,
-            operands,
-            destination: Some(fd),
-            cr_field: None,
-        }])
+            PowerFloatOp::ToInt32 { .. }
+                | PowerFloatOp::ReciprocalEstimate
+                | PowerFloatOp::ReciprocalSqrtEstimate
+        );
+        let status = if partial_domain {
+            LiftStatus::Partial
+        } else {
+            LiftStatus::Exact
+        };
+        Some((
+            status,
+            vec![Effect::PowerFloat {
+                op,
+                single,
+                operands,
+                destination: Some(fd),
+                cr_field: None,
+            }],
+        ))
+    }
+
+    /// Gekko/Broadway paired-single instructions (GameCube/Wii DOL):
+    /// lift as `BoundedOpaque` writing only their architectural destinations so
+    /// GPRs and stack frames stay intact instead of terminating the block.
+    fn gekko_ps(&self, word: u32, instruction: &Insn) -> Lifted {
+        let m = instruction.mnemonic;
+        let mut registers = Vec::new();
+        let mut memory = false;
+        match m {
+            "psq_l" | "psq_lx" => {
+                registers.push(FPRS[usize::from(rt(word))].to_owned());
+            }
+            "psq_lu" | "psq_lux" => {
+                registers.push(FPRS[usize::from(rt(word))].to_owned());
+                registers.push(self.gpr_root(ra(word)).to_owned());
+            }
+            "psq_st" | "psq_stx" | "dcbz_l" => {
+                memory = true;
+            }
+            "psq_stu" | "psq_stux" => {
+                registers.push(self.gpr_root(ra(word)).to_owned());
+                memory = true;
+            }
+            "ps_cmpu0" | "ps_cmpu1" | "ps_cmpo0" | "ps_cmpo1" => {
+                let base = 4 * usize::from(((word >> 23) & 7) as u8);
+                for bit in 0..4 {
+                    registers.push(CR_BITS[base + bit].to_owned());
+                }
+            }
+            _ => {
+                registers.push(FPRS[usize::from(rt(word))].to_owned());
+                if instruction.rc {
+                    for bit in 4..8 {
+                        registers.push(CR_BITS[bit].to_owned());
+                    }
+                }
+            }
+        }
+        Some((
+            LiftStatus::Partial,
+            vec![Effect::BoundedOpaque {
+                reason: format!("Gekko paired-single: {}", full_mnemonic(instruction)),
+                registers,
+                segment_bases: Vec::new(),
+                flags: false,
+                direction_flag: false,
+                memory,
+            }],
+        ))
     }
 
     fn op31(&self, word: u32, instruction: &Insn, compared: &mut Option<(u8, Compared)>) -> Lifted {
@@ -2461,6 +2537,113 @@ mod tests {
         assert!(
             text.contains("return") && text.contains("7"),
             "expected return expression with + 7:\n{text}"
+        );
+    }
+
+    #[test]
+    fn gekko_paired_single_and_ppc_f1_return_guard_and_partial_float_domain() {
+        // Gekko paired-single ops decode and lift as BoundedOpaque instead of
+        // misdecoding as lq/VSX/VMX or halting at __unknown_continuation.
+        for (word, expected_mnemonic) in [
+            (0xe023_0008_u32, "psq_l"),
+            (0xe044_0000, "psq_l"),
+            (0xf023_0008, "psq_st"),
+            (0xf3e1_0028, "psq_st"),
+            (0x1022_182a, "ps_add"),
+            (0x1022_1c20, "ps_merge00"),
+        ] {
+            let (insn, len) =
+                crate::power::decode(Variant::Ppc32Gekko, 0x8000_3100, &word.to_be_bytes());
+            let insn = insn.unwrap_or_else(|| panic!("failed to decode 0x{word:08x}"));
+            assert_eq!(len, 4);
+            assert_eq!(insn.mnemonic, expected_mnemonic, "0x{word:08x}");
+            let lifted = lift_words(Variant::Ppc32Gekko, &[(word, "next")]);
+            assert_eq!(lifted[0].status, LiftStatus::Partial);
+            assert!(matches!(
+                lifted[0].effects.as_slice(),
+                [Effect::BoundedOpaque { .. }]
+            ));
+        }
+
+        // fctiwz / fres / frsqrte lift Partial and pass power_defined_domain_partial.
+        for word in [
+            (63 << 26) | (1 << 21) | (2 << 11) | (15 << 1), // fctiwz f1, f2
+            (59 << 26) | (1 << 21) | (2 << 11) | (24 << 1), // fres f1, f2
+            (63 << 26) | (1 << 21) | (2 << 11) | (26 << 1), // frsqrte f1, f2
+        ] {
+            let lifted = lift_words(Variant::Ppc32, &[(word, "next")]);
+            assert_eq!(lifted[0].status, LiftStatus::Partial);
+            assert!(crate::ir::power_defined_domain_partial(&lifted[0]));
+        }
+
+        // Void float copy (`lfs f1, 0(r3); stfs f1, 4(r3); blr`) must NOT invent a return value.
+        let copy_words: &[(u32, &str)] = &[
+            ((48 << 26) | (1 << 21) | (3 << 16), "next"), // lfs f1, 0(r3)
+            ((52 << 26) | (1 << 21) | (3 << 16) | 4, "next"), // stfs f1, 4(r3)
+            (0x4e80_0020, "return"),                      // blr
+        ];
+        let build_graph = |words: &[(u32, &str)]| {
+            let instructions: Vec<InstructionRecord> = words
+                .iter()
+                .enumerate()
+                .map(|(index, &(word, flow))| {
+                    let pc = 0x1000 + 4 * index as u64;
+                    let mut rec = record(pc, word, Variant::Ppc32, flow);
+                    if flow != "return" {
+                        rec.successors.push(pc + 4);
+                    }
+                    rec
+                })
+                .collect();
+            crate::analysis::FunctionGraph {
+                schema_version: 1,
+                stage: "reachable_disassembly".into(),
+                format: "elf".into(),
+                architecture: crate::power::PPC32_ARCHITECTURE.into(),
+                arm_mode: None,
+                entry: 0x1000,
+                limits: crate::analysis::Limits {
+                    max_instructions: 64,
+                    max_blocks: 16,
+                },
+                status: crate::analysis::AnalysisStatus::Complete,
+                boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+                instruction_count: instructions.len(),
+                blocks: vec![Block {
+                    start: 0x1000,
+                    instructions,
+                    successors: Vec::new(),
+                }],
+                exception_cleanup: None,
+                call_targets: Vec::new(),
+                warnings: Vec::new(),
+            }
+        };
+        let copy_text = crate::decompile::pipeline::run(
+            &build_graph(copy_words),
+            &crate::decompile::pipeline::Context::current(),
+        )
+        .decompilation
+        .text();
+        assert!(
+            copy_text.contains("void sub_1000"),
+            "void lfs+stfs copy should not return ppc_f1:\n{copy_text}"
+        );
+
+        // Genuine float return (`fadd f1, f1, f2; blr`) returns double (uint64_t, not truncated uint32_t).
+        let ret_words: &[(u32, &str)] = &[
+            (0xfc21_102a, "next"),   // fadd f1, f1, f2
+            (0x4e80_0020, "return"), // blr
+        ];
+        let ret_text = crate::decompile::pipeline::run(
+            &build_graph(ret_words),
+            &crate::decompile::pipeline::Context::current(),
+        )
+        .decompilation
+        .text();
+        assert!(
+            ret_text.contains("uint64_t sub_1000") && ret_text.contains("return"),
+            "genuine ppc_f1 return should keep 64-bit FPR return type:\n{ret_text}"
         );
     }
 }

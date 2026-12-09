@@ -887,11 +887,15 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
                     return instruction(record, LiftStatus::Exact, vec![effect]);
                 }
                 if matches!(rs, 2 | 6) && word & 0x7ff == 0 {
-                    // cfc1 / ctc1
+                    // cfc1 / ctc1: `ctc1 rt, $31` (FCR31) updates the FP condition bit.
+                    let mut regs = gprs_from_mask(decoded.writes);
+                    if rs == 6 && rd == 31 {
+                        regs.push("r5900_fp_cc".to_owned());
+                    }
                     return bounded_opaque(
                         record,
                         format!("R5900 COP1 control: {}", decoded.text),
-                        gprs_from_mask(decoded.writes),
+                        regs,
                         false,
                     );
                 }
@@ -921,7 +925,7 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
                                         slice: vi_slice(rd),
                                     }),
                                     64,
-                                    true,
+                                    false,
                                 ),
                                 20 => extend(
                                     read(Location::Register {
@@ -2351,6 +2355,24 @@ mod tests {
         assert_eq!(
             R5900FloatOp::TruncWS.eval(&[(-3.9_f32).to_bits()]),
             Some((-3_i32) as u32)
+        );
+        // Emotion Engine FPU semantics: sqrt(|x|), clamp div-by-0 to ±FMAX,
+        // round-toward-zero (1.0/3.0 == 0x3eaaaaaa), finite exp=255 in TruncWS.
+        assert_eq!(
+            R5900FloatOp::Sqrt.eval(&[(-4.0_f32).to_bits()]),
+            Some(2.0_f32.to_bits())
+        );
+        assert_eq!(
+            R5900FloatOp::Div.eval(&[1.0_f32.to_bits(), 0.0_f32.to_bits()]),
+            Some(0x7f7f_ffff)
+        );
+        assert_eq!(
+            R5900FloatOp::Div.eval(&[1.0_f32.to_bits(), 3.0_f32.to_bits()]),
+            Some(0x3eaa_aaaa)
+        );
+        assert_eq!(
+            R5900FloatOp::TruncWS.eval(&[0xffc0_0000]),
+            Some(i32::MIN as u32)
         );
 
         // bc1t +8 ; nop lifts using r5900_latched_fp_cc.

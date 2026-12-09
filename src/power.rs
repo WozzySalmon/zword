@@ -24,6 +24,9 @@ pub(crate) const EM_PPC64: u16 = 21;
 pub(crate) enum Variant {
     /// 32-bit big-endian, System V PowerPC ABI.
     Ppc32,
+    /// 32-bit big-endian Gekko/Broadway (GameCube/Wii DOL) with paired-single
+    /// instructions on opcodes 4, 56, 57, 60, and 61.
+    Ppc32Gekko,
     /// 64-bit big-endian.
     Ppc64,
     /// 64-bit little-endian, ELFv2.
@@ -67,14 +70,18 @@ impl Variant {
 
     pub(crate) const fn architecture(self) -> &'static str {
         match self {
-            Self::Ppc32 => PPC32_ARCHITECTURE,
+            Self::Ppc32 | Self::Ppc32Gekko => PPC32_ARCHITECTURE,
             Self::Ppc64 => PPC64_ARCHITECTURE,
             Self::Ppc64Le => PPC64LE_ARCHITECTURE,
         }
     }
 
     pub(crate) const fn wide(self) -> bool {
-        !matches!(self, Self::Ppc32)
+        !matches!(self, Self::Ppc32 | Self::Ppc32Gekko)
+    }
+
+    pub(crate) const fn is_gekko(self) -> bool {
+        matches!(self, Self::Ppc32Gekko)
     }
 
     pub(crate) const fn little_endian(self) -> bool {
@@ -84,14 +91,14 @@ impl Variant {
     /// One past the highest address.
     pub(crate) const fn address_space_end(self) -> u64 {
         match self {
-            Self::Ppc32 => 1 << 32,
+            Self::Ppc32 | Self::Ppc32Gekko => 1 << 32,
             _ => u64::MAX,
         }
     }
 
     pub(crate) fn wrap(self, address: u64) -> u64 {
         match self {
-            Self::Ppc32 => address & 0xffff_ffff,
+            Self::Ppc32 | Self::Ppc32Gekko => address & 0xffff_ffff,
             _ => address,
         }
     }
@@ -121,7 +128,7 @@ pub(crate) fn decode(variant: Variant, address: u64, bytes: &[u8]) -> (Option<In
         .get(4..8)
         .filter(|_| address % 64 != 60)
         .map(|next| variant.word(next.try_into().expect("four bytes")));
-    match decode::decode(word, next, address, variant.wide()) {
+    match decode::decode_with_gekko(word, next, address, variant.wide(), variant.is_gekko()) {
         Some(instruction) => {
             let len = usize::from(instruction.len);
             (Some(instruction), len)
@@ -251,21 +258,24 @@ pub(crate) fn call_target(image: &crate::image::Image, variant: Variant, target:
 }
 
 /// Standard 32-bit PowerPC non-leaf function prologue at the start of `bytes`:
-/// - `stwu r1, -N(r1)` (negative 8-byte-aligned frame `>= 16`) followed within
-///   three instructions by `mflr r0`, or
+/// - `stwu r1, -N(r1)` (negative 8-byte-aligned frame `>= 8`, covering EABI
+///   CodeWarrior/ProDG 8-byte frames) followed within three instructions by
+///   `mflr r0`, or
 /// - `mflr r0` followed by `stwu r1, -N(r1)` or `stw r0, 4(r1); stwu r1, -N(r1)`.
 ///
+/// Note: shrink-wrapped functions that branch before setting up a stack frame
+/// may yield a speculative candidate at the frame setup rather than the entry.
 /// Returns the byte offset of the second landmark instruction so the scanner
 /// advances past it and does not emit a duplicate candidate inside the frame.
 pub(crate) fn frame_sequence(variant: Variant, bytes: &[u8]) -> Option<usize> {
-    if variant != Variant::Ppc32 || bytes.len() < 8 {
+    if !matches!(variant, Variant::Ppc32 | Variant::Ppc32Gekko) || bytes.len() < 8 {
         return None;
     }
     let word = |index: usize| -> Option<u32> {
         let start = index * 4;
         Some(variant.word(bytes.get(start..start + 4)?.try_into().ok()?))
     };
-    let is_stwu_sp_neg = |w: u32| (w & 0xffff_8007) == 0x9421_8000 && (w & 0xffff) <= 0xfff0;
+    let is_stwu_sp_neg = |w: u32| (w & 0xffff_8007) == 0x9421_8000 && (w & 0xffff) <= 0xfff8;
     const MFLR_R0: u32 = 0x7c08_02a6;
     const STW_R0_4_R1: u32 = 0x9001_0004;
 
@@ -389,6 +399,10 @@ mod tests {
         // mflr r0; stw r0, 4(r1); stwu r1, -0x18(r1)
         let mflr_stw_stwu = encode(&[0x7c08_02a6, 0x9001_0004, 0x9421_ffe8]);
         assert_eq!(frame_sequence(Variant::Ppc32, &mflr_stw_stwu), Some(8));
+        // 8-byte EABI frame (CodeWarrior / ProDG): stwu r1, -8(r1); mflr r0
+        let eabi_8 = encode(&[0x9421_fff8, 0x7c08_02a6]);
+        assert_eq!(frame_sequence(Variant::Ppc32, &eabi_8), Some(4));
+        assert_eq!(frame_sequence(Variant::Ppc32Gekko, &eabi_8), Some(4));
         // Positive stack adjustment or unaligned frame is rejected.
         let positive = encode(&[0x9421_0020, 0x7c08_02a6]);
         assert_eq!(frame_sequence(Variant::Ppc32, &positive), None);

@@ -1535,7 +1535,8 @@ pub fn assign(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         AbiId::Ppc64ElfV2 | AbiId::Ppc64ElfV1 | AbiId::Ppc32Sysv => power(model, shape),
         AbiId::Sparc32 | AbiId::Sparc64 => sparc(model, shape),
         AbiId::Mips32O32 => mips_o32(model, shape),
-        AbiId::MipsN32 | AbiId::MipsN64 | AbiId::R5900Eabi64 => mips_n64(model, shape),
+        AbiId::MipsN32 | AbiId::MipsN64 => mips_n64(model, shape),
+        AbiId::R5900Eabi64 => r5900_eabi(model, shape),
     };
     let incomplete = out.params.iter().any(|param| {
         !param.certain
@@ -1700,6 +1701,70 @@ fn mips_n64(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         .map(|kind| {
             RetLoc::Regs(RegList::one(match kind {
                 ParamKind::Float { .. } => model.fp_ret[0],
+                _ => model.int_ret[0],
+            }))
+        })
+        .collect();
+    finish(model, params, results, &stack)
+}
+
+/// Scalar arguments of PlayStation 2 R5900 EABI64 (single-float COP1):
+/// integers of up to 8 bytes, 64-bit `double` (passed in GPRs by EE-GCC),
+/// and unnamed variadic arguments consume `$a0..$a7` with their own counter;
+/// named single-precision `float` arguments consume `$f12..$f19` with a
+/// separate counter; overflow uses 8-byte stack slots.
+fn r5900_eabi(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
+    let width = model.data_model.pointer_bytes().max(8);
+    let scalar = |kind: &ParamKind| match kind {
+        ParamKind::Integer { bytes } => (1..=8).contains(bytes),
+        ParamKind::Float { bytes: 4 | 8 } => true,
+        _ => false,
+    };
+    if !shape.params.iter().chain(shape.results).all(scalar) {
+        return unsupported(
+            model.id,
+            shape,
+            "R5900 EABI64 model covers only scalar integers up to 8 bytes, float and double",
+        );
+    }
+    let mut gpr = 0_usize;
+    let mut fpr = 0_usize;
+    let mut stack = Stack::new(model);
+    let params = shape
+        .params
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let named = shape.variadic_from.is_none_or(|first| index < first);
+            let place = match kind {
+                ParamKind::Float { bytes: 4 } if named => {
+                    if fpr < model.fp_args.len() {
+                        let reg = model.fp_args[fpr];
+                        fpr += 1;
+                        Place::Regs(RegList::one(reg))
+                    } else {
+                        Place::Stack(stack.push(u32::from(width), u32::from(width)))
+                    }
+                }
+                _ => {
+                    if gpr < model.int_args.len() {
+                        let reg = model.int_args[gpr];
+                        gpr += 1;
+                        Place::Regs(RegList::one(reg))
+                    } else {
+                        Place::Stack(stack.push(u32::from(width), u32::from(width)))
+                    }
+                }
+            };
+            direct(place, true)
+        })
+        .collect();
+    let results = shape
+        .results
+        .iter()
+        .map(|kind| {
+            RetLoc::Regs(RegList::one(match kind {
+                ParamKind::Float { bytes: 4 } => model.fp_ret[0],
                 _ => model.int_ret[0],
             }))
         })
@@ -2894,5 +2959,40 @@ mod tests {
             assert!(matches!(assigned.status, AssignStatus::Unsupported(_)));
             assert_eq!(assigned.params, [ParamLoc::UNKNOWN; 2]);
         }
+    }
+
+    #[test]
+    fn r5900_eabi_uses_separate_gpr_fpr_counters_and_puts_doubles_in_gprs() {
+        let f32_p = ParamKind::Float { bytes: 4 };
+        let f64_p = ParamKind::Float { bytes: 8 };
+        let i32_p = ParamKind::Integer { bytes: 4 };
+        // void f(float x, int a, float y, double d, ... /* float v */) -> float
+        let assigned = assign(
+            &R5900_EABI64,
+            &CallShape {
+                params: &[f32_p, i32_p, f32_p, f64_p, f32_p],
+                results: &[f32_p],
+                variadic_from: Some(4),
+            },
+        );
+        assert_eq!(assigned.status, AssignStatus::Complete);
+        assert_eq!(assigned.params[0].place.registers(), &["r5900_f12"]);
+        assert_eq!(assigned.params[1].place.registers(), &["r5900_r4"]);
+        assert_eq!(assigned.params[2].place.registers(), &["r5900_f13"]);
+        assert_eq!(assigned.params[3].place.registers(), &["r5900_r5"]);
+        assert_eq!(assigned.params[4].place.registers(), &["r5900_r6"]);
+        assert_eq!(assigned.results, [RetLoc::Regs(RegList::one("r5900_f0"))]);
+
+        // Returning double goes in $v0 (r5900_r2), not $f0.
+        let double_ret = assign(
+            &R5900_EABI64,
+            &CallShape {
+                params: &[f64_p],
+                results: &[f64_p],
+                variadic_from: None,
+            },
+        );
+        assert_eq!(double_ret.params[0].place.registers(), &["r5900_r4"]);
+        assert_eq!(double_ret.results, [RetLoc::Regs(RegList::one("r5900_r2"))]);
     }
 }

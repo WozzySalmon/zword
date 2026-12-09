@@ -2763,7 +2763,10 @@ impl Traversal<'_> {
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
             InstructionSet::X86 | InstructionSet::X86_32 => 3,
-            InstructionSet::Aarch64 | InstructionSet::Power(crate::power::Variant::Ppc32) => 15,
+            InstructionSet::Aarch64
+            | InstructionSet::Power(
+                crate::power::Variant::Ppc32 | crate::power::Variant::Ppc32Gekko,
+            ) => 15,
             InstructionSet::R5900 => 23,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI

@@ -353,6 +353,11 @@ const RISCV_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v95
 /// sweeps under v70 were sealed `unsupported`. A separate profile keeps
 /// those plans and their sweep ids as they were.
 const POWER_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v104");
+/// Nintendo GameCube/Wii DOL executables (`ppc` Gekko/Broadway), whose
+/// sweeps under v70 were sealed `unsupported`. A separate profile keeps
+/// those plans intact and runs DOL sweeps under `AnalysisProfile::Current`
+/// (`POWER_ANALYZER`).
+const DOL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-dol-v1");
 /// MIPS32/MIPS64 ELF images (`mips32`, `mips32le`, `mipsn32`, `mipsn32le`,
 /// `mips64`, `mips64le`; not the PlayStation MIPS-I or R5900 profiles),
 /// whose sweeps under earlier profiles were sealed `unsupported`
@@ -422,6 +427,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | CELL_SWEEP_PROFILE
             | RISCV_SWEEP_PROFILE
             | POWER_SWEEP_PROFILE
+            | DOL_SWEEP_PROFILE
             | MIPS_SWEEP_PROFILE
             | SPARC_SWEEP_PROFILE
             | AVR_SWEEP_PROFILE
@@ -697,6 +703,7 @@ impl Manifest {
                     | CELL_SWEEP_PROFILE
                     | RISCV_SWEEP_PROFILE
                     | POWER_SWEEP_PROFILE
+                    | DOL_SWEEP_PROFILE
                     | MIPS_SWEEP_PROFILE
                     | SPARC_SWEEP_PROFILE
                     | AVR_SWEEP_PROFILE
@@ -1456,6 +1463,7 @@ fn profile(name: &str) -> ProfileKey {
         | CELL_SWEEP_PROFILE
         | RISCV_SWEEP_PROFILE
         | POWER_SWEEP_PROFILE
+        | DOL_SWEEP_PROFILE
         | MIPS_SWEEP_PROFILE
         | SPARC_SWEEP_PROFILE
         | AVR_SWEEP_PROFILE
@@ -1593,6 +1601,7 @@ fn profile(name: &str) -> ProfileKey {
         | CELL_SWEEP_PROFILE
         | RISCV_SWEEP_PROFILE
         | POWER_SWEEP_PROFILE
+        | DOL_SWEEP_PROFILE
         | MIPS_SWEEP_PROFILE
         | SPARC_SWEEP_PROFILE
         | AVR_SWEEP_PROFILE
@@ -2124,6 +2133,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(CELL_SWEEP_PROFILE),
         profile(RISCV_SWEEP_PROFILE),
         profile(POWER_SWEEP_PROFILE),
+        profile(DOL_SWEEP_PROFILE),
         profile(MIPS_SWEEP_PROFILE),
         profile(SPARC_SWEEP_PROFILE),
         profile(AVR_SWEEP_PROFILE),
@@ -2434,6 +2444,18 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
         && header[4..8] == CPU_TYPE_X86_64.0.to_le_bytes()
         && file.read_exact(&mut header[8..16]).is_ok()
         && header[12..16] == MH_EXECUTE.0.to_le_bytes();
+    if !thin_intel_executable
+        && let Ok(meta) = file.metadata()
+        && meta.len() >= crate::dol::HEADER_SIZE as u64
+    {
+        let mut dol_header = [0_u8; crate::dol::HEADER_SIZE];
+        if file.seek(SeekFrom::Start(0)).is_ok()
+            && file.read_exact(&mut dol_header).is_ok()
+            && crate::dol::probe(&dol_header, meta.len()).is_some()
+        {
+            return (DOL_SWEEP_PROFILE, false);
+        }
+    }
     (SWEEP_PROFILE, thin_intel_executable)
 }
 
@@ -3571,6 +3593,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(CELL_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(RISCV_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(POWER_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(DOL_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(MIPS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(SPARC_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(AVR_SWEEP_PROFILE))
@@ -3703,6 +3726,7 @@ impl SweepRunner {
                 | CELL_SWEEP_PROFILE
                 | RISCV_SWEEP_PROFILE
                 | POWER_SWEEP_PROFILE
+                | DOL_SWEEP_PROFILE
                 | MIPS_SWEEP_PROFILE
                 | SPARC_SWEEP_PROFILE
                 | AVR_SWEEP_PROFILE

@@ -2525,7 +2525,7 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
             | InstructionSet::R5900
             | InstructionSet::Cell(_)
             | InstructionSet::Riscv(crate::riscv::Xlen::Rv32)
-            | InstructionSet::Power(crate::power::Variant::Ppc32)
+            | InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Ppc32Gekko)
             | InstructionSet::Sparc(crate::sparc::Variant::Sparc32),
         ) => (4, false),
         // AVR data holds 16-bit pointers (to data, or to code words).
@@ -2546,8 +2546,11 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
     let big_endian = matches!(
         isa,
         Some(
-            InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Ppc64)
-                | InstructionSet::Sparc(_)
+            InstructionSet::Power(
+                crate::power::Variant::Ppc32
+                    | crate::power::Variant::Ppc32Gekko
+                    | crate::power::Variant::Ppc64,
+            ) | InstructionSet::Sparc(_)
         )
     ) || matches!(isa, Some(InstructionSet::Mips(variant)) if variant.big_endian);
     (width, thumb, big_endian)

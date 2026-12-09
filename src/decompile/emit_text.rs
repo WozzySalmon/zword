@@ -5873,8 +5873,22 @@ impl Printer<'_> {
                     .summary
                     .convention
                     .and_then(super::xmm_results::FloatConvention::of)
-                    .map_or("xmm0", |convention| convention.return_register());
-                self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
+                    .map_or_else(
+                        || {
+                            function
+                                .blocks
+                                .iter()
+                                .find_map(|block| match &block.term {
+                                    Terminator::Return { values, .. } => {
+                                        emit::float_returned_register(function, values)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "xmm0".to_owned())
+                        },
+                        |convention| convention.return_register().to_owned(),
+                    );
+                self.float_label(&mut line, lane, &register, EMPTY_ORIGIN, None);
                 match lane {
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",

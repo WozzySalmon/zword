@@ -4488,7 +4488,7 @@ impl<'a> Builder<'a> {
                 // convention. Every other return keeps the register live
                 // as the state an exit observes, without showing it.
                 if kind == ReturnKind::Register
-                    && let Some(var) = lookup("v0").or_else(|| lookup("ppc_f1"))
+                    && let Some(var) = lookup("v0")
                 {
                     let hidden = self
                         .instructions(block)
@@ -4502,6 +4502,12 @@ impl<'a> Builder<'a> {
                     if !result.iter().any(|(_, seen)| *seen == var) {
                         result.push((loc, var));
                     }
+                }
+                if kind == ReturnKind::Register
+                    && let Some(var) = lookup("ppc_f1")
+                    && !result.iter().any(|(_, seen)| *seen == var)
+                {
+                    result.push((RetLoc::Vector(var), var));
                 }
                 // XMM0 at a return it reaches with a value nothing else
                 // shows (`FloatSites`).

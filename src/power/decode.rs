@@ -243,7 +243,27 @@ fn sext(value: u64, bits: u32) -> i64 {
 /// following word when one is mapped (needed only for prefixed forms).
 /// `wide` is false for 32-bit code, whose branch targets wrap at 2^32.
 pub(crate) fn decode(word: u32, next: Option<u32>, address: u64, wide: bool) -> Option<Insn> {
+    decode_with_gekko(word, next, address, wide, false)
+}
+
+/// As [`decode`], with `gekko` enabling Nintendo GameCube/Wii 750CXe/750CL
+/// paired-single opcodes (4, 56, 57, 60, 61) instead of Power ISA 3.x
+/// VMX/VSX/`lq` encodings.
+pub(crate) fn decode_with_gekko(
+    word: u32,
+    next: Option<u32>,
+    address: u64,
+    wide: bool,
+    gekko: bool,
+) -> Option<Insn> {
     let w = W(word);
+    if gekko {
+        match w.op() {
+            4 => return gekko_ps(w),
+            56 | 57 | 60 | 61 => return gekko_psq_d(w),
+            _ => {}
+        }
+    }
     let wrap = |target: u64| if wide { target } else { target & 0xffff_ffff };
     let rt = w.t();
     let ra = w.a();
@@ -1309,6 +1329,117 @@ fn op31(w: W) -> Option<Insn> {
     let mut i = with_rc(insn(word, name, b), rc);
     i.oe = oe;
     Some(i)
+}
+
+fn gekko_psq_d(w: W) -> Option<Insn> {
+    let word = w.0;
+    let rt = w.t();
+    let ra = w.a();
+    let w_bit = i64::from((word >> 15) & 1);
+    let i_field = i64::from((word >> 12) & 7);
+    let d = sext(u64::from(word & 0xfff), 12);
+    let name = match w.op() {
+        56 => "psq_l",
+        57 if ra != 0 => "psq_lu",
+        60 => "psq_st",
+        61 if ra != 0 => "psq_stu",
+        _ => return None,
+    };
+    Some(insn(
+        word,
+        name,
+        B::new().f(rt).mem(d, ra).i(w_bit).i(i_field),
+    ))
+}
+
+fn gekko_ps(w: W) -> Option<Insn> {
+    let word = w.0;
+    let rt = w.t();
+    let ra = w.a();
+    let rb = w.b();
+    let rc_op = ((word >> 6) & 31) as u8;
+    let rc = w.rc();
+    // 5-bit A-form paired-single operations (bits 26..30).
+    let a_form = match (word >> 1) & 0x1f {
+        10 => Some(("ps_sum0", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        11 => Some(("ps_sum1", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        12 if rb == 0 => Some(("ps_muls0", B::new().f(rt).f(ra).f(rc_op))),
+        13 if rb == 0 => Some(("ps_muls1", B::new().f(rt).f(ra).f(rc_op))),
+        14 => Some(("ps_madds0", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        15 => Some(("ps_madds1", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        18 if rc_op == 0 => Some(("ps_div", B::new().f(rt).f(ra).f(rb))),
+        20 if rc_op == 0 => Some(("ps_sub", B::new().f(rt).f(ra).f(rb))),
+        21 if rc_op == 0 => Some(("ps_add", B::new().f(rt).f(ra).f(rb))),
+        23 => Some(("ps_sel", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        24 if ra == 0 && rc_op == 0 => Some(("ps_res", B::new().f(rt).f(rb))),
+        25 if rb == 0 => Some(("ps_mul", B::new().f(rt).f(ra).f(rc_op))),
+        26 if ra == 0 && rc_op == 0 => Some(("ps_rsqrte", B::new().f(rt).f(rb))),
+        28 => Some(("ps_msub", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        29 => Some(("ps_madd", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        30 => Some(("ps_nmsub", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        31 => Some(("ps_nmadd", B::new().f(rt).f(ra).f(rc_op).f(rb))),
+        _ => None,
+    };
+    if let Some((name, b)) = a_form {
+        return Some(with_rc(insn(word, name, b), rc));
+    }
+    // 6-bit indexed quantized loads/stores (bits 25..30, Rc=0).
+    if !rc {
+        let w_bit = i64::from((word >> 10) & 1);
+        let i_field = i64::from((word >> 7) & 7);
+        let indexed = match (word >> 1) & 0x3f {
+            6 => Some("psq_lx"),
+            7 => Some("psq_stx"),
+            38 if ra != 0 => Some("psq_lux"),
+            39 if ra != 0 => Some("psq_stux"),
+            _ => None,
+        };
+        if let Some(name) = indexed {
+            return Some(insn(
+                word,
+                name,
+                B::new().f(rt).ra0(ra).r(rb).i(w_bit).i(i_field),
+            ));
+        }
+    }
+    // 10-bit X-form paired-single operations (bits 21..30).
+    let bf = w.bf();
+    match w.xo10() {
+        0 if !rc && (word & (3 << 21)) == 0 => {
+            Some(insn(word, "ps_cmpu0", B::new().cr(bf).f(ra).f(rb)))
+        }
+        32 if !rc && (word & (3 << 21)) == 0 => {
+            Some(insn(word, "ps_cmpo0", B::new().cr(bf).f(ra).f(rb)))
+        }
+        64 if !rc && (word & (3 << 21)) == 0 => {
+            Some(insn(word, "ps_cmpu1", B::new().cr(bf).f(ra).f(rb)))
+        }
+        96 if !rc && (word & (3 << 21)) == 0 => {
+            Some(insn(word, "ps_cmpo1", B::new().cr(bf).f(ra).f(rb)))
+        }
+        40 if ra == 0 => Some(with_rc(insn(word, "ps_neg", B::new().f(rt).f(rb)), rc)),
+        72 if ra == 0 => Some(with_rc(insn(word, "ps_mr", B::new().f(rt).f(rb)), rc)),
+        136 if ra == 0 => Some(with_rc(insn(word, "ps_nabs", B::new().f(rt).f(rb)), rc)),
+        264 if ra == 0 => Some(with_rc(insn(word, "ps_abs", B::new().f(rt).f(rb)), rc)),
+        528 => Some(with_rc(
+            insn(word, "ps_merge00", B::new().f(rt).f(ra).f(rb)),
+            rc,
+        )),
+        560 => Some(with_rc(
+            insn(word, "ps_merge01", B::new().f(rt).f(ra).f(rb)),
+            rc,
+        )),
+        592 => Some(with_rc(
+            insn(word, "ps_merge10", B::new().f(rt).f(ra).f(rb)),
+            rc,
+        )),
+        624 => Some(with_rc(
+            insn(word, "ps_merge11", B::new().f(rt).f(ra).f(rb)),
+            rc,
+        )),
+        1014 if !rc && rt == 0 => Some(insn(word, "dcbz_l", B::new().ra0(ra).r(rb))),
+        _ => None,
+    }
 }
 
 fn fp(w: W, single: bool) -> Option<Insn> {

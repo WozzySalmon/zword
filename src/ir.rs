@@ -2432,20 +2432,67 @@ impl R5900FloatOp {
         )
     }
 
-    /// Evaluate an R5900 single-precision COP1 operation on raw 32-bit words.
-    /// Comparisons return `0` or `1`; arithmetic/conversions return raw f32/i32 bits.
+    /// Evaluate an R5900 single-precision COP1/VU0 operation on raw 32-bit words
+    /// using Emotion Engine FPU semantics: flush denormals to zero, no Inf/NaN
+    /// (exponent 255 is finite; overflow and divide-by-zero clamp to `±0x7f7fffff`),
+    /// round toward zero, and `sqrt`/`rsqrt` operate on `|x|`.
     pub(crate) fn eval(self, sources: &[u32]) -> Option<u32> {
         if sources.len() != self.arity() {
             return None;
         }
-        let f = |i: usize| f32::from_bits(sources[i]);
+        // Decode an EE 32-bit float exactly into finite f64 (flushing denormals
+        // to signed zero and treating exponent 255 as an ordinary finite value).
+        let ee_decode = |bits: u32| -> f64 {
+            let exp = (bits >> 23) & 0xff;
+            if exp == 0 {
+                return if bits & 0x8000_0000 != 0 { -0.0 } else { 0.0 };
+            }
+            let sign64 = u64::from(bits & 0x8000_0000) << 32;
+            let exp64 = (u64::from(exp) + 896) << 52;
+            let frac64 = u64::from(bits & 0x7f_ffff) << 29;
+            f64::from_bits(sign64 | exp64 | frac64)
+        };
+        // Encode a finite f64 into an EE 32-bit float, rounding toward zero,
+        // flushing underflow to signed zero and clamping overflow to ±FMAX.
+        let ee_encode_rz = |val: f64| -> u32 {
+            let b = val.to_bits();
+            let sign = ((b >> 63) as u32) << 31;
+            let exp64 = ((b >> 52) & 0x7ff) as i32;
+            let frac64 = b & 0x000f_ffff_ffff_ffff;
+            if exp64 == 0 {
+                return sign;
+            }
+            let exp_unbiased = exp64 - 1023;
+            if exp_unbiased < -126 {
+                return sign;
+            }
+            if exp_unbiased > 127 {
+                return sign | 0x7f7f_ffff;
+            }
+            sign | (((exp_unbiased + 127) as u32) << 23) | ((frac64 >> 29) as u32)
+        };
+        let f = |i: usize| ee_decode(sources[i]);
         let bits = match self {
-            Self::Add | Self::AddA => (f(0) + f(1)).to_bits(),
-            Self::Sub | Self::SubA => (f(0) - f(1)).to_bits(),
-            Self::Mul | Self::MulA => (f(0) * f(1)).to_bits(),
-            Self::Div => (f(0) / f(1)).to_bits(),
-            Self::Sqrt => f(0).sqrt().to_bits(),
-            Self::Rsqrt => (f(0) / f(1).sqrt()).to_bits(),
+            Self::Add | Self::AddA => ee_encode_rz(f(0) + f(1)),
+            Self::Sub | Self::SubA => ee_encode_rz(f(0) - f(1)),
+            Self::Mul | Self::MulA => ee_encode_rz(f(0) * f(1)),
+            Self::Div => {
+                let den = f(1);
+                if den == 0.0 {
+                    ((sources[0] ^ sources[1]) & 0x8000_0000) | 0x7f7f_ffff
+                } else {
+                    ee_encode_rz(f(0) / den)
+                }
+            }
+            Self::Sqrt => ee_encode_rz(ee_decode(sources[0] & 0x7fff_ffff).sqrt()),
+            Self::Rsqrt => {
+                let den = ee_decode(sources[1] & 0x7fff_ffff);
+                if den == 0.0 {
+                    (sources[0] & 0x8000_0000) | 0x7f7f_ffff
+                } else {
+                    ee_encode_rz(f(0) / den.sqrt())
+                }
+            }
             Self::Abs => sources[0] & 0x7fff_ffff,
             Self::Neg => sources[0] ^ 0x8000_0000,
             Self::Max => {
@@ -2462,14 +2509,20 @@ impl R5900FloatOp {
                     sources[1]
                 }
             }
-            Self::Madd | Self::MaddA => (f(0) + f(1) * f(2)).to_bits(),
-            Self::Msub | Self::MsubA => (f(0) - f(1) * f(2)).to_bits(),
-            Self::CvtSW => ((sources[0] as i32) as f32).to_bits(),
+            Self::Madd | Self::MaddA => {
+                let prod = ee_decode(ee_encode_rz(f(1) * f(2)));
+                ee_encode_rz(f(0) + prod)
+            }
+            Self::Msub | Self::MsubA => {
+                let prod = ee_decode(ee_encode_rz(f(1) * f(2)));
+                ee_encode_rz(f(0) - prod)
+            }
+            Self::CvtSW => ee_encode_rz(f64::from(sources[0] as i32)),
             Self::TruncWS => {
                 let x = f(0);
-                if x.is_nan() || x >= 2147483648.0_f32 {
+                if x >= 2147483648.0_f64 {
                     i32::MAX as u32
-                } else if x <= -2147483648.0_f32 {
+                } else if x <= -2147483648.0_f64 {
                     i32::MIN as u32
                 } else {
                     (x.trunc() as i32) as u32
@@ -3633,6 +3686,16 @@ pub(crate) fn power_defined_domain_partial(instruction: &InstructionIr) -> bool 
                 ..
             },
         ] => power_root(&slice.root),
+        [
+            Effect::PowerFloat {
+                op:
+                    PowerFloatOp::ToInt32 { .. }
+                    | PowerFloatOp::ReciprocalEstimate
+                    | PowerFloatOp::ReciprocalSqrtEstimate,
+                destination: Some(Location::Register { slice }),
+                ..
+            },
+        ] => slice.root.starts_with("ppc_f"),
         _ => false,
     }
 }
@@ -3891,10 +3954,16 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                 .filter(|_| graph.format == "elf")
                 .map(|xlen| crate::riscv_ir::lift_block(block, xlen).into_iter());
             let mut power = crate::power::Variant::for_architecture(&graph.architecture)
-                .filter(|&variant| {
-                    graph.format == "elf"
-                        || (graph.format == crate::dol::FORMAT
-                            && variant == crate::power::Variant::Ppc32)
+                .and_then(|variant| {
+                    if graph.format == "elf" {
+                        Some(variant)
+                    } else if graph.format == crate::dol::FORMAT
+                        && variant == crate::power::Variant::Ppc32
+                    {
+                        Some(crate::power::Variant::Ppc32Gekko)
+                    } else {
+                        None
+                    }
                 })
                 .map(|variant| {
                     crate::power_ir::lift_block(block, variant, graph.entry).into_iter()

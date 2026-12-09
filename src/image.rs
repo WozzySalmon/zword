@@ -519,16 +519,53 @@ pub(crate) fn dol_image_info(header: &dol::Header) -> ImageInfo {
         });
     }
     if header.bss_size > 0 {
-        segments.push(Segment {
-            name: Some(".bss".to_owned()),
-            address: header.bss_address,
-            memory_size: header.bss_size,
-            file_offset: 0,
-            file_size: 0,
-            readable: true,
-            writable: true,
-            executable: false,
-        });
+        // Metrowerks-linked DOLs often declare a single BSS span covering
+        // `.bss`, `.sdata`, `.sbss`, `.sdata2`, and `.sbss2`, enclosing
+        // file-backed data sections. Subtract all declared sections so
+        // mapped reads into `.sdata`/`.sdata2` never intersect a file-less
+        // `.bss` segment.
+        let mut occupied: Vec<(u64, u64)> = header
+            .sections
+            .iter()
+            .map(|s| (s.address, s.address.saturating_add(s.size)))
+            .collect();
+        occupied.sort_unstable();
+        let bss_start = header.bss_address;
+        let bss_end = bss_start.saturating_add(header.bss_size);
+        let mut cursor = bss_start;
+        let mut pieces = Vec::new();
+        for (sec_start, sec_end) in occupied {
+            if sec_end <= cursor {
+                continue;
+            }
+            if sec_start >= bss_end {
+                break;
+            }
+            if sec_start > cursor {
+                pieces.push((cursor, sec_start - cursor));
+            }
+            cursor = cursor.max(sec_end);
+        }
+        if cursor < bss_end {
+            pieces.push((cursor, bss_end - cursor));
+        }
+        for (idx, (addr, size)) in pieces.into_iter().enumerate() {
+            let name = if idx == 0 {
+                ".bss".to_owned()
+            } else {
+                format!(".bss{idx}")
+            };
+            segments.push(Segment {
+                name: Some(name),
+                address: addr,
+                memory_size: size,
+                file_offset: 0,
+                file_size: 0,
+                readable: true,
+                writable: true,
+                executable: false,
+            });
+        }
     }
     ImageInfo {
         format: dol::FORMAT.to_owned(),

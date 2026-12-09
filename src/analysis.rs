@@ -247,8 +247,11 @@ impl InstructionSet {
             {
                 crate::riscv::Xlen::for_architecture(architecture).map(Self::Riscv)
             }
-            crate::power::PPC32_ARCHITECTURE if matches!(format, "elf" | crate::dol::FORMAT) => {
+            crate::power::PPC32_ARCHITECTURE if format == "elf" => {
                 Some(Self::Power(crate::power::Variant::Ppc32))
+            }
+            crate::power::PPC32_ARCHITECTURE if format == crate::dol::FORMAT => {
+                Some(Self::Power(crate::power::Variant::Ppc32Gekko))
             }
             crate::power::PPC64_ARCHITECTURE | crate::power::PPC64LE_ARCHITECTURE
                 if format == "elf" =>
@@ -1921,8 +1924,10 @@ fn analyze_function_as(
         }
         // Re-validate recovered jump tables against the final graph so any
         // dispatch invalidated by newly discovered predecessors is dropped.
+        let mut settled = false;
         for _ in 0..16 {
             if tables.is_empty() {
+                settled = true;
                 break;
             }
             let valid = crate::r5900_jump_table::infer_all(image, &graph);
@@ -1933,8 +1938,18 @@ fn analyze_function_as(
                     .any(|dispatch| dispatch.jump_address == existing.jump_address)
             });
             if tables.len() == before {
+                settled = true;
                 break;
             }
+            graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
+        }
+        if !settled && !tables.is_empty() {
+            let valid = crate::r5900_jump_table::infer_all(image, &graph);
+            tables.retain(|existing| {
+                valid
+                    .iter()
+                    .any(|dispatch| dispatch.jump_address == existing.jump_address)
+            });
             graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
         }
         graph.format = image.info.format.clone();

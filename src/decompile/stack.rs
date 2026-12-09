@@ -155,9 +155,20 @@ impl<'a> Resolver<'a> {
                 }
             }
             Effect::R5900Unaligned { op, address, .. } => {
-                let bits = if op.is_64() { 64 } else { 32 };
+                let width: i64 = if op.is_64() { 8 } else { 4 };
                 let kind = if op.is_store() { Write } else { Read };
-                self.observe(address, binding, bits, kind, 1, &mut accesses);
+                let before = accesses.len();
+                self.observe(address, binding, (width * 8) as u16, kind, 1, &mut accesses);
+                if let Some(access) = accesses.get_mut(before) {
+                    let k = access.displacement.rem_euclid(width);
+                    let (start, bytes) = if op.is_left() {
+                        (access.displacement - k, k + 1)
+                    } else {
+                        (access.displacement, width - k)
+                    };
+                    access.displacement = start;
+                    access.width_bits = (bytes * 8) as u16;
+                }
             }
             Effect::StoreWords32 { address, values } => {
                 for value in values {
@@ -165,6 +176,18 @@ impl<'a> Resolver<'a> {
                 }
                 let count = u16::try_from(values.len()).unwrap_or(0);
                 self.observe(address, binding, 32, Write, count, &mut accesses);
+            }
+            Effect::PowerFloat {
+                operands,
+                destination,
+                ..
+            } => {
+                for operand in operands {
+                    self.observe_value(operand, binding, &mut accesses);
+                }
+                if let Some(Location::Memory { address, bits }) = destination {
+                    self.observe(address, binding, *bits, Write, 1, &mut accesses);
+                }
             }
             Effect::DiscardLoad { address, bits } => {
                 self.observe(address, binding, *bits, Read, 1, &mut accesses);

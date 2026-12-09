@@ -2143,6 +2143,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         cr_field: Option<u8>,
     ) -> Result<(), Stop> {
         self.notes.float = true;
+        if operands.len() != op.operand_count() {
+            return Err(Stop::Unmodeled(
+                "PowerPC float operand count mismatch".to_owned(),
+            ));
+        }
         let mut raw = Vec::with_capacity(operands.len());
         for operand in operands {
             raw.push(self.value(operand)?);
@@ -2151,6 +2156,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             raw.get(index)
                 .map(|&v| f64::from_bits(v as u64))
                 .ok_or_else(|| Stop::Unmodeled("missing floating-point operand".to_owned()))
+        };
+        const PPC_DEFAULT_QNAN: u64 = 0x7ff8_0000_0000_0000;
+        let canonicalize = |val: f64| -> u64 {
+            if val.is_nan() {
+                PPC_DEFAULT_QNAN
+            } else {
+                val.to_bits()
+            }
         };
         if let PowerFloatOp::CompareUnordered | PowerFloatOp::CompareOrdered = op {
             let field = usize::from(cr_field.ok_or_else(|| {
@@ -2182,7 +2195,24 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     "PowerPC stfs without 32-bit memory destination".to_owned(),
                 ));
             };
-            let bits = (d(0)? as f32).to_bits();
+            // Power ISA `stfs` narrows by bit-truncation without rounding,
+            // preserving signalling NaN payloads and denormalizing for 874..=896.
+            let src = raw[0] as u64;
+            let sign = ((src >> 32) as u32) & 0x8000_0000;
+            let exp = ((src >> 52) & 0x7ff) as u32;
+            let frac = src & 0x000f_ffff_ffff_ffff;
+            let bits: u32 = if exp > 896 || (src & 0x7fff_ffff_ffff_ffff) == 0 {
+                let bit62 = ((exp >> 10) & 1) << 30;
+                let low_exp = (exp & 0x7f) << 23;
+                let mant = (frac >> 29) as u32;
+                sign | bit62 | low_exp | mant
+            } else if exp >= 874 {
+                let shift = 897 - exp;
+                let sig = 0x0080_0000_u32 | ((frac >> 29) as u32);
+                sign | (sig >> shift)
+            } else {
+                sign
+            };
             let stored = if big_endian { bits.swap_bytes() } else { bits };
             let addr = self.address(address)?;
             return self.store(addr, 32, u128::from(stored));
@@ -2194,13 +2224,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
         let encoded: u64 = match op {
             PowerFloatOp::WidenSingle => {
-                let f = f32::from_bits(
-                    raw.first()
-                        .copied()
-                        .ok_or_else(|| Stop::Unmodeled("missing operand".to_owned()))?
-                        as u32,
-                );
-                f64::from(f).to_bits()
+                // Power ISA `lfs` widens without quieting signalling NaNs.
+                let w = raw[0] as u32;
+                let exp = (w >> 23) & 0xff;
+                let frac = w & 0x7f_ffff;
+                if exp == 0xff {
+                    (u64::from(w & 0x8000_0000) << 32) | (0x7ff_u64 << 52) | (u64::from(frac) << 29)
+                } else {
+                    f64::from(f32::from_bits(w)).to_bits()
+                }
             }
             PowerFloatOp::Negate => (raw[0] as u64) ^ (1u64 << 63),
             PowerFloatOp::Abs => (raw[0] as u64) & !(1u64 << 63),
@@ -2265,8 +2297,13 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             }
             PowerFloatOp::FromInt64 { signed } => {
                 let v = raw[0] as u64;
-                let f = if signed { (v as i64) as f64 } else { v as f64 };
-                let f = if single { f64::from(f as f32) } else { f };
+                let f = if single {
+                    f64::from(if signed { (v as i64) as f32 } else { v as f32 })
+                } else if signed {
+                    (v as i64) as f64
+                } else {
+                    v as f64
+                };
                 f.to_bits()
             }
             _ => {
@@ -2277,8 +2314,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     PowerFloatOp::Divide => d(0)? / d(1)?,
                     PowerFloatOp::FusedMultiplyAdd => d(0)?.mul_add(d(1)?, d(2)?),
                     PowerFloatOp::FusedMultiplySubtract => d(0)?.mul_add(d(1)?, -d(2)?),
-                    PowerFloatOp::NegatedFusedMultiplyAdd => -(d(0)?.mul_add(d(1)?, d(2)?)),
-                    PowerFloatOp::NegatedFusedMultiplySubtract => -(d(0)?.mul_add(d(1)?, -d(2)?)),
+                    PowerFloatOp::NegatedFusedMultiplyAdd => {
+                        let r = d(0)?.mul_add(d(1)?, d(2)?);
+                        if r.is_nan() { r } else { -r }
+                    }
+                    PowerFloatOp::NegatedFusedMultiplySubtract => {
+                        let r = d(0)?.mul_add(d(1)?, -d(2)?);
+                        if r.is_nan() { r } else { -r }
+                    }
                     PowerFloatOp::SquareRoot => d(0)?.sqrt(),
                     PowerFloatOp::ReciprocalEstimate => 1.0 / d(0)?,
                     PowerFloatOp::ReciprocalSqrtEstimate => 1.0 / d(0)?.sqrt(),
@@ -2306,10 +2349,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     | PowerFloatOp::CompareUnordered
                     | PowerFloatOp::CompareOrdered => unreachable!(),
                 };
-                if single {
+                if single && !result.is_nan() {
                     result = f64::from(result as f32);
                 }
-                result.to_bits()
+                canonicalize(result)
             }
         };
         self.write_slice(slice, u128::from(encoded));
