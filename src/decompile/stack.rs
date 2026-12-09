@@ -127,6 +127,33 @@ impl<'a> Resolver<'a> {
                     &mut accesses,
                 );
             }
+            Effect::R5900Quadword { address, store, .. } => {
+                if let Value::Binary {
+                    op: BinaryOp::And,
+                    left,
+                    right,
+                    bits: 32,
+                } = address.as_ref()
+                    && matches!(
+                        right.as_ref(),
+                        Value::Constant {
+                            value: 0xffff_fff0,
+                            bits: 32
+                        }
+                    )
+                    && let Value::Address { address: ea, .. } = left.as_ref()
+                {
+                    let kind = if *store { Write } else { Read };
+                    let before = accesses.len();
+                    self.observe(ea, binding, 128, kind, 1, &mut accesses);
+                    if accesses
+                        .get(before)
+                        .is_some_and(|access| access.displacement.rem_euclid(16) != 0)
+                    {
+                        accesses.truncate(before);
+                    }
+                }
+            }
             Effect::R5900Unaligned { op, address, .. } => {
                 let bits = if op.is_64() { 64 } else { 32 };
                 let kind = if op.is_store() { Write } else { Read };

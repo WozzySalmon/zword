@@ -35,12 +35,22 @@ pub(crate) fn is_r5900_file(path: &Path) -> bool {
         && is_r5900_elf_header(&header)
 }
 
-/// PS2SDK startup uses these returning calls before the first C code. The
-/// caller must prove sequential execution of the matching ADDIU and SYSCALL.
-pub(crate) fn r5900_setup_syscall(previous: u32, current: u32) -> Option<u32> {
-    let number = previous & 0xffff;
-    (current == 0x0000_000c && previous >> 16 == 0x2403 && matches!(number, 60 | 61 | 100))
-        .then_some(number)
+/// PS2 EE BIOS syscalls invoked via `addiu $v1, $zero, N; syscall`. Most
+/// positive (0..=255) and negative interrupt-safe (-255..=-1) syscalls return
+/// to the following instruction; process/thread exits (`Exit` 4,
+/// `_ExceptionEpilogue` 5, `LoadExecPS2` 6, `ExecPS2` 7, `ExitThread` 35,
+/// `ExitDeleteThread` 36, and their negative interrupt-safe aliases) do not.
+pub(crate) fn r5900_setup_syscall(previous: u32, current: u32) -> Option<i16> {
+    if current != 0x0000_000c || previous >> 16 != 0x2403 {
+        return None;
+    }
+    let imm = (previous as u16) as i16;
+    let abs = imm.unsigned_abs();
+    if abs <= 255 && !matches!(abs, 4 | 5 | 6 | 7 | 35 | 36) {
+        Some(imm)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

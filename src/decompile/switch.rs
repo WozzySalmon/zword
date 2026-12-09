@@ -128,7 +128,20 @@ fn admitted(function: &Function, guard: BlockId, dispatch: BlockId) -> Option<(V
         Pred::Ule => c,
         _ => return None,
     };
-    Some((x, u64::try_from(high).ok()?))
+    let high_u64 = u64::try_from(high).ok()?;
+    // If the compared value is an extension of a narrower selector (e.g. R5900
+    // `sltiu` comparing the 64-bit sign-extended result of 32-bit `addiu`),
+    // and `high` fits as a non-negative value of the inner width, the inner
+    // value itself is identically in `0..=high`.
+    let mut sel = x;
+    if let Op::Ext { signed, v: inner } = function.value(sel).op {
+        let inner_bits = function.value(inner).bits;
+        let limit_bits = inner_bits.saturating_sub(u16::from(signed));
+        if limit_bits > 0 && limit_bits < 128 && high < (1u128 << limit_bits) {
+            sel = inner;
+        }
+    }
+    Some((sel, high_u64))
 }
 
 /// The table bytes, by address, from the evidence.
@@ -191,6 +204,16 @@ struct Evaluate<'a> {
 impl Evaluate<'_> {
     fn eval(&mut self, id: ValueId) -> Option<u128> {
         if id == self.sel {
+            return Some(self.value & mask(self.function.value(id).bits));
+        }
+        // On wide-register ISAs (such as 128-bit R5900 GPRs), the guard may
+        // compare `Extract(0..64, reg)` while the dispatch shifts
+        // `Extract(0..32, reg)` from the same root value.
+        if let Op::Extract { lo: 0, v } = self.function.value(id).op
+            && let Op::Extract { lo: 0, v: sel_v } = self.function.value(self.sel).op
+            && v == sel_v
+            && self.function.value(id).bits <= self.function.value(self.sel).bits
+        {
             return Some(self.value & mask(self.function.value(id).bits));
         }
         if let Some(&known) = self.memo.get(&id) {
@@ -283,13 +306,35 @@ fn recover_one(
     else {
         return None;
     };
-    let &[guard] = block.preds.as_slice() else {
+    let &[mut guard] = block.preds.as_slice() else {
         return None;
     };
+    let mut child = dispatch;
+    // Follow single-predecessor linear fallthrough blocks (such as MIPS/R5900
+    // delay-slot transfer blocks split by `mips_delay`) back to the guard.
+    for _ in 0..4 {
+        if guard == dispatch {
+            return None;
+        }
+        match &function.blocks.get(guard as usize)?.term {
+            Terminator::Branch { .. } => break,
+            Terminator::Jump(target) if *target == child => {
+                let &[prev] = function.blocks[guard as usize].preds.as_slice() else {
+                    return None;
+                };
+                if prev == guard {
+                    return None;
+                }
+                child = guard;
+                guard = prev;
+            }
+            _ => return None,
+        }
+    }
     if guard == dispatch {
         return None;
     }
-    let (sel, high) = admitted(function, guard, dispatch)?;
+    let (sel, high) = admitted(function, guard, child)?;
     if high >= MAX_CASES {
         return None;
     }

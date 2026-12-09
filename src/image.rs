@@ -2407,24 +2407,25 @@ impl Image {
         })
     }
 
-    /// MIPS32/MIPS64: the value non-PIC code finds in `$gp` (and PIC code
-    /// computes): the `_gp` symbol, else the `.got` address plus 0x7ff0 (the
-    /// SYSV MIPS ABI's convention). Inferred from the tables; `None` without
-    /// them.
+    /// MIPS32/MIPS64/R5900: the value non-PIC code finds in `$gp` (and PIC code
+    /// computes): the `_gp` symbol, else the `.reginfo` `ri_gp_value` word, else
+    /// the `.got` address plus 0x7ff0 (the SYSV MIPS ABI's convention). Inferred
+    /// from the tables; `None` without them.
     pub(crate) fn mips_gp(&self) -> Option<u64> {
         self.mips_gp_and_got().0
     }
 
-    /// MIPS32/MIPS64: the `.got` section's address range.
+    /// MIPS32/MIPS64/R5900: the `.got` section's address range.
     pub(crate) fn mips_got(&self) -> Option<(u64, u64)> {
         self.mips_gp_and_got().1
     }
 
     fn mips_gp_and_got(&self) -> (Option<u64>, Option<(u64, u64)>) {
-        let Some(variant) = crate::mips64::Variant::for_architecture(&self.info.architecture)
-        else {
+        let variant = crate::mips64::Variant::for_architecture(&self.info.architecture);
+        let r5900 = self.info.architecture == crate::mips::R5900_ARCHITECTURE;
+        if variant.is_none() && !r5900 {
             return (None, None);
-        };
+        }
         if !self.elf_metadata.linked_sections {
             return (None, None);
         }
@@ -2442,13 +2443,31 @@ impl Image {
                         let start = section.address();
                         Some((start, start.checked_add(section.size())?))
                     });
+                let reginfo_gp = if r5900 {
+                    object
+                        .sections()
+                        .find(|section| section.name_bytes().ok() == Some(b".reginfo"))
+                        .and_then(|section| {
+                            let data = section.data().ok()?;
+                            let word: [u8; 4] = data.get(20..24)?.try_into().ok()?;
+                            let value = u32::from_le_bytes(word);
+                            (value != 0).then(|| u64::from(value))
+                        })
+                } else {
+                    None
+                };
+                let wrap = |gp: u64| match variant {
+                    Some(v) => v.wrap(gp),
+                    None => gp & 0xffff_ffff,
+                };
                 let gp = object
                     .symbols()
                     .take(1 << 20)
                     .find(|symbol| symbol.name_bytes().ok() == Some(b"_gp"))
                     .map(|symbol| symbol.address())
+                    .or(reginfo_gp)
                     .or_else(|| got.map(|(start, _)| start.wrapping_add(0x7ff0)))
-                    .map(|gp| variant.wrap(gp));
+                    .map(wrap);
                 Some((gp, got))
             };
             read().unwrap_or((None, None))
@@ -4359,6 +4378,47 @@ impl Image {
             .read_bytes_at(offset, size)
             .map_err(|_| anyhow!("reading PE table bytes"))?;
         Ok((offset, bytes.to_vec()))
+    }
+
+    /// Read file-backed static jump-table bytes from a linked PS2 R5900 ELF32
+    /// executable (`ET_EXEC`, enforced by `is_r5900_elf_header`, no dynamic
+    /// loader). Returns `(file_offset, bytes, segment_writable)`.
+    pub(crate) fn read_r5900_static_table(
+        &self,
+        address: u64,
+        len: usize,
+    ) -> Result<(u64, Vec<u8>, bool)> {
+        if self.info.format != "elf"
+            || self.info.architecture != crate::mips::R5900_ARCHITECTURE
+            || !self.elf_metadata.dynamic_regions.is_empty()
+            || self.elf_metadata.has_interpreter
+        {
+            bail!("R5900 static table reads require a static ELF32 R5900 executable");
+        }
+        if !(4..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+            bail!("invalid R5900 static table size");
+        }
+        let size = len as u64;
+        let end = address
+            .checked_add(size)
+            .context("R5900 table address overflow")?;
+        let mut overlapping = self.info.segments.iter().filter(|segment| {
+            address.max(segment.address)
+                < end.min(segment.address.saturating_add(segment.memory_size))
+        });
+        let segment = overlapping
+            .next()
+            .context("R5900 table lacks a LOAD mapping")?;
+        if !segment.readable || overlapping.next().is_some() {
+            bail!("R5900 table lacks a unique readable LOAD mapping");
+        }
+        let offset = segment_file_offset(segment, address, size)
+            .context("R5900 table lacks a complete file-backed LOAD mapping")?;
+        Ok((
+            offset,
+            self.read_elf_metadata(address, size)?,
+            segment.writable,
+        ))
     }
 
     /// Reads the on-disk bytes and their file offset under the ELF loader model
@@ -9406,11 +9466,16 @@ fn r5900_elf_code_ranges(
     let mut sections = object
         .sections()
         .filter_map(|section| {
+            let name = section.name_bytes().ok()?;
             if abi2 {
-                let name = section.name_bytes().ok()?;
                 if !matches!(name, b".init" | b".text" | b".fini") && !name.starts_with(b".text.") {
                     return None;
                 }
+            } else if name == b".vutext"
+                || name.starts_with(b".vutext.")
+                || name.starts_with(b".DVP.")
+            {
+                return None;
             }
             executable.get(&section.index().0).copied()
         })

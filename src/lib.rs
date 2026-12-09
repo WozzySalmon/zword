@@ -207,6 +207,7 @@ pub mod pe_resource_links;
 pub mod pe_resources;
 pub mod quick_refs;
 mod r5900;
+mod r5900_jump_table;
 pub mod raw_firmware;
 pub mod raw_firmware_cli;
 #[cfg(test)]

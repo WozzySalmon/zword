@@ -648,6 +648,9 @@ fn classify(function: &Function, users: &ByValue<User>, id: ValueId) -> Uses {
                         Op::Ext { signed: false, .. } if !wide && value.bits == 64 => {
                             stack.push((reader, true, false));
                         }
+                        Op::Insert { lo: 0, v, .. } if *v == current && value.bits == 128 => {
+                            stack.push((reader, true, direct));
+                        }
                         _ if !wide => uses.other = true,
                         Op::Call(site) => {
                             if matches!(site.target, Target::Indirect { value } if value == current)

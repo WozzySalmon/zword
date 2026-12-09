@@ -65,6 +65,10 @@ pub struct BuildOptions {
     /// exactly the immediate NZCV (readable-structure layer). Without it
     /// the instruction is an intrinsic.
     pub aarch64_ccmp_flags: bool,
+    /// Known `$gp` constant for MIPS/R5900 images (`_gp` or `.reginfo`
+    /// `ri_gp_value`), substituted for `LiveIn(r5900_r28)` so `$gp`-relative
+    /// small-data loads and stores fold into direct global addresses.
+    pub mips_gp: Option<u64>,
 }
 
 impl Default for BuildOptions {
@@ -75,6 +79,7 @@ impl Default for BuildOptions {
             observe_all_exits: false,
             call_results: false,
             aarch64_ccmp_flags: false,
+            mips_gp: None,
         }
     }
 }
@@ -553,9 +558,25 @@ impl Cfg {
                 }
                 Control::Conditional(address) => {
                     let next = last.map_or(0, |instruction| {
-                        instruction
-                            .address
-                            .wrapping_add(u64::from(instruction.size))
+                        // A MIPS/R5900 branch-likely targets its own delay slot
+                        // at `pc + 4` when taken and skips to `pc + 8` when not
+                        // taken.
+                        let step = if instruction.size == 4
+                            && instruction.address.wrapping_add(4) == address
+                            && instruction
+                                .effects
+                                .iter()
+                                .any(|effect| matches!(effect, Effect::MipsBranch { .. }))
+                            && !instruction
+                                .effects
+                                .iter()
+                                .any(|effect| matches!(effect, Effect::MipsDelaySlot { .. }))
+                        {
+                            8
+                        } else {
+                            u64::from(instruction.size)
+                        };
+                        instruction.address.wrapping_add(step)
                     });
                     if last_of_block && !explained(&[address, next]) {
                         NodeExit::Unresolved {
@@ -3974,6 +3995,7 @@ struct Builder<'a> {
     phi_inputs: IdMap<ValueId, Vec<(BlockId, Reach)>>,
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
+    mips_gp: Option<u64>,
     symbols: HashMap<String, Symbol>,
     assumptions: Vec<(CallConvention, AssumptionId)>,
     return_assumption: Option<AssumptionId>,
@@ -4049,6 +4071,7 @@ impl<'a> Builder<'a> {
             phi_inputs: Default::default(),
             stacks: Vec::new(),
             live_in_values: Vec::new(),
+            mips_gp: options.mips_gp,
             symbols: HashMap::new(),
             assumptions: Vec::new(),
             return_assumption: None,
@@ -4672,6 +4695,13 @@ impl<'a> Builder<'a> {
                 }
                 let info = &self.vars.list[index];
                 let (bits, class) = (info.bits, info.class);
+                if let Some(gp) = self.mips_gp
+                    && matches!(&info.variable, Variable::Register { root } if root == "r5900_r28")
+                {
+                    let id = self.constant(u128::from(gp), bits)?.id;
+                    self.live_in_values[index] = Some(id);
+                    return Ok(id);
+                }
                 let id =
                     self.new_value(Op::LiveIn(var), bits, class, EMPTY_ORIGIN, Basis::Derived)?;
                 self.stats.live_ins += 1;

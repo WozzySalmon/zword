@@ -2965,8 +2965,8 @@ impl Builder<'_> {
         out: &mut Vec<Node>,
     ) -> Result<Flow, EmitError> {
         let function = self.function;
-        if let Some((dispatch, default)) = self.folded_guard(block) {
-            return self.switch_(dispatch, follow, out, Some((block, default)));
+        if let Some((dispatch, default, intermediates)) = self.folded_guard(block) {
+            return self.switch_(dispatch, follow, out, Some((block, default, intermediates)));
         }
         if self.switches.contains_key(&block) {
             return self.switch_(block, follow, out, None);
@@ -3545,34 +3545,77 @@ impl Builder<'_> {
     /// dispatch prints nothing of its own and the other arm is not where
     /// the innermost loop continues or ends, which only the loop's own
     /// `continue` or `break` reaches.
-    fn folded_guard(&self, guard: BlockId) -> Option<(BlockId, BlockId)> {
+    fn folded_guard(&self, guard: BlockId) -> Option<(BlockId, BlockId, Vec<BlockId>)> {
         let Terminator::Branch { then_, else_, .. } = self.function.blocks[guard as usize].term
         else {
             return None;
         };
-        let (dispatch, default) =
-            [(then_, else_), (else_, then_)]
-                .into_iter()
-                .find(|&(dispatch, _)| {
-                    self.switches
-                        .get(&dispatch)
+        let is_quiet = |bid: BlockId| {
+            let source = &self.function.blocks[bid as usize];
+            source.phis.is_empty()
+                && source.body.iter().all(|&id| {
+                    matches!(
+                        self.plan.kind[id as usize],
+                        Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
+                    )
+                })
+        };
+        let allow_linear_hops = self.function.vars.iter().any(|var| {
+            matches!(
+                &var.variable,
+                crate::ssa::Variable::Register { root } if root.starts_with("r5900_")
+            )
+        });
+        let (dispatch, default, intermediates) = [(then_, else_), (else_, then_)]
+            .into_iter()
+            .find_map(|(arm, default)| {
+                if self
+                    .switches
+                    .get(&arm)
+                    .is_some_and(|switch| switch.guard == guard)
+                {
+                    return Some((arm, default, Vec::new()));
+                }
+                if !allow_linear_hops {
+                    return None;
+                }
+                let mut cur = arm;
+                let mut mids = Vec::new();
+                for _ in 0..4 {
+                    if cur == default
+                        || self.emitted[cur as usize]
+                        || self.reserved[cur as usize] != 0
+                        || self.function.blocks[cur as usize].preds.len() != 1
+                        || !is_quiet(cur)
+                    {
+                        return None;
+                    }
+                    let Terminator::Jump(next) = self.function.blocks[cur as usize].term else {
+                        return None;
+                    };
+                    mids.push(cur);
+                    if self
+                        .switches
+                        .get(&next)
                         .is_some_and(|switch| switch.guard == guard)
-                })?;
+                    {
+                        return Some((next, default, mids));
+                    }
+                    if mids.contains(&next) {
+                        return None;
+                    }
+                    cur = next;
+                }
+                None
+            })?;
         if dispatch == default || self.emitted[dispatch as usize] {
             return None;
         }
-        let source = &self.function.blocks[dispatch as usize];
-        let quiet = source.phis.is_empty()
-            && source.body.iter().all(|&id| {
-                matches!(
-                    self.plan.kind[id as usize],
-                    Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
-                )
-            });
+        let quiet = is_quiet(dispatch);
         let loop_edge = self.loops.last().is_some_and(|ctx| {
             ctx.exit == Some(default) || (ctx.continue_ok && ctx.header == default)
         });
-        (quiet && !loop_edge).then_some((dispatch, default))
+        (quiet && !loop_edge).then_some((dispatch, default, intermediates))
     }
 
     /// Lay out the jump table dispatch that ends `block` as a `switch`.
@@ -3591,7 +3634,7 @@ impl Builder<'_> {
         block: BlockId,
         follow: Option<BlockId>,
         out: &mut Vec<Node>,
-        guard: Option<(BlockId, BlockId)>,
+        guard: Option<(BlockId, BlockId, Vec<BlockId>)>,
     ) -> Result<Flow, EmitError> {
         let Some(switch) = self.switches.get(&block) else {
             return Err(EmitError::Internal("a switch without its dispatch"));
@@ -3599,7 +3642,7 @@ impl Builder<'_> {
         let sel = switch.sel;
         // With the guard taken over, values that go where the guard sends
         // the others are the default's too.
-        let fallback = guard.map(|(_, default)| default);
+        let fallback = guard.as_ref().map(|&(_, default, _)| default);
         let mut groups: Vec<(BlockId, Vec<u64>)> = Vec::new();
         for &(value, target) in &switch.cases {
             if fallback == Some(target) {
@@ -3612,9 +3655,9 @@ impl Builder<'_> {
         }
         groups.sort_by_key(|&(target, _)| (self.function.blocks[target as usize].start, target));
         // The paths meet where the guard's do, when the switch stands for it.
-        let from = guard.map_or(block, |(guard, _)| guard);
-        if let Some((guard, _)) = guard {
-            let Terminator::Branch { cond, .. } = self.function.blocks[guard as usize].term else {
+        let from = guard.as_ref().map_or(block, |&(guard, _, _)| guard);
+        if let Some((guard, _, intermediates)) = guard.as_ref() {
+            let Terminator::Branch { cond, .. } = self.function.blocks[*guard as usize].term else {
                 return Err(EmitError::Internal("a guard without its test"));
             };
             // The test is the switch's choice of the default: not printed.
@@ -3625,6 +3668,11 @@ impl Builder<'_> {
                 out.extend(dropped);
             }
             self.flush_all(out);
+            for &mid in intermediates {
+                self.emitted[mid as usize] = true;
+                out.push(Node::Label(mid));
+                self.block_statements(mid, out)?;
+            }
             self.emitted[block as usize] = true;
             out.push(Node::Label(block));
             self.block_statements(block, out)?;
@@ -3635,13 +3683,17 @@ impl Builder<'_> {
         for &(target, _) in &groups {
             copies.push(self.edge_copies(block, target)?);
         }
-        let default_copies = match guard {
-            Some((guard, default)) => Some(self.edge_copies(guard, default)?),
+        let default_copies = match guard.as_ref() {
+            Some(&(guard, default, _)) => Some(self.edge_copies(guard, default)?),
             None => None,
         };
         self.flush_all(out);
         let mut join = self.join_of(from, follow);
-        if join == block {
+        if join == block
+            || guard
+                .as_ref()
+                .is_some_and(|(_, _, intermediates)| intermediates.contains(&join))
+        {
             // The guard's other arm only leaves: the paths of the guard meet
             // nowhere before the dispatch, whose own paths meet further on.
             join = self.join_of(block, follow);
@@ -3705,7 +3757,7 @@ impl Builder<'_> {
         }
         // The guard's other arm, last: falling off its end leaves the switch.
         let default = match (guard, default_copies) {
-            (Some((guard, default)), Some(arm)) => {
+            (Some((guard, default, _)), Some(arm)) => {
                 self.release(default);
                 let mut body = arm;
                 if result.is_ok() {

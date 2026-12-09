@@ -2284,11 +2284,12 @@ pub(crate) fn read_provenance_for_evidence(
 /// Semantic profiles whose output may still change in place before the
 /// first release (see CHANGELOG): a newer build cannot reproduce the
 /// derived documents an earlier build of them recorded.
-const UNFROZEN_PROFILES: [ProfileId; 4] = [
+const UNFROZEN_PROFILES: [ProfileId; 5] = [
     profile::NATIVE_HIR_PROFILE,
     profile::AARCH64_PAC_LR_PROFILE,
     profile::MIPS_I_PROFILE,
     profile::MIPS_O32_PROFILE,
+    profile::R5900_QUADWORD_MEMORY_PROFILE,
 ];
 
 /// An artifact of a semantic profile that is not yet frozen, written by an
@@ -2319,7 +2320,9 @@ impl std::error::Error for StaleArtifact {}
 /// `error` as `StaleArtifact` when the artifact's profile is not frozen,
 /// otherwise unchanged: for a frozen profile a mismatch is a defect.
 fn stale_unless_frozen(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
-    if UNFROZEN_PROFILES.contains(&semantic_profile) {
+    if UNFROZEN_PROFILES.contains(&semantic_profile)
+        || profile::base_profile_id(semantic_profile) == profile::R5900_QUADWORD_MEMORY_PROFILE
+    {
         StaleArtifact {
             semantic_profile,
             reason: format!("{error:#}"),
@@ -3240,6 +3243,11 @@ mod callee_log {
         /// after the PE32 thunks, which are then written even when empty,
         /// only when there is one.
         msvc_x64_helpers: BTreeMap<u64, MsvcX64Helper>,
+        /// `CalleeSource::mips_gp` answer (R5900/MIPS `$gp` constant base).
+        /// Encoded after `msvc_x64_helpers`, which are then written even when
+        /// empty, only when present, so logs without `$gp` keep their exact
+        /// byte encoding.
+        mips_gp: Option<u64>,
     }
 
     impl Extension {
@@ -3256,6 +3264,7 @@ mod callee_log {
                 && self.unread_results.is_empty()
                 && self.pe32_thunks.is_empty()
                 && self.msvc_x64_helpers.is_empty()
+                && self.mips_gp.is_none()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3278,7 +3287,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let helpers = !self.msvc_x64_helpers.is_empty();
+            let has_gp = self.mips_gp.is_some();
+            let helpers = !self.msvc_x64_helpers.is_empty() || has_gp;
             let thunks = !self.pe32_thunks.is_empty() || helpers;
             let later = !self.unread_results.is_empty() || thunks;
             if !self.objc_arc_registers.is_empty()
@@ -3349,6 +3359,10 @@ mod callee_log {
                     out.push(helper.code());
                     previous = address;
                 }
+            }
+            if let Some(gp) = self.mips_gp {
+                out.push(1);
+                push_varint(out, gp);
             }
         }
 
@@ -3480,11 +3494,19 @@ mod callee_log {
                     MsvcX64Helper::of_code(code)
                         .context("callee answer has an unknown run-time routine")
                 })?;
+                // Empty only when `mips_gp` follows: one encoding.
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty run-time routine section"
                 );
                 answers
+            };
+            let mips_gp = if input.0.is_empty() {
+                None
+            } else {
+                let tag = input.byte()?;
+                ensure!(tag == 1, "callee answer has an invalid mips_gp tag");
+                Some(input.varint()?)
             };
             let extension = Self {
                 defined_names,
@@ -3499,6 +3521,7 @@ mod callee_log {
                 unread_results,
                 pe32_thunks,
                 msvc_x64_helpers,
+                mips_gp,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3927,6 +3950,10 @@ mod callee_log {
             let json = self.extension.unread_results.get(&address)?;
             serde_json::from_str(json).ok().map(Arc::new)
         }
+
+        fn mips_gp(&self) -> Option<u64> {
+            self.extension.mips_gp
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -3965,6 +3992,14 @@ mod callee_log {
         /// one token (the names layer).
         fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
             self.inner.address_name(address)
+        }
+
+        fn mips_gp(&self) -> Option<u64> {
+            let answer = self.inner.mips_gp();
+            if let Some(gp) = answer {
+                self.log.borrow_mut().extension.mips_gp = Some(gp);
+            }
+            answer
         }
 
         fn guard_dispatch_start(&self, address: u64) -> bool {
@@ -4868,6 +4903,114 @@ mod callee_log_tests {
             super::stale_unless_frozen(35, error)
                 .downcast_ref::<super::StaleArtifact>()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn callee_log_round_trips_mips_gp_and_replays_r5900_gp_function() {
+        struct GpSource(u64);
+        impl CalleeSource for GpSource {
+            fn mips_gp(&self) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+
+        // Test encode/decode round-trip of mips_gp alone.
+        let gp_val = 0x0041_8000_u64;
+        let gp_source = GpSource(gp_val);
+        let recording = Recording::new(&gp_source);
+        assert_eq!(recording.mips_gp(), Some(gp_val));
+        let bytes = recording.into_log().encode(0x100000).unwrap();
+        let decoded = CalleeLog::decode(&bytes, 0x100000).unwrap();
+        assert_eq!(decoded.mips_gp(), Some(gp_val));
+
+        // Trailing bytes after mips_gp are rejected.
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(CalleeLog::decode(&bad, 0x100000).is_err());
+
+        // Full R5900 `$gp`-relative function: `lw $v0, 0x100($gp); jr $ra; nop`.
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            entry: 0x100000,
+            format: "elf".to_owned(),
+            architecture: crate::mips::R5900_ARCHITECTURE.to_owned(),
+            arm_mode: None,
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            instruction_count: 3,
+            warnings: Vec::new(),
+            call_targets: Vec::new(),
+            exception_cleanup: None,
+            blocks: vec![crate::analysis::Block {
+                start: 0x100000,
+                successors: Vec::new(),
+                instructions: vec![
+                    crate::analysis::InstructionRecord {
+                        address: 0x100000,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x8f82_0100_u32.swap_bytes()), // lw $v0, 0x100($gp)
+                        text: "lw $v0, 256($gp)".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![0x100004],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    crate::analysis::InstructionRecord {
+                        address: 0x100004,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x03e0_0008_u32.swap_bytes()), // jr $ra
+                        text: "jr $ra".to_owned(),
+                        flow: crate::analysis::MIPS_BEFORE_SLOT.to_owned(),
+                        successors: vec![0x100008],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    crate::analysis::InstructionRecord {
+                        address: 0x100008,
+                        size: 4,
+                        bytes: "00000000".to_owned(),
+                        text: "nop".to_owned(),
+                        flow: crate::analysis::MIPS_SLOT_END.to_owned(),
+                        successors: Vec::new(),
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                ],
+            }],
+        };
+
+        let gp_source = GpSource(gp_val);
+        let live_recording = Recording::new(&gp_source);
+        let ctx = crate::decompile::pipeline::Context::current();
+        let live_out = crate::decompile::pipeline::run_with(&graph, &ctx, &live_recording);
+        assert!(
+            live_out.decompilation.text().contains("g_418100"),
+            "expected resolved $gp+0x100 global in output:\n{}",
+            live_out.decompilation.text()
+        );
+
+        let log_bytes = live_recording.into_log().encode(graph.entry).unwrap();
+        let replay_log = CalleeLog::decode(&log_bytes, graph.entry).unwrap();
+        let replay_out = crate::decompile::pipeline::run_with(&graph, &ctx, &replay_log);
+        assert_eq!(
+            serde_json::to_vec(live_out.ssa.hir().expect("pruned HIR")).unwrap(),
+            serde_json::to_vec(replay_out.ssa.hir().expect("pruned HIR")).unwrap(),
+            "SSA derived on replay must match recorded run byte-for-byte"
         );
     }
 }

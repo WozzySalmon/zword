@@ -91,6 +91,10 @@ pub struct GraphSideInfo {
     /// belongs to, by jump address (see `analysis::fragment_exits`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_exits: Vec<u64>,
+    /// Known `$gp` constant for MIPS/R5900 images (`_gp` or `.reginfo`
+    /// `ri_gp_value`), when the image provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mips_gp: Option<u64>,
     /// Where the function needs a floating-point value its text would not
     /// show (semantic row 74). Derived from the IR by `xmm_results::sites`
     /// for the build at hand, and not stored.
@@ -181,6 +185,7 @@ impl GraphSideInfo {
                 .collect(),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
+            mips_gp: None,
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -224,6 +229,9 @@ impl GraphSideInfo {
     ) -> Option<Self> {
         (!profile.is_legacy()).then(|| {
             let mut side = Self::from_graph(graph);
+            if graph.architecture == crate::mips::R5900_ARCHITECTURE {
+                side.mips_gp = callees.mips_gp();
+            }
             if profile::has_darwin_stack_check(profile.id) {
                 side.darwin_stack_checks =
                     super::darwin_stack_check::verified_calls(graph, callees);
@@ -914,6 +922,7 @@ fn run_lifted(
     let options = BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
+        mips_gp: side.as_ref().and_then(|s| s.mips_gp),
         ..BuildOptions::default()
     };
     let mut output = native(ir, side, profile, &options, callees);

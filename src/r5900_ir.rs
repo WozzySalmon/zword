@@ -6,11 +6,11 @@ use iced_x86::FlowControl;
 
 use crate::analysis::{Block, InstructionRecord, MIPS_BEFORE_SLOT, MIPS_SLOT_END};
 use crate::ir::{
-    BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
-    InstructionIr, LiftStatus, Location, MipsPredicate, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
-    R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, R5900FloatOp,
-    R5900UnalignedOp, RegisterSlice, SelectCondition, Value, decode_hex_into, opaque,
-    r5900_gpr_slice as slice,
+    Aarch64TrapKind, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress,
+    EffectiveAddressParts, InstructionIr, LiftStatus, Location, MipsPredicate,
+    R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
+    R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, R5900FloatOp, R5900UnalignedOp, RegisterSlice,
+    SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
 };
 use crate::mips::{BranchCondition, Control, Decoded};
 
@@ -485,8 +485,282 @@ fn cop1_scalar(word: u32) -> Option<Effect> {
     }
 }
 
+const R5900_SYSCALL_CLOBBERED: &[&str] = &[
+    "r5900_r1",
+    "r5900_r2",
+    "r5900_r3",
+    "r5900_r4",
+    "r5900_r5",
+    "r5900_r6",
+    "r5900_r7",
+    "r5900_r8",
+    "r5900_r9",
+    "r5900_r10",
+    "r5900_r11",
+    "r5900_r12",
+    "r5900_r13",
+    "r5900_r14",
+    "r5900_r15",
+    "r5900_r24",
+    "r5900_r25",
+    "r5900_r26",
+    "r5900_r27",
+    "r5900_hi",
+    "r5900_lo",
+    "r5900_hi1",
+    "r5900_lo1",
+    "r5900_f0",
+    "r5900_f1",
+    "r5900_f2",
+    "r5900_f3",
+    "r5900_f4",
+    "r5900_f5",
+    "r5900_f6",
+    "r5900_f7",
+    "r5900_f8",
+    "r5900_f9",
+    "r5900_f10",
+    "r5900_f11",
+    "r5900_f12",
+    "r5900_f13",
+    "r5900_f14",
+    "r5900_f15",
+    "r5900_f16",
+    "r5900_f17",
+    "r5900_f18",
+    "r5900_f19",
+];
+
+fn bounded_opaque(
+    record: &InstructionRecord,
+    reason: String,
+    registers: Vec<String>,
+    memory: bool,
+) -> InstructionIr {
+    instruction(
+        record,
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason,
+            registers,
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory,
+        }],
+    )
+}
+
+fn vf_slice(index: u8) -> RegisterSlice {
+    RegisterSlice {
+        root: format!("r5900_vf{index}").into(),
+        low_bit: 0,
+        bits: 128,
+    }
+}
+
+fn vf0_constant() -> Value {
+    // VU0 `$vf0` is hardwired to (x=0.0, y=0.0, z=0.0, w=1.0f).
+    binary(
+        BinaryOp::ShiftLeft,
+        extend(constant(0x3f80_0000, 32), 128, false),
+        constant(96, 128),
+        128,
+    )
+}
+
+fn read_vf(index: u8) -> Value {
+    if index == 0 {
+        vf0_constant()
+    } else {
+        read(Location::Register {
+            slice: vf_slice(index),
+        })
+    }
+}
+
+fn read_vf_lane(index: u8, lane: u8) -> Value {
+    if index == 0 {
+        constant(if lane == 3 { 0x3f80_0000 } else { 0 }, 32)
+    } else {
+        read(Location::Register {
+            slice: RegisterSlice {
+                root: format!("r5900_vf{index}").into(),
+                low_bit: lane * 32,
+                bits: 32,
+            },
+        })
+    }
+}
+
+fn vi_slice(index: u8) -> RegisterSlice {
+    RegisterSlice {
+        root: format!("r5900_vi{index}").into(),
+        low_bit: 0,
+        bits: 16,
+    }
+}
+
+fn vu_scalar_slice(root: &'static str) -> RegisterSlice {
+    RegisterSlice {
+        root: root.into(),
+        low_bit: 0,
+        bits: 32,
+    }
+}
+
+fn vu0_all_registers() -> Vec<String> {
+    let mut regs = Vec::with_capacity(50);
+    for index in 1..32_u8 {
+        regs.push(format!("r5900_vf{index}"));
+    }
+    for index in 1..16_u8 {
+        regs.push(format!("r5900_vi{index}"));
+    }
+    regs.extend([
+        "r5900_vu_acc".to_owned(),
+        "r5900_vu_q".to_owned(),
+        "r5900_vu_r".to_owned(),
+        "r5900_vu_i".to_owned(),
+    ]);
+    regs
+}
+
+fn gprs_from_mask(mask: u32) -> Vec<String> {
+    let mut regs = Vec::new();
+    for index in 1..32_u8 {
+        if mask & (1 << index) != 0 {
+            regs.push(format!("r5900_r{index}"));
+        }
+    }
+    regs
+}
+
+fn vu0_q_float_op(word: u32) -> Option<Effect> {
+    if word & 63 < 0x3c {
+        return None;
+    }
+    let subopcode = word & 0x7ff;
+    let fs = ((word >> 11) & 31) as u8;
+    let ft = ((word >> 16) & 31) as u8;
+    let mask = ((word >> 21) & 15) as u8;
+    let fs_lane = mask & 3;
+    let ft_lane = (mask >> 2) & 3;
+    let (op, sources) = match subopcode {
+        0x3bc => (
+            R5900FloatOp::Div,
+            vec![read_vf_lane(fs, fs_lane), read_vf_lane(ft, ft_lane)],
+        ),
+        0x3bd if fs == 0 => (R5900FloatOp::Sqrt, vec![read_vf_lane(ft, ft_lane)]),
+        0x3be => (
+            R5900FloatOp::Rsqrt,
+            vec![read_vf_lane(fs, fs_lane), read_vf_lane(ft, ft_lane)],
+        ),
+        _ => return None,
+    };
+    Some(Effect::R5900Float {
+        op,
+        destination: vu_scalar_slice("r5900_vu_q"),
+        sources,
+    })
+}
+
+fn vu0_written_registers_and_memory(word: u32) -> (Vec<String>, bool) {
+    let function = word & 63;
+    let subopcode = word & 0x7ff;
+    let fs = ((word >> 11) & 31) as u8;
+    let ft = ((word >> 16) & 31) as u8;
+    let fd = ((word >> 6) & 31) as u8;
+    if (0x30..=0x39).contains(&function) {
+        return match function {
+            0x30 | 0x31 | 0x34 | 0x35 if fd != 0 => (vec![format!("r5900_vi{fd}")], false),
+            0x32 if ft != 0 => (vec![format!("r5900_vi{ft}")], false),
+            0x38 | 0x39 => (vu0_all_registers(), true),
+            _ => (Vec::new(), false),
+        };
+    }
+    if function < 0x3c {
+        let regs = if fd != 0 {
+            vec![format!("r5900_vf{fd}")]
+        } else {
+            Vec::new()
+        };
+        return (regs, false);
+    }
+    match subopcode {
+        0x03c..=0x03f
+        | 0x07c..=0x07f
+        | 0x0bc..=0x0bf
+        | 0x0fc..=0x0ff
+        | 0x1bc..=0x1bf
+        | 0x1fc
+        | 0x1fe
+        | 0x23c..=0x23f
+        | 0x27c..=0x27f
+        | 0x2bc..=0x2be
+        | 0x2fc..=0x2fe => (vec!["r5900_vu_acc".to_owned()], false),
+        0x3bc..=0x3be => (vec!["r5900_vu_q".to_owned()], false),
+        0x43e | 0x43f => (vec!["r5900_vu_r".to_owned()], false),
+        0x43c => {
+            let mut regs = vec!["r5900_vu_r".to_owned()];
+            if ft != 0 {
+                regs.push(format!("r5900_vf{ft}"));
+            }
+            (regs, false)
+        }
+        0x37c | 0x37e => {
+            let mut regs = Vec::new();
+            if ft != 0 {
+                regs.push(format!("r5900_vf{ft}"));
+            }
+            if fs != 0 {
+                regs.push(format!("r5900_vi{fs}"));
+            }
+            (regs, false)
+        }
+        0x37d | 0x37f => {
+            let regs = if ft != 0 {
+                vec![format!("r5900_vi{ft}")]
+            } else {
+                Vec::new()
+            };
+            (regs, true)
+        }
+        0x3ff => (Vec::new(), true),
+        0x3fc | 0x3fe => {
+            let regs = if ft != 0 {
+                vec![format!("r5900_vi{ft}")]
+            } else {
+                Vec::new()
+            };
+            (regs, false)
+        }
+        0x13c..=0x13f | 0x17c..=0x17f | 0x1fd | 0x33c | 0x33d | 0x3fd | 0x43d => {
+            let regs = if ft != 0 {
+                vec![format!("r5900_vf{ft}")]
+            } else {
+                Vec::new()
+            };
+            (regs, false)
+        }
+        _ => (Vec::new(), false),
+    }
+}
+
 fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
+    let extended_ee = schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
     if record.flow == "r5900_syscall_resume" {
+        if extended_ee {
+            return bounded_opaque(
+                record,
+                "R5900 kernel syscall effects and return are unverified".to_owned(),
+                R5900_SYSCALL_CLOBBERED
+                    .iter()
+                    .map(|&name| name.to_owned())
+                    .collect(),
+                true,
+            );
+        }
         return opaque(
             record,
             "R5900 kernel syscall effects and return are unverified",
@@ -495,6 +769,17 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let Some((word, decoded)) = decode(record) else {
         return opaque(record, "unrecognized R5900 instruction");
     };
+    let op = word >> 26;
+    if extended_ee && op == 0 && (word & 63) == 0x0d {
+        return instruction(
+            record,
+            LiftStatus::Exact,
+            vec![Effect::Aarch64Trap {
+                trap: Aarch64TrapKind::Breakpoint,
+                immediate: ((word >> 16) & 0x3ff) as u16,
+            }],
+        );
+    }
     if decoded.control.is_some() || decoded.flow != FlowControl::Next {
         return opaque(record, "R5900 control effect or exception is unresolved");
     }
@@ -504,14 +789,28 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let sa = ((word >> 6) & 31) as u64;
     let imm = word as u16;
     let signed = i64::from(imm as i16) as u64;
-    let op = word >> 26;
     let conditional_moves = schema_version >= R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION;
-    let extended_ee = schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
     if extended_ee {
         match op {
             0 => match word & 63 {
                 0x0f if rs == 0 && rt == 0 && rd == 0 => {
                     return instruction(record, LiftStatus::Exact, vec![Effect::Nop]);
+                }
+                0x28 if rs == 0 && rt == 0 && sa == 0 => {
+                    return bounded_opaque(
+                        record,
+                        format!("R5900 {}", decoded.text),
+                        gprs_from_mask(decoded.writes),
+                        false,
+                    );
+                }
+                0x29 if rt == 0 && rd == 0 && sa == 0 => {
+                    return bounded_opaque(
+                        record,
+                        format!("R5900 {}", decoded.text),
+                        Vec::new(),
+                        false,
+                    );
                 }
                 0x10 if rs == 0 && rt == 0 && sa == 0 => {
                     return instruction(
@@ -565,10 +864,213 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
                 }
                 _ => {}
             },
+            0x01 if matches!(rt, 24 | 25) => {
+                // mtsab / mtsah: updates only the EE shift-amount register SA.
+                return bounded_opaque(
+                    record,
+                    format!("R5900 {}", decoded.text),
+                    Vec::new(),
+                    false,
+                );
+            }
+            0x10 => {
+                // COP0 instructions (ei, di, mfc0, mtc0, tlb*).
+                return bounded_opaque(
+                    record,
+                    format!("R5900 COP0: {}", decoded.text),
+                    gprs_from_mask(decoded.writes),
+                    false,
+                );
+            }
             0x11 => {
                 if let Some(effect) = cop1_scalar(word) {
                     return instruction(record, LiftStatus::Exact, vec![effect]);
                 }
+                if matches!(rs, 2 | 6) && word & 0x7ff == 0 {
+                    // cfc1 / ctc1
+                    return bounded_opaque(
+                        record,
+                        format!("R5900 COP1 control: {}", decoded.text),
+                        gprs_from_mask(decoded.writes),
+                        false,
+                    );
+                }
+            }
+            0x12 => {
+                // COP2 / VU0 macro mode.
+                if matches!(word, 0x4a00_02ff | 0x4a00_03bf) {
+                    // vnop / vwaitq
+                    return instruction(record, LiftStatus::Exact, vec![Effect::Nop]);
+                }
+                if rs < 16 && matches!(word & 0x7ff, 0 | 1) {
+                    match rs {
+                        // qmfc2 rt, $vf{rd}
+                        1 => {
+                            return instruction(
+                                record,
+                                LiftStatus::Exact,
+                                vec![put128(rt, read_vf(rd))],
+                            );
+                        }
+                        // cfc2 rt, $vi{rd}
+                        2 => {
+                            let value = match rd {
+                                0 => constant(0, 64),
+                                1..=15 => extend(
+                                    read(Location::Register {
+                                        slice: vi_slice(rd),
+                                    }),
+                                    64,
+                                    true,
+                                ),
+                                20 => extend(
+                                    read(Location::Register {
+                                        slice: vu_scalar_slice("r5900_vu_r"),
+                                    }),
+                                    64,
+                                    true,
+                                ),
+                                21 => extend(
+                                    read(Location::Register {
+                                        slice: vu_scalar_slice("r5900_vu_i"),
+                                    }),
+                                    64,
+                                    true,
+                                ),
+                                22 => extend(
+                                    read(Location::Register {
+                                        slice: vu_scalar_slice("r5900_vu_q"),
+                                    }),
+                                    64,
+                                    true,
+                                ),
+                                _ => {
+                                    // Status/MAC/clip flags and VPU hardware control registers
+                                    // (e.g. VPU-STAT $vi29) are volatile/side-effecting reads.
+                                    let regs = if rt != 0 {
+                                        vec![format!("r5900_r{rt}")]
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    return bounded_opaque(
+                                        record,
+                                        format!("R5900 VU0 control read: {}", decoded.text),
+                                        regs,
+                                        false,
+                                    );
+                                }
+                            };
+                            return instruction(record, LiftStatus::Exact, vec![put(rt, value)]);
+                        }
+                        // qmtc2 rt, $vf{rd}
+                        5 => {
+                            let eff = if rd == 0 {
+                                Effect::Nop
+                            } else {
+                                write(
+                                    Location::Register {
+                                        slice: vf_slice(rd),
+                                    },
+                                    reg(rt, 128),
+                                )
+                            };
+                            return instruction(record, LiftStatus::Exact, vec![eff]);
+                        }
+                        // ctc2 rt, $vi{rd}
+                        6 => {
+                            let eff = match rd {
+                                0 => Effect::Nop,
+                                1..=15 => write(
+                                    Location::Register {
+                                        slice: vi_slice(rd),
+                                    },
+                                    reg(rt, 16),
+                                ),
+                                20 => write(
+                                    Location::Register {
+                                        slice: vu_scalar_slice("r5900_vu_r"),
+                                    },
+                                    reg(rt, 32),
+                                ),
+                                21 => write(
+                                    Location::Register {
+                                        slice: vu_scalar_slice("r5900_vu_i"),
+                                    },
+                                    reg(rt, 32),
+                                ),
+                                22 => write(
+                                    Location::Register {
+                                        slice: vu_scalar_slice("r5900_vu_q"),
+                                    },
+                                    reg(rt, 32),
+                                ),
+                                _ => {
+                                    // Hardware control writes (e.g. FBRST $vi28, CMSAR0/1) have
+                                    // external side effects and must not be dead-code eliminated.
+                                    let regs = if rd == 28 {
+                                        vu0_all_registers()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    return bounded_opaque(
+                                        record,
+                                        format!("R5900 VU0 control write: {}", decoded.text),
+                                        regs,
+                                        true,
+                                    );
+                                }
+                            };
+                            return instruction(record, LiftStatus::Exact, vec![eff]);
+                        }
+                        _ => {}
+                    }
+                }
+                if rs >= 16 {
+                    if let Some(effect) = vu0_q_float_op(word) {
+                        return instruction(record, LiftStatus::Exact, vec![effect]);
+                    }
+                    let (regs, memory) = vu0_written_registers_and_memory(word);
+                    return bounded_opaque(
+                        record,
+                        format!("R5900 VU0: {}", decoded.text),
+                        regs,
+                        memory,
+                    );
+                }
+            }
+            0x2f => {
+                // cache: cache maintenance op (hit-invalidate can alter visible memory).
+                return bounded_opaque(record, format!("R5900 {}", decoded.text), Vec::new(), true);
+            }
+            0x33 => {
+                // pref: memory prefetch hint, architectural no-op.
+                return instruction(record, LiftStatus::Exact, vec![Effect::Nop]);
+            }
+            0x36 | 0x3e => {
+                // lqc2 / sqc2: 128-bit VU0 vector load/store.
+                let offset = imm as i16;
+                let memory = Location::Memory {
+                    address: address(rs, offset),
+                    bits: 128,
+                };
+                let eff = if op == 0x36 {
+                    if rt == 0 {
+                        Effect::DiscardLoad {
+                            address: address(rs, offset),
+                            bits: 128,
+                        }
+                    } else {
+                        write(
+                            Location::Register {
+                                slice: vf_slice(rt),
+                            },
+                            read(memory),
+                        )
+                    }
+                } else {
+                    write(memory, read_vf(rt))
+                };
+                return instruction(record, LiftStatus::Partial, vec![eff]);
             }
             0x1c => match word & 63 {
                 0x00 | 0x01 if sa == 0 => {
@@ -698,9 +1200,25 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
                     bits: 64,
                 },
             ),
+            0x20 if extended_ee => {
+                status = LiftStatus::Partial;
+                register_binary(BinaryOp::Add, 32)
+            }
             0x21 => register_binary(BinaryOp::Add, 32),
+            0x22 if extended_ee => {
+                status = LiftStatus::Partial;
+                register_binary(BinaryOp::Subtract, 32)
+            }
             0x23 => register_binary(BinaryOp::Subtract, 32),
+            0x2c if extended_ee => {
+                status = LiftStatus::Partial;
+                register_binary(BinaryOp::Add, 64)
+            }
             0x2d => register_binary(BinaryOp::Add, 64),
+            0x2e if extended_ee => {
+                status = LiftStatus::Partial;
+                register_binary(BinaryOp::Subtract, 64)
+            }
             0x2f => register_binary(BinaryOp::Subtract, 64),
             0x24 => register_binary(BinaryOp::And, 64),
             0x25 => register_binary(BinaryOp::Or, 64),
@@ -745,8 +1263,16 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
             }
             _ => return opaque(record, "R5900 instruction effects are unmodeled"),
         },
+        0x08 if extended_ee => {
+            status = LiftStatus::Partial;
+            immediate(BinaryOp::Add, 32, signed & u64::from(u32::MAX))
+        }
         0x09 => immediate(BinaryOp::Add, 32, signed & u64::from(u32::MAX)),
         0x0a | 0x0b => put(rt, less_than(reg(rs, 64), constant(signed, 64), op == 0x0a)),
+        0x18 if extended_ee => {
+            status = LiftStatus::Partial;
+            immediate(BinaryOp::Add, 64, signed)
+        }
         0x19 => immediate(BinaryOp::Add, 64, signed),
         0x0c => immediate(BinaryOp::And, 64, u64::from(imm)),
         0x0d => immediate(BinaryOp::Or, 64, u64::from(imm)),
@@ -759,7 +1285,35 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
             if let Some(effect) = mmi_vector_op(word) {
                 effect
             } else {
-                return opaque(record, "R5900 instruction effects are unmodeled");
+                let mut regs = gprs_from_mask(decoded.writes);
+                let sub = word & 0x7ff;
+                if matches!(
+                    sub,
+                    0x009
+                        | 0x029
+                        | 0x031
+                        | 0x109
+                        | 0x229
+                        | 0x269
+                        | 0x309
+                        | 0x329
+                        | 0x349
+                        | 0x369
+                        | 0x409
+                        | 0x449
+                        | 0x509
+                        | 0x549
+                        | 0x709
+                        | 0x749
+                ) {
+                    regs.extend([
+                        "r5900_lo".to_owned(),
+                        "r5900_hi".to_owned(),
+                        "r5900_lo1".to_owned(),
+                        "r5900_hi1".to_owned(),
+                    ]);
+                }
+                return bounded_opaque(record, format!("R5900 MMI: {}", decoded.text), regs, false);
             }
         }
         0x1a | 0x1b | 0x22 | 0x26 | 0x2a | 0x2c | 0x2d | 0x2e
@@ -1918,5 +2472,357 @@ mod tests {
             let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
             assert_eq!(lifted.status, LiftStatus::Exact, "MMI 0x{word:08x}");
         }
+    }
+
+    #[test]
+    fn r5900_cop2_vu0_mmi_break_and_branch_likely_decompile_cleanly() {
+        // vnop, vwaitq, pref lift Exact as Nop.
+        for word in [0x4a00_02ff_u32, 0x4a00_03bf, 0xcc80_0000] {
+            let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.status, LiftStatus::Exact, "0x{word:08x}");
+            assert!(matches!(lifted.effects.as_slice(), [Effect::Nop]));
+        }
+        // break 7 lifts Exact as Aarch64Trap(Breakpoint).
+        let brk = scalar(
+            &record(0x0007_000d),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(brk.status, LiftStatus::Exact);
+        assert!(matches!(
+            brk.effects.as_slice(),
+            [Effect::Aarch64Trap {
+                trap: Aarch64TrapKind::Breakpoint,
+                immediate: 7,
+            }]
+        ));
+        // lqc2/sqc2 (including sqc2 $vf0) lift Partial and are whitelisted.
+        for word in [0xd884_0000_u32, 0xf884_0000, 0xf880_0000] {
+            let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.status, LiftStatus::Partial);
+            assert!(crate::ir::r5900_scalar_memory_partial(&lifted));
+        }
+        // vsqrt/vdiv/vrsqrt lift Exact as R5900Float writing r5900_vu_q.
+        let vsqrt = scalar(
+            &record(0x4a04_03bd),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(vsqrt.status, LiftStatus::Exact);
+        assert!(matches!(
+            vsqrt.effects.as_slice(),
+            [Effect::R5900Float {
+                op: R5900FloatOp::Sqrt,
+                destination,
+                ..
+            }] if destination.root == "r5900_vu_q"
+        ));
+        // cfc2 $v0, $vi22 reads r5900_vu_q; cfc2 $v0, $vi0 is 0; cfc2 $v0, $vi5 reads 16-bit vi5.
+        let cfc_q = scalar(
+            &record(0x4842_b000),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(cfc_q.status, LiftStatus::Exact);
+        let cfc_zero = scalar(
+            &record(0x4842_0000),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(cfc_zero.status, LiftStatus::Exact);
+        let cfc_vi5 = scalar(
+            &record(0x4842_2800),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(cfc_vi5.status, LiftStatus::Exact);
+        // cfc2 $v0, $vi29 (VPU-STAT) is BoundedOpaque writing r5900_r2;
+        // ctc2 $a0, $vi28 (FBRST) is BoundedOpaque with memory=true and all VU0 regs.
+        let cfc_vpu = scalar(
+            &record(0x4842_e800),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert!(matches!(
+            cfc_vpu.effects.as_slice(),
+            [Effect::BoundedOpaque { registers, memory: false, .. }]
+                if registers.as_slice() == ["r5900_r2"]
+        ));
+        let ctc_fbrst = scalar(
+            &record(0x48c4_e000),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert!(matches!(
+            ctc_fbrst.effects.as_slice(),
+            [Effect::BoundedOpaque { registers, memory: true, .. }]
+                if registers.len() >= 45 && registers.iter().any(|r| r == "r5900_vu_q")
+        ));
+        // vcallms clobbers all VU0 state + memory; cache has memory=true.
+        let vcallms = scalar(
+            &record(0x4a00_0038),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert!(matches!(
+            vcallms.effects.as_slice(),
+            [Effect::BoundedOpaque { registers, memory: true, .. }]
+                if registers.len() >= 45
+        ));
+        let cache = scalar(
+            &record(0xbc87_0000),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert!(matches!(
+            cache.effects.as_slice(),
+            [Effect::BoundedOpaque { memory: true, .. }]
+        ));
+        // Syscall exclusion list: 4, 5, 6, 7, 35, 36 (and negative forms) do NOT resume;
+        // 53, 54, 100, -26 DO resume.
+        for code in [4_i16, 5, 6, 7, 35, 36, -4, -5, -6, -7, -35, -36] {
+            let prev = 0x2403_0000 | u32::from(code as u16);
+            assert!(
+                crate::mips::r5900_setup_syscall(prev, 0x0000_000c).is_none(),
+                "syscall {code} must not resume"
+            );
+        }
+        for code in [53_i16, 54, 100, -26] {
+            let prev = 0x2403_0000 | u32::from(code as u16);
+            assert_eq!(
+                crate::mips::r5900_setup_syscall(prev, 0x0000_000c),
+                Some(code),
+                "syscall {code} should resume"
+            );
+        }
+        // COP2/VU0 vector arithmetic (`vmul.xyz`), `ei`, and remaining MMI (`paddh`)
+        // lift as BoundedOpaque with memory=false (preserving GPRs/stack).
+        for word in [0x4be5_212a_u32, 0x4200_0038, 0x7085_1008] {
+            let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.status, LiftStatus::Partial, "0x{word:08x}");
+            assert!(matches!(
+                lifted.effects.as_slice(),
+                [Effect::BoundedOpaque { memory: false, .. }]
+            ));
+        }
+        // End-to-end `qmtc2 $a0, $vf4; vsqrt $Q, $vf4x; vwaitq; cfc2 $v0, $vi22; jr $ra; nop`
+        // connects Q from vsqrt to cfc2 and emits `__r5900_sqrts`.
+        let sqrt_graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            entry: 0x100000,
+            format: "elf".to_owned(),
+            architecture: crate::mips::R5900_ARCHITECTURE.to_owned(),
+            arm_mode: None,
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            instruction_count: 6,
+            warnings: Vec::new(),
+            call_targets: Vec::new(),
+            exception_cleanup: None,
+            blocks: vec![Block {
+                start: 0x100000,
+                successors: Vec::new(),
+                instructions: vec![
+                    InstructionRecord {
+                        address: 0x100000,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x48a4_2000_u32.swap_bytes()), // qmtc2 $a0, $vf4
+                        text: "qmtc2 $a0, $vf4".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![0x100004],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: 0x100004,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x4a04_03bd_u32.swap_bytes()), // vsqrt $Q, $vf4x
+                        text: "vsqrt $Q, $vf4x".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![0x100008],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: 0x100008,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x4a00_03bf_u32.swap_bytes()), // vwaitq
+                        text: "vwaitq".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![0x10000c],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: 0x10000c,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x4842_b000_u32.swap_bytes()), // cfc2 $v0, $vi22
+                        text: "cfc2 $v0, $vi22".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![0x100010],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: 0x100010,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x03e0_0008_u32.swap_bytes()), // jr $ra
+                        text: "jr $ra".to_owned(),
+                        flow: MIPS_BEFORE_SLOT.to_owned(),
+                        successors: vec![0x100014],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: 0x100014,
+                        size: 4,
+                        bytes: "00000000".to_owned(),
+                        text: "nop".to_owned(),
+                        flow: MIPS_SLOT_END.to_owned(),
+                        successors: Vec::new(),
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                ],
+            }],
+        };
+        let sqrt_out = crate::decompile::pipeline::run(
+            &sqrt_graph,
+            &crate::decompile::pipeline::Context::current(),
+        );
+        let sqrt_text = sqrt_out.decompilation.text();
+        assert!(
+            sqrt_text.contains("__r5900_sqrts"),
+            "expected __r5900_sqrts from vsqrt+cfc2 $vi22:\n{sqrt_text}"
+        );
+        // Branch-likely (`bnel $a0, $zero, +8` -> taken slot at pc+4, fallthrough at pc+8)
+        // lowers to a real conditional branch in SSA without `__unknown_continuation`.
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            entry: 0x100000,
+            format: "elf".to_owned(),
+            architecture: crate::mips::R5900_ARCHITECTURE.to_owned(),
+            arm_mode: None,
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            instruction_count: 5,
+            warnings: Vec::new(),
+            call_targets: Vec::new(),
+            exception_cleanup: None,
+            blocks: vec![
+                Block {
+                    start: 0x100000,
+                    successors: vec![0x100004, 0x100008],
+                    instructions: vec![InstructionRecord {
+                        address: 0x100000,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x5480_0002_u32.swap_bytes()), // bnel $a0, $zero, 0x10000c
+                        text: "bnel $a0, $zero, 0x0010000c".to_owned(),
+                        flow: "conditional_branch".to_owned(),
+                        successors: vec![0x100004, 0x100008],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    }],
+                },
+                Block {
+                    start: 0x100004,
+                    successors: vec![0x10000c],
+                    instructions: vec![InstructionRecord {
+                        address: 0x100004,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x2402_0001_u32.swap_bytes()), // addiu $v0, $zero, 1
+                        text: "addiu $v0, $zero, 1".to_owned(),
+                        flow: MIPS_SLOT_END.to_owned(),
+                        successors: vec![0x10000c],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    }],
+                },
+                Block {
+                    start: 0x100008,
+                    successors: vec![0x10000c],
+                    instructions: vec![InstructionRecord {
+                        address: 0x100008,
+                        size: 4,
+                        bytes: format!("{:08x}", 0x2402_0002_u32.swap_bytes()), // addiu $v0, $zero, 2
+                        text: "addiu $v0, $zero, 2".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![0x10000c],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    }],
+                },
+                Block {
+                    start: 0x10000c,
+                    successors: Vec::new(),
+                    instructions: vec![
+                        InstructionRecord {
+                            address: 0x10000c,
+                            size: 4,
+                            bytes: format!("{:08x}", 0x03e0_0008_u32.swap_bytes()), // jr $ra
+                            text: "jr $ra".to_owned(),
+                            flow: MIPS_BEFORE_SLOT.to_owned(),
+                            successors: vec![0x100010],
+                            thumb_it: None,
+                            jump_table: None,
+                            go_call: None,
+                            pe_import: None,
+                            xbe_kernel_import: None,
+                        },
+                        InstructionRecord {
+                            address: 0x100010,
+                            size: 4,
+                            bytes: "00000000".to_owned(),
+                            text: "nop".to_owned(),
+                            flow: MIPS_SLOT_END.to_owned(),
+                            successors: Vec::new(),
+                            thumb_it: None,
+                            jump_table: None,
+                            go_call: None,
+                            pe_import: None,
+                            xbe_kernel_import: None,
+                        },
+                    ],
+                },
+            ],
+        };
+        let output = crate::decompile::pipeline::run(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+        );
+        let text = output.decompilation.text();
+        assert!(
+            !text.contains("__unknown_continuation"),
+            "branch-likely should lower cleanly without __unknown_continuation:\n{text}"
+        );
+        assert!(text.contains("if ("), "expected structured branch:\n{text}");
     }
 }

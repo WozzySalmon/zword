@@ -103,6 +103,7 @@ struct Traversal<'a, S> {
     partial: bool,
     limits: Limits,
     profile: Profile,
+    tables: &'a [crate::jump_table::Dispatch],
 }
 
 pub(super) fn analyze(
@@ -118,6 +119,7 @@ pub(super) fn analyze(
         Profile::MipsI {
             local_call_evidence,
         },
+        &[],
     )
 }
 
@@ -127,15 +129,25 @@ pub(super) fn analyze_mips(
     limits: Limits,
     variant: crate::mips64::Variant,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::Mips(variant))
+    analyze_profile(source, entry, limits, Profile::Mips(variant), &[])
 }
 
+#[cfg(test)]
 pub(super) fn analyze_r5900(
     source: &impl CodeSource,
     entry: u64,
     limits: Limits,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::R5900)
+    analyze_profile(source, entry, limits, Profile::R5900, &[])
+}
+
+pub(super) fn analyze_r5900_with_tables(
+    source: &impl CodeSource,
+    entry: u64,
+    limits: Limits,
+    tables: &[crate::jump_table::Dispatch],
+) -> Result<FunctionGraph> {
+    analyze_profile(source, entry, limits, Profile::R5900, tables)
 }
 
 fn analyze_profile(
@@ -143,6 +155,7 @@ fn analyze_profile(
     entry: u64,
     limits: Limits,
     profile: Profile,
+    tables: &[crate::jump_table::Dispatch],
 ) -> Result<FunctionGraph> {
     let architecture = profile.name();
     if limits.max_instructions == 0
@@ -176,6 +189,7 @@ fn analyze_profile(
         partial: false,
         limits,
         profile,
+        tables,
     };
     walk.run()?;
     Ok(finalize(
@@ -309,7 +323,7 @@ impl<S: CodeSource> Traversal<'_, S> {
                         // A BIOS exception/failure path remains unmodeled.
                         self.resumed_syscalls.insert(pc);
                         self.warn(format!(
-                            "R5900 setup syscall {code} at 0x{pc:x} may resume; BIOS effects are unresolved"
+                            "R5900 syscall {code} at 0x{pc:x} may resume; BIOS effects are unresolved"
                         ));
                         let next = self.profile.advance(pc);
                         self.record(pc, raw, Some(decoded), "r5900_syscall_resume", vec![next]);
@@ -317,10 +331,14 @@ impl<S: CodeSource> Traversal<'_, S> {
                         pc = next;
                         continue;
                     }
-                    // A MIPS32/64 trap (`break`, `sdbbp`, `eret`) ends the
-                    // path on purpose; MIPS-I and R5900 exceptions stay
-                    // unresolved.
-                    if !matches!(self.profile, Profile::Mips(_)) {
+                    // A MIPS32/64 trap (`break`, `sdbbp`, `eret`), or an R5900
+                    // `break` (emitted by EE-GCC for division-by-zero checks),
+                    // ends the path on purpose.
+                    let raw_word = u32::from_le_bytes(raw);
+                    let r5900_break = matches!(self.profile, Profile::R5900)
+                        && (raw_word >> 26) == 0
+                        && (raw_word & 63) == 0x0d;
+                    if !matches!(self.profile, Profile::Mips(_)) && !r5900_break {
                         self.warn(format!("unresolved {architecture} exception at 0x{pc:x}"));
                     }
                     self.record(pc, raw, Some(decoded), "trap", Vec::new());
@@ -361,6 +379,7 @@ impl<S: CodeSource> Traversal<'_, S> {
         let slot_instruction = self.profile.decode(slot, &slot_raw);
         let mut successors = Vec::with_capacity(2);
         let mut transfer_flow = BEFORE_SLOT;
+        let mut jump_table = None;
         if slot_instruction
             .as_ref()
             .is_some_and(|i| i.flow == FlowControl::Next && i.control.is_none())
@@ -406,9 +425,18 @@ impl<S: CodeSource> Traversal<'_, S> {
                 FlowControl::UnconditionalBranch => [decoded.target, None],
                 FlowControl::Return => [None, None],
                 _ => {
-                    self.warn(format!(
-                        "unresolved {architecture} indirect transfer at 0x{pc:x}"
-                    ));
+                    if let Some(dispatch) = self.tables.iter().find(|t| t.jump_address == slot) {
+                        for entry in &dispatch.evidence.entries {
+                            if self.enqueue_successor(pc, entry.target_address) {
+                                successors.push(entry.target_address);
+                            }
+                        }
+                        jump_table = Some(dispatch.evidence.clone());
+                    } else {
+                        self.warn(format!(
+                            "unresolved {architecture} indirect transfer at 0x{pc:x}"
+                        ));
+                    }
                     [None, None]
                 }
             };
@@ -425,6 +453,11 @@ impl<S: CodeSource> Traversal<'_, S> {
         }
         self.record(pc, raw, Some(decoded), transfer_flow, vec![slot]);
         self.record(slot, slot_raw, slot_instruction, SLOT_END, successors);
+        if let Some(evidence) = jump_table
+            && let Some(record) = self.records.get_mut(&slot)
+        {
+            record.jump_table = Some(evidence);
+        }
         Ok(())
     }
 

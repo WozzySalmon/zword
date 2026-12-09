@@ -461,12 +461,16 @@ struct Printer<'a> {
     /// The use-types layer (`PassSet::USE_TYPES`): signed parameters, and
     /// the exact types of the casts the text prints.
     use_types: bool,
-    /// True for an R5900 function that never observes bits 64..128 of any
-    /// 128-bit GPR, so 64-into-128 low-half inserts print as their 64-bit value.
-    r5900_scalar_only: bool,
+    /// True when the function uses R5900 128-bit GPRs.
+    r5900_has_gpr: bool,
+    /// Per-value flag: whether bits 64..128 of this 128-bit R5900 value are
+    /// ever observed (e.g. by a 128-bit store, high-half extract, or 128-bit
+    /// bitwise op). Values with `false` print 64-into-128 low inserts as their
+    /// 64-bit scalar value.
+    r5900_upper_observed: &'a [bool],
 }
 
-fn is_r5900_scalar_only(function: &Function) -> bool {
+fn r5900_upper_observed_map(function: &Function) -> (bool, Vec<bool>) {
     let has_r5900 = function.vars.iter().any(|var| {
         matches!(
             &var.variable,
@@ -474,15 +478,88 @@ fn is_r5900_scalar_only(function: &Function) -> bool {
         )
     });
     if !has_r5900 {
-        return false;
+        return (false, Vec::new());
     }
-    !function.values.iter().any(|value| match &value.op {
-        Op::Store { v, .. } => function.value(*v).bits > 64,
-        Op::Extract { lo, .. } => u16::from(*lo) + value.bits > 64,
-        Op::Insert { lo, .. } => *lo > 0,
-        Op::Load { .. } | Op::Bin(..) | Op::Ext { .. } => value.bits > 64,
-        _ => false,
-    })
+    let mut observed = vec![false; function.values.len()];
+    let mut worklist: Vec<ValueId> = Vec::new();
+    let mark = |id: ValueId, observed: &mut [bool], worklist: &mut Vec<ValueId>| {
+        if let Some(slot) = observed.get_mut(id as usize)
+            && !*slot
+        {
+            *slot = true;
+            worklist.push(id);
+        }
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Store { v, .. } if function.value(*v).bits > 64 => {
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Extract { v, lo } if u16::from(*lo) + value.bits > 64 => {
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Bin(_, a, b) if value.bits > 64 => {
+                mark(*a, &mut observed, &mut worklist);
+                mark(*b, &mut observed, &mut worklist);
+            }
+            Op::Cmp { a, b, .. }
+                if function.value(*a).bits > 64 || function.value(*b).bits > 64 =>
+            {
+                mark(*a, &mut observed, &mut worklist);
+                mark(*b, &mut observed, &mut worklist);
+            }
+            Op::Not(a) | Op::Neg(a) if value.bits > 64 => {
+                mark(*a, &mut observed, &mut worklist);
+            }
+            Op::Intrinsic { name, args } => {
+                let is_scalar_r5900 =
+                    function
+                        .intrinsics
+                        .get(*name as usize)
+                        .is_some_and(|intrinsic| {
+                            matches!(
+                                intrinsic,
+                                IntrinsicDef::Effect { effect, .. }
+                                    if matches!(
+                                        effect.as_ref(),
+                                        Effect::R5900Unaligned { .. } | Effect::R5900Float { .. }
+                                    )
+                            )
+                        });
+                if !is_scalar_r5900 {
+                    for &arg in args {
+                        if function.value(arg).bits > 64 {
+                            mark(arg, &mut observed, &mut worklist);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        let Some(value) = function.values.get(id as usize) else {
+            continue;
+        };
+        match &value.op {
+            Op::Phi { inputs, .. } => {
+                for &(_, arg) in inputs {
+                    mark(arg, &mut observed, &mut worklist);
+                }
+            }
+            Op::Insert { into, lo: 0, .. } => mark(*into, &mut observed, &mut worklist),
+            Op::Insert { into, v, .. } => {
+                mark(*into, &mut observed, &mut worklist);
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Select { t, f, .. } => {
+                mark(*t, &mut observed, &mut worklist);
+                mark(*f, &mut observed, &mut worklist);
+            }
+            _ => {}
+        }
+    }
+    (true, observed)
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -2225,7 +2302,16 @@ impl Printer<'_> {
                     if parens {
                         line.text.push(')');
                     }
-                } else if self.r5900_scalar_only && bits == 128 && width == 64 && *lo == 0 {
+                } else if self.r5900_has_gpr
+                    && bits == 128
+                    && width == 64
+                    && *lo == 0
+                    && !self
+                        .r5900_upper_observed
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                {
                     self.cite(line, id);
                     self.operand(line, *v, min);
                 } else {
@@ -3297,7 +3383,16 @@ impl Printer<'_> {
                                     (function.var_name(var) == slice.root).then_some(arg)
                                 })
                         {
-                            self.operand(line, arg, TERNARY + 1);
+                            if slice.low_bit != 0 {
+                                line.text.push_str("(uint32_t)(");
+                                self.operand(line, arg, SHIFT);
+                                let _ = write!(line.text, " >> {})", slice.low_bit);
+                            } else if function.value(arg).bits > u16::from(slice.bits) {
+                                line.text.push_str("(uint32_t)");
+                                self.operand(line, arg, UNARY);
+                            } else {
+                                self.operand(line, arg, TERNARY + 1);
+                            }
                         } else {
                             line.text.push_str("__invalid_intrinsic()");
                         }
@@ -6592,6 +6687,7 @@ fn emit_with(
     } else {
         super::inferred_types::Inferred::default()
     };
+    let (r5900_has_gpr, r5900_upper_observed) = r5900_upper_observed_map(function);
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
         let mut printer = Printer {
             ir,
@@ -6658,7 +6754,8 @@ fn emit_with(
             use_types: profile.has_exact_casts()
                 && profile.has_cast_types()
                 && profile.has_use_types(),
-            r5900_scalar_only: is_r5900_scalar_only(function),
+            r5900_has_gpr,
+            r5900_upper_observed: &r5900_upper_observed,
         };
         printer.number_all(&tree.nodes);
         printer.header();

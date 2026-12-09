@@ -1900,7 +1900,43 @@ fn analyze_function_as(
         return Ok(graph);
     }
     if isa == InstructionSet::R5900 {
-        let mut graph = mips_delay::analyze_r5900(image, entry, limits)?;
+        let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
+        let mut graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
+        for _ in 0..16 {
+            let found = crate::r5900_jump_table::infer_all(image, &graph);
+            let mut added = false;
+            for dispatch in found {
+                if !tables
+                    .iter()
+                    .any(|existing| existing.jump_address == dispatch.jump_address)
+                {
+                    tables.push(dispatch);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
+        }
+        // Re-validate recovered jump tables against the final graph so any
+        // dispatch invalidated by newly discovered predecessors is dropped.
+        for _ in 0..16 {
+            if tables.is_empty() {
+                break;
+            }
+            let valid = crate::r5900_jump_table::infer_all(image, &graph);
+            let before = tables.len();
+            tables.retain(|existing| {
+                valid
+                    .iter()
+                    .any(|dispatch| dispatch.jump_address == existing.jump_address)
+            });
+            if tables.len() == before {
+                break;
+            }
+            graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
+        }
         graph.format = image.info.format.clone();
         graph.architecture = image.info.architecture.clone();
         graph.boundary_confidence = boundary_confidence(image, &graph);

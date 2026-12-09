@@ -1828,7 +1828,7 @@ impl Traversal<'_> {
                     && self.r5900_setup_may_resume(previous, cursor)
                 {
                     self.warnings.insert(
-                        "R5900 setup syscall may resume; BIOS control and effects are unresolved",
+                        "R5900 syscall may resume; BIOS control and effects are unresolved",
                     );
                     flow = FlowControl::Next;
                 }

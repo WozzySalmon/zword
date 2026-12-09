@@ -100,7 +100,10 @@ const MACHO_ACTION_PAD_ANALYZER: &str = concat!(identity_version!(), "+reachable
 const MACHO_CALLEE_WRITES_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v43");
 const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v28");
-const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
+const R5900_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
+/// PS2 R5900 graphs with jump-table recovery, fixed returning syscall set,
+/// and quiet `break` termination.
+const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v2");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs (sweep profile v104).
@@ -3175,6 +3178,7 @@ fn current_manifest(
                     | MACHO_ACTION_PAD_ANALYZER
                     | MACHO_CALLEE_WRITES_ANALYZER
                     | XBE_KERNEL_IMPORT_ANALYZER
+                    | R5900_LEGACY_ANALYZER
                     | R5900_ANALYZER
                     | RISCV_ANALYZER
                     | POWER_ANALYZER

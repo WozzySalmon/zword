@@ -576,11 +576,13 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || root.starts_with("r5900_vi") {
         return 16;
     }
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
+        || root.starts_with("r5900_vf")
+        || root == "r5900_vu_acc"
         || aarch64_vector_index(root).is_some()
     {
         128
@@ -591,7 +593,10 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || root == "arm_ge"
         || root.starts_with("mips_")
         || root.starts_with("r5900_f")
-        || root == "r5900_acc"
+        || matches!(
+            root,
+            "r5900_acc" | "r5900_vu_q" | "r5900_vu_r" | "r5900_vu_i"
+        )
         || root.starts_with("spu_r")
         || root == "spu_lslr"
         || root.starts_with("ppc32_")
@@ -3528,23 +3533,30 @@ pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
     };
     match transfer {
         Effect::DiscardLoad { address, bits } => {
-            matches!(*bits, 16 | 32 | 64) && is_r5900_address(address)
+            matches!(*bits, 16 | 32 | 64 | 128) && is_r5900_address(address)
         }
         Effect::Write {
             destination: Location::Memory { address, bits },
             value,
             zero_extend_upper: false,
         } => {
-            matches!(*bits, 16 | 32 | 64)
+            matches!(*bits, 16 | 32 | 64 | 128)
                 && is_r5900_address(address)
                 && match value {
                     Value::Constant { value: 0, .. } => true,
+                    // `sqc2 $vf0` stores the constant vector (0, 0, 0, 1.0f).
+                    Value::Binary {
+                        op: BinaryOp::ShiftLeft,
+                        bits: 128,
+                        ..
+                    } if *bits == 128 => true,
                     Value::Read { location } => matches!(
                         location.as_ref(),
                         Location::Register { slice }
                             if slice.low_bit == 0
                                 && (r5900_register_index(&slice.root, "r5900_r").is_some()
-                                    || r5900_register_index(&slice.root, "r5900_f").is_some())
+                                    || r5900_register_index(&slice.root, "r5900_f").is_some()
+                                    || r5900_register_index(&slice.root, "r5900_vf").is_some())
                     ),
                     _ => false,
                 }
@@ -3560,7 +3572,10 @@ pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
             let is_fpr = slice.low_bit == 0
                 && slice.bits == 32
                 && r5900_register_index(&slice.root, "r5900_f").is_some();
-            if !is_gpr && !is_fpr {
+            let is_vfr = slice.low_bit == 0
+                && slice.bits == 128
+                && matches!(r5900_register_index(&slice.root, "r5900_vf"), Some(1..=31));
+            if !is_gpr && !is_fpr && !is_vfr {
                 return false;
             }
             let inner = match value {
@@ -3575,9 +3590,17 @@ pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
                     if matches!(
                         location.as_ref(),
                         Location::Memory { address, bits }
-                            if matches!(*bits, 16 | 32 | 64) && is_r5900_address(address)
+                            if matches!(*bits, 16 | 32 | 64 | 128) && is_r5900_address(address)
                     )
-            )
+            ) || (is_gpr
+                && matches!(
+                    inner,
+                    Value::Binary {
+                        op: BinaryOp::Add | BinaryOp::Subtract,
+                        bits: 32 | 64,
+                        ..
+                    }
+                ))
         }
         _ => false,
     }

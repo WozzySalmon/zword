@@ -280,6 +280,12 @@ pub trait CalleeSource {
         None
     }
 
+    /// Known `$gp` constant for MIPS/R5900 images (`_gp` or `.reginfo`
+    /// `ri_gp_value`), used to resolve `$gp`-relative small-data globals.
+    fn mips_gp(&self) -> Option<u64> {
+        None
+    }
+
     /// A Control Flow Guard dispatch the load configuration does not name
     /// starts at `address`: a routine that is `jmp rax`, or a `jmp [slot]`
     /// thunk through a [`guard_dispatch_slot`](Self::guard_dispatch_slot).
@@ -2444,9 +2450,27 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
     // wrap 32/64-bit stack offsets inside wider register roots (e.g. 128-bit
     // R5900 GPRs).
     let mut value_id = value;
+    let mut quadword_aligned = false;
     for _ in 0..4 {
         let current = function.values.get(value_id as usize)?;
         match current.op {
+            Op::Bin(BinaryOp::And, a, b) if current.bits == 32 && !quadword_aligned => {
+                let is_qmask = |id: ValueId| {
+                    matches!(
+                        function.values.get(id as usize).map(|v| &v.op),
+                        Some(Op::Const(c)) if c.get() == 0xffff_fff0
+                    )
+                };
+                if is_qmask(b) {
+                    value_id = a;
+                    quadword_aligned = true;
+                } else if is_qmask(a) {
+                    value_id = b;
+                    quadword_aligned = true;
+                } else {
+                    break;
+                }
+            }
             Op::Ext { v, .. } | Op::Extract { v, lo: 0 } | Op::Insert { v, lo: 0, .. } if !matches!(current.op, Op::Extract { .. } if matches!(function.values.get(v as usize).map(|inner| &inner.op), Some(Op::LiveIn(var)) if *var == sp)) =>
             {
                 value_id = v;
@@ -2484,20 +2508,25 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
         32 => Some(i64::from(constant as u32 as i32)),
         _ => None,
     };
-    if is_sp(value_id) {
-        return Some(0);
+    let offset = if is_sp(value_id) {
+        0
+    } else {
+        match &value.op {
+            Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
+                (None, Some(constant)) | (Some(constant), None) => signed(constant)?,
+                _ => return None,
+            },
+            Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
+                (None, Some(constant)) => signed(constant).and_then(i64::checked_neg)?,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    };
+    if quadword_aligned && offset % 16 != 0 {
+        return None;
     }
-    match &value.op {
-        Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) | (Some(constant), None) => signed(constant),
-            _ => None,
-        },
-        Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) => signed(constant).and_then(i64::checked_neg),
-            _ => None,
-        },
-        _ => None,
-    }
+    Some(offset)
 }
 
 /// Stack bytes the function itself reads back or whose address it uses as
@@ -3796,7 +3825,16 @@ fn constant_arguments(
         if index == 1 && selector.is_some() {
             continue;
         }
-        let Op::Const(constant) = function.value(arg.value).op else {
+        // On wide-register ISAs (such as 128-bit R5900 GPRs), scalar address
+        // constants are carried in the low 64-bit slice via `Insert(lo=0)`.
+        let mut arg_val = arg.value;
+        for _ in 0..2 {
+            match function.value(arg_val).op {
+                Op::Insert { lo: 0, v, .. } => arg_val = v,
+                _ => break,
+            }
+        }
+        let Op::Const(constant) = function.value(arg_val).op else {
             continue;
         };
         let Ok(address) = u64::try_from(constant.get()) else {

@@ -514,6 +514,8 @@ mod tests {
         assert_eq!(load.text, "lq $t0, 16($sp)");
         assert_eq!(load.delayed_write, None);
         assert_eq!(at(0x4bc6_2118).text, "vmulx.xyz $vf4xyz, $vf4xyz, $vf6x");
+        assert_eq!(at(0x4a00_03bf).text, "vwaitq");
+        assert_eq!(at(0x4a04_03bd).text, "vsqrt $Q, $vf4x");
         assert_eq!(at(0x7043_1489).text, "pand $v0, $v0, $v1");
         assert_eq!(at(0x0107_6018).text, "mult $t4, $t0, $a3");
     }

@@ -914,10 +914,12 @@ struct PartialHeader {
     coverage: Coverage,
 }
 
-/// Mapped, file-backed address ranges of an image.
+/// Mapped address ranges of an image.
 struct Layout {
-    /// `(start, end, executable)`, sorted by start.
+    /// File-backed `(start, end, executable)`, sorted by start.
     mapped: Vec<(u64, u64, bool)>,
+    /// Memory-mapped `(start, end)` including `.bss` (`memory_size`), sorted by start.
+    memory_mapped: Vec<(u64, u64)>,
     /// Immediates are tested only when no mapping starts below 64 KiB:
     /// with a low base every small constant would look like an address.
     immediates: bool,
@@ -936,14 +938,35 @@ impl Layout {
             })
             .collect();
         mapped.sort_unstable();
+        let mut memory_mapped: Vec<(u64, u64)> = image
+            .info
+            .segments
+            .iter()
+            .filter_map(|segment| {
+                let size = segment.memory_size;
+                let end = segment.address.checked_add(size)?;
+                (size != 0).then_some((segment.address, end))
+            })
+            .collect();
+        memory_mapped.sort_unstable();
         let immediates = mapped.first().is_some_and(|first| first.0 >= 0x1_0000);
-        Self { mapped, immediates }
+        Self {
+            mapped,
+            memory_mapped,
+            immediates,
+        }
     }
 
     fn is_mapped(&self, address: u64) -> bool {
         self.mapped
             .iter()
             .any(|(start, end, _)| address >= *start && address < *end)
+    }
+
+    fn is_memory_mapped(&self, address: u64) -> bool {
+        self.memory_mapped
+            .iter()
+            .any(|(start, end)| address >= *start && address < *end)
     }
 }
 
@@ -1045,6 +1068,12 @@ impl Scan<'_> {
 
     fn data(&mut self, kind: RefKind, source: u64, target: u64, size: usize) {
         if self.layout.is_mapped(target) {
+            self.push(kind, source, target, size);
+        }
+    }
+
+    fn data_memory(&mut self, kind: RefKind, source: u64, target: u64, size: usize) {
+        if self.layout.is_memory_mapped(target) {
             self.push(kind, source, target, size);
         }
     }
@@ -2220,6 +2249,211 @@ fn scan_mips(
     true
 }
 
+fn scan_r5900(
+    scan: &mut Scan<'_>,
+    window: &mut CodeWindow<'_>,
+    gp: Option<u64>,
+    is_code: &dyn Fn(u64) -> bool,
+) -> bool {
+    use crate::mips::Control;
+    use iced_x86::FlowControl;
+    const R5900_KNOWN_WINDOW: u32 = 24;
+    let mut known: [Option<(u64, u32)>; 32] = [None; 32];
+    let mut count = 0_u32;
+    let mut pending: Option<FlowControl> = None;
+    let reset_known = |known: &mut [Option<(u64, u32)>; 32]| {
+        *known = [None; 32];
+        if let Some(gp) = gp {
+            known[28] = Some((gp & 0xffff_ffff, 0));
+        }
+    };
+    reset_known(&mut known);
+    let mut cursor = scan.start & !3;
+    while cursor < scan.end {
+        let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
+        let chunk = window.get(cursor, want);
+        if chunk.len() < 4 {
+            return cursor != scan.start;
+        }
+        let before = cursor;
+        let mut at = 0_usize;
+        while at + 4 <= chunk.len() {
+            let pc = cursor;
+            let raw = &chunk[at..at + 4];
+            let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let decoded = crate::r5900::decode(pc, raw);
+            at += 4;
+            cursor += 4;
+            count += 1;
+            scan.coverage.instructions_decoded += 1;
+            let Some(insn) = decoded else {
+                scan.coverage.invalid_instructions += 1;
+                reset_known(&mut known);
+                pending = None;
+                continue;
+            };
+            let live = |register: u8, known: &[Option<(u64, u32)>; 32]| {
+                if register == 0 {
+                    return Some(0_u64);
+                }
+                known[usize::from(register & 31)]
+                    .filter(|&(_, set)| {
+                        count - set <= R5900_KNOWN_WINDOW
+                            || set == 0
+                            || matches!(register, 16..=23 | 28 | 30)
+                    })
+                    .map(|(value, _)| value)
+            };
+            match insn.control {
+                Some(Control::Direct { link }) => {
+                    if let Some(target) = insn.target {
+                        let kind = if link.is_some() {
+                            RefKind::Call
+                        } else {
+                            RefKind::Jump
+                        };
+                        scan.transfer(kind, pc, target, 4);
+                    }
+                }
+                Some(Control::Conditional { link, .. }) => {
+                    if let Some(target) = insn.target {
+                        let kind = if link.is_some() {
+                            RefKind::Call
+                        } else {
+                            RefKind::ConditionalBranch
+                        };
+                        scan.transfer(kind, pc, target, 4);
+                    }
+                }
+                Some(Control::Coprocessor { .. }) => {
+                    if let Some(target) = insn.target {
+                        scan.transfer(RefKind::ConditionalBranch, pc, target, 4);
+                    }
+                }
+                Some(Control::Indirect { register, link }) => {
+                    if let Some(target) = live(register, &known)
+                        && is_code(target)
+                    {
+                        let kind = if link.is_some() || insn.flow == FlowControl::IndirectCall {
+                            RefKind::Call
+                        } else {
+                            RefKind::Jump
+                        };
+                        scan.transfer(kind, pc, target, 4);
+                    }
+                }
+                None => {}
+            }
+            let after = pending.take();
+            if insn.control.is_some() || insn.flow != FlowControl::Next {
+                if insn.control.is_some() {
+                    pending = Some(insn.flow);
+                } else if word == 0x0000_000c {
+                    for (register, slot) in known.iter_mut().enumerate() {
+                        if !matches!(register, 16..=23 | 28..=30) {
+                            *slot = None;
+                        }
+                    }
+                } else {
+                    reset_known(&mut known);
+                }
+                for register in 1..32 {
+                    if insn.writes & (1 << register) != 0 {
+                        known[register] = None;
+                    }
+                }
+                continue;
+            }
+            let op = word >> 26;
+            let rs = ((word >> 21) & 31) as u8;
+            let rt = ((word >> 16) & 31) as u8;
+            let imm_u = word & 0xffff;
+            let imm_s = i64::from(word as i16);
+            let mut result: Option<u64> = None;
+            match op {
+                0x0f => {
+                    result = Some(u64::from(imm_u << 16));
+                }
+                0x09 | 0x19 => {
+                    if rs != 0
+                        && let Some(base) = live(rs, &known)
+                    {
+                        let value = base.wrapping_add_signed(imm_s) & 0xffff_ffff;
+                        scan.data_memory(RefKind::DataAddress, pc, value, 4);
+                        result = Some(value);
+                    }
+                }
+                0x0d => {
+                    if let Some(base) = live(rs, &known) {
+                        let value = (base | u64::from(imm_u)) & 0xffff_ffff;
+                        if rs != 0 && base != 0 {
+                            scan.data_memory(RefKind::DataAddress, pc, value, 4);
+                        }
+                        result = Some(value);
+                    }
+                }
+                0x00 if matches!(word & 63, 0x21 | 0x25 | 0x2d) && ((word >> 6) & 31) == 0 => {
+                    if let (Some(a), Some(b)) = (live(rs, &known), live(rt, &known)) {
+                        let value = if (word & 63) == 0x25 {
+                            a | b
+                        } else {
+                            a.wrapping_add(b)
+                        } & 0xffff_ffff;
+                        result = Some(value);
+                    }
+                }
+                0x1a | 0x1b | 0x1e | 0x20..=0x27 | 0x31 | 0x36 | 0x37 if rs != 0 => {
+                    if let Some(base) = live(rs, &known) {
+                        let mut address = base.wrapping_add_signed(imm_s) & 0xffff_ffff;
+                        if op == 0x1e {
+                            address &= !0xf;
+                        }
+                        scan.data_memory(RefKind::DataRead, pc, address, 4);
+                    }
+                }
+                0x1f | 0x28..=0x2e | 0x39 | 0x3e | 0x3f if rs != 0 => {
+                    if let Some(base) = live(rs, &known) {
+                        let mut address = base.wrapping_add_signed(imm_s) & 0xffff_ffff;
+                        if op == 0x1f {
+                            address &= !0xf;
+                        }
+                        scan.data_memory(RefKind::DataWrite, pc, address, 4);
+                    }
+                }
+                _ => {}
+            }
+            for register in 1..32 {
+                if insn.writes & (1 << register) != 0 {
+                    known[register] = result.map(|value| (value, count));
+                }
+            }
+            match after {
+                Some(FlowControl::Call | FlowControl::IndirectCall) => {
+                    for (register, slot) in known.iter_mut().enumerate() {
+                        if !matches!(register, 16..=23 | 28..=30) {
+                            *slot = None;
+                        }
+                    }
+                }
+                Some(
+                    FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Return
+                    | FlowControl::Exception,
+                ) => {
+                    reset_known(&mut known);
+                }
+                _ => {}
+            }
+        }
+        scan.coverage.bytes_decoded += cursor - before;
+        if cursor == before {
+            break;
+        }
+    }
+    true
+}
+
 fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -> bool {
     let mut cursor = scan.start;
     while cursor < scan.end {
@@ -2614,8 +2848,12 @@ pub fn build(
                     &|address| mips_pointer(image, variant, address),
                     &|address| address.is_multiple_of(4) && image.is_executable_address(address),
                 ),
-                Some(InstructionSet::MipsI | InstructionSet::R5900 | InstructionSet::Cell(_))
-                | None => false,
+                Some(InstructionSet::R5900) => {
+                    scan_r5900(&mut scan, &mut window, image.mips_gp(), &|address| {
+                        address.is_multiple_of(4) && image.is_executable_address(address)
+                    })
+                }
+                Some(InstructionSet::MipsI | InstructionSet::Cell(_)) | None => false,
             };
             if !readable && end > function.address {
                 coverage.unreadable_functions += 1;
@@ -2711,7 +2949,10 @@ pub fn build(
                  24 instructions, $t9 as the function's address and $gp as _gp at entry, and \
                  calls through GOT slots by their initial content"
             }
-            Some(InstructionSet::R5900) => "R5900 references use the saved graph index",
+            Some(InstructionSet::R5900) => {
+                "R5900: lui constants with addiu, ori, addu and loads or stores within \
+                 24 instructions, and $gp as _gp or .reginfo ri_gp_value at entry"
+            }
             Some(InstructionSet::Cell(_)) => "Cell references use the saved graph index",
             Some(InstructionSet::Riscv(_)) => {
                 "RISC-V: auipc or lui paired with addi, a load or a store within 8 \
@@ -3233,6 +3474,7 @@ pub(crate) mod tests {
     fn aarch64_patterns_follow_the_a64_encodings() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            memory_mapped: vec![(0x1_0000, 0x3_0000)],
             immediates: true,
         };
         fn words(words: &[u32]) -> Vec<u8> {
@@ -3293,6 +3535,7 @@ pub(crate) mod tests {
     fn only_a_branch_to_the_own_entry_is_a_self_jump() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            memory_mapped: vec![(0x1_0000, 0x3_0000)],
             immediates: true,
         };
         let code: Vec<u8> = [
@@ -3344,6 +3587,7 @@ pub(crate) mod tests {
     fn aarch64_records_the_length_beside_a_computed_address() {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            memory_mapped: vec![(0x1_0000, 0x3_0000)],
             immediates: true,
         };
         let run = |words: &[u32]| {
@@ -3632,6 +3876,7 @@ pub(crate) mod tests {
     fn a64_data_rows(code: &[u32]) -> Vec<(u64, u64, RefKind)> {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
+            memory_mapped: vec![(0x1_0000, 0x3_0000)],
             immediates: true,
         };
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -3972,6 +4217,11 @@ pub(crate) mod tests {
                 (0x1000, 0x2000, false),
                 (0x1000 + 5 * stride + 7, 0x1000 + 5 * stride + 9, false),
                 (0x1000 + 9 * stride - 4, 0x1000 + 9 * stride + 4, false),
+            ],
+            memory_mapped: vec![
+                (0x1000, 0x2000),
+                (0x1000 + 5 * stride + 7, 0x1000 + 5 * stride + 9),
+                (0x1000 + 9 * stride - 4, 0x1000 + 9 * stride + 4),
             ],
             immediates: false,
         };
