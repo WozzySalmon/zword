@@ -2453,6 +2453,8 @@ pub enum R5900FloatOp {
     CmpEq,
     CmpLt,
     CmpLe,
+    /// The source unchanged (VU0 `vmove`).
+    Move,
 }
 
 impl R5900FloatOp {
@@ -2481,12 +2483,13 @@ impl R5900FloatOp {
             Self::CmpEq => "ceqs",
             Self::CmpLt => "clts",
             Self::CmpLe => "cles",
+            Self::Move => "movs",
         }
     }
 
     pub(crate) const fn arity(self) -> usize {
         match self {
-            Self::Sqrt | Self::Abs | Self::Neg | Self::CvtSW | Self::TruncWS => 1,
+            Self::Sqrt | Self::Abs | Self::Neg | Self::CvtSW | Self::TruncWS | Self::Move => 1,
             Self::Madd | Self::Msub | Self::MaddA | Self::MsubA => 3,
             _ => 2,
         }
@@ -2599,9 +2602,186 @@ impl R5900FloatOp {
             Self::CmpEq => u32::from(f(0) == f(1)),
             Self::CmpLt => u32::from(f(0) < f(1)),
             Self::CmpLe => u32::from(f(0) <= f(1)),
+            Self::Move => sources[0],
         };
         Some(bits)
     }
+}
+
+/// R5900 system effects: side effects the pseudocode keeps, which write no
+/// register the IR tracks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900SystemOp {
+    /// `ctc2 rt, $vi{immediate}` to a VU0 control register other than R, I
+    /// and Q (status, MAC and clip flags, FBRST, VPU-STAT, CMSAR0/1, ...):
+    /// the register receives the low 32 bits of `source`. What the hardware
+    /// does with it (a VU reset, starting a microprogram) is outside this
+    /// effect; the instruction lists those changes in a `BoundedOpaque`.
+    Vu0ControlWrite,
+    /// `syscall` with `$v1 = immediate`, a PS2 kernel call that does not
+    /// return (`Exit`, `LoadExecPS2`, `ExecPS2`, `ExecOSD`, `ExitThread`,
+    /// `ExitDeleteThread`). It reads its arguments from `$a0` upward; the
+    /// instruction's trap effect ends the path.
+    ExitSyscall,
+}
+
+/// The PS2 kernel calls that never return to their caller: name and the
+/// number of `$a0`.. arguments, by `$v1` syscall number.
+pub(crate) const R5900_EXIT_SYSCALLS: [(u16, &str, u8); 6] = [
+    (4, "Exit", 1),
+    (5, "LoadExecPS2", 3),
+    (6, "ExecPS2", 4),
+    (7, "ExecOSD", 2),
+    (35, "ExitThread", 0),
+    (36, "ExitDeleteThread", 0),
+];
+
+pub(crate) fn r5900_exit_syscall(number: u16) -> Option<(&'static str, u8)> {
+    R5900_EXIT_SYSCALLS
+        .iter()
+        .find(|(code, ..)| *code == number)
+        .map(|&(_, name, arguments)| (name, arguments))
+}
+
+impl R5900SystemOp {
+    /// Whether `immediate` and `source` fit the operation.
+    pub(crate) fn valid(self, immediate: u16, source: Option<&Value>) -> bool {
+        match self {
+            Self::Vu0ControlWrite => {
+                (16..32).contains(&immediate) && !matches!(immediate, 20..=22) && source.is_some()
+            }
+            Self::ExitSyscall => r5900_exit_syscall(immediate).is_some() && source.is_none(),
+        }
+    }
+
+    /// GPR roots the operation reads besides `source`.
+    pub(crate) fn argument_registers(self, immediate: u16) -> &'static [&'static str] {
+        const ARGUMENTS: [&str; 4] = ["r5900_r4", "r5900_r5", "r5900_r6", "r5900_r7"];
+        match self {
+            Self::Vu0ControlWrite => &[],
+            Self::ExitSyscall => r5900_exit_syscall(immediate)
+                .map_or(&[], |(_, count)| &ARGUMENTS[..usize::from(count)]),
+        }
+    }
+
+    /// The name the pseudocode calls it by.
+    pub(crate) fn intrinsic(self, immediate: u16) -> String {
+        match self {
+            Self::Vu0ControlWrite => format!("__r5900_ctc2_vi{immediate}"),
+            Self::ExitSyscall => format!(
+                "__ps2_{}",
+                r5900_exit_syscall(immediate).map_or("syscall", |(name, _)| name)
+            ),
+        }
+    }
+}
+
+/// The VU0 mnemonic of an `Effect::R5900Vector` operation, without `v`.
+pub(crate) const fn r5900_vector_name(op: R5900FloatOp) -> &'static str {
+    match op {
+        R5900FloatOp::Add => "add",
+        R5900FloatOp::Sub => "sub",
+        R5900FloatOp::Mul => "mul",
+        R5900FloatOp::Div => "div",
+        R5900FloatOp::Sqrt => "sqrt",
+        R5900FloatOp::Rsqrt => "rsqrt",
+        R5900FloatOp::Abs => "abs",
+        R5900FloatOp::Neg => "neg",
+        R5900FloatOp::Max => "max",
+        R5900FloatOp::Min => "mini",
+        R5900FloatOp::AddA => "adda",
+        R5900FloatOp::SubA => "suba",
+        R5900FloatOp::MulA => "mula",
+        R5900FloatOp::Madd => "madd",
+        R5900FloatOp::Msub => "msub",
+        R5900FloatOp::MaddA => "madda",
+        R5900FloatOp::MsubA => "msuba",
+        R5900FloatOp::CvtSW => "itof0",
+        R5900FloatOp::TruncWS => "ftoi0",
+        R5900FloatOp::Move => "move",
+        R5900FloatOp::CmpFalse
+        | R5900FloatOp::CmpEq
+        | R5900FloatOp::CmpLt
+        | R5900FloatOp::CmpLe => "invalid",
+    }
+}
+
+/// The `.xyzw` lane mask as text (`xyz`, `w`, ...).
+pub(crate) fn r5900_lane_mask_name(mask: u8) -> String {
+    ['x', 'y', 'z', 'w']
+        .iter()
+        .enumerate()
+        .filter(|&(lane, _)| mask & (8 >> lane) != 0)
+        .map(|(_, &name)| name)
+        .collect()
+}
+
+/// Width of an `Effect::R5900Vector` source: a 128-bit vector, or a 32-bit
+/// scalar that every lane uses.
+pub(crate) fn r5900_vector_source_bits(value: &Value) -> Option<u16> {
+    let bits = match value {
+        Value::Read { location } => match location.as_ref() {
+            Location::Register { slice } => u16::from(slice.bits),
+            Location::Memory { .. } => return None,
+        },
+        Value::Constant { bits, .. } | Value::Binary { bits, .. } => *bits,
+        _ => return None,
+    };
+    matches!(bits, 32 | 128).then_some(bits)
+}
+
+/// Whether an `Effect::R5900Vector` has a vector destination root, a lane
+/// mask, and sources of the operation's arity and supported widths.
+pub(crate) fn r5900_vector_valid(
+    op: R5900FloatOp,
+    mask: u8,
+    destination: &RegisterSlice,
+    sources: &[Value],
+) -> bool {
+    !op.is_compare()
+        && (1..=15).contains(&mask)
+        && destination.low_bit == 0
+        && destination.bits == 128
+        && (destination.root == "r5900_vu_acc"
+            || matches!(
+                r5900_register_index(&destination.root, "r5900_vf"),
+                Some(1..=31)
+            ))
+        && sources.len() == op.arity()
+        && sources
+            .iter()
+            .all(|source| r5900_vector_source_bits(source).is_some())
+}
+
+/// Evaluate an `Effect::R5900Vector` on known values: the destination's
+/// new 128 bits from its old bits and the sources (with their widths).
+pub(crate) fn r5900_vector_eval(
+    op: R5900FloatOp,
+    mask: u8,
+    old: u128,
+    sources: &[(u128, u16)],
+) -> Option<u128> {
+    let mut result = old;
+    for lane in 0..4_u32 {
+        if mask & (8 >> lane) == 0 {
+            continue;
+        }
+        let lane_sources: Vec<u32> = sources
+            .iter()
+            .map(|&(value, bits)| {
+                if bits == 128 {
+                    (value >> (32 * lane)) as u32
+                } else {
+                    value as u32
+                }
+            })
+            .collect();
+        let bits = op.eval(&lane_sources)?;
+        let field = u128::from(u32::MAX) << (32 * lane);
+        result = (result & !field) | (u128::from(bits) << (32 * lane));
+    }
+    Some(result)
 }
 
 /// R5900 little-endian unaligned partial-word / partial-doubleword transfers.
@@ -2699,6 +2879,27 @@ pub enum Effect {
         op: R5900FloatOp,
         destination: RegisterSlice,
         sources: Vec<Value>,
+    },
+    /// R5900 VU0 macro-mode floating-point arithmetic on the four 32-bit
+    /// lanes (x = bits 0..32, y, z, w = bits 96..128) of a 128-bit
+    /// destination (`r5900_vf1`..`r5900_vf31` or `r5900_vu_acc`). Each lane
+    /// whose bit is set in `mask` (x = 8, y = 4, z = 2, w = 1, as the
+    /// instruction's `.xyzw` field) receives `op` of the sources' same lane;
+    /// a 32-bit source (a broadcast lane, Q or I) gives every lane the same
+    /// value. Other lanes keep their value. Sources use the pre-instruction
+    /// state. MAC, status and clip flags are outside this IR.
+    R5900Vector {
+        op: R5900FloatOp,
+        mask: u8,
+        destination: RegisterSlice,
+        sources: Vec<Value>,
+    },
+    /// R5900 system effects that the pseudocode keeps (see `R5900SystemOp`).
+    R5900System {
+        op: R5900SystemOp,
+        immediate: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Value>,
     },
     /// Little-endian R5900 unaligned partial-word or partial-doubleword load
     /// or store (`lwl`, `lwr`, `swl`, `swr`, `ldl`, `ldr`, `sdl`, `sdr`).
@@ -4252,6 +4453,10 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
             }
         })
         .collect();
+    if r5900_defined_domain {
+        // Unaligned pairs merge across blocks that run straight through.
+        r5900_ir::merge_unaligned_chains(&graph.blocks, graph.entry, &mut blocks);
+    }
     if schema_version >= I386_ABI_IR_SCHEMA_VERSION && graph.architecture == "i386" {
         // Calls to frame helpers become exact composed effects.
         let exact = crate::x86_32_abi::model_calls(graph, &mut blocks, schema_version);

@@ -7,10 +7,10 @@ use iced_x86::FlowControl;
 use crate::analysis::{Block, InstructionRecord, MIPS_BEFORE_SLOT, MIPS_SLOT_END};
 use crate::ir::{
     Aarch64TrapKind, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress,
-    EffectiveAddressParts, InstructionIr, LiftStatus, Location, MipsPredicate,
+    EffectiveAddressParts, InstructionIr, IrBlock, LiftStatus, Location, MipsPredicate,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
-    R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, R5900FloatOp, R5900UnalignedOp, RegisterSlice,
-    SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
+    R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, R5900FloatOp, R5900SystemOp, R5900UnalignedOp,
+    RegisterSlice, SelectCondition, Value, decode_hex_into, opaque, r5900_gpr_slice as slice,
 };
 use crate::mips::{BranchCondition, Control, Decoded};
 
@@ -665,6 +665,124 @@ fn vu0_q_float_op(word: u32) -> Option<Effect> {
     })
 }
 
+/// A VU0 macro-mode lane operation (`vadd`, `vmul`, `vmadd`, broadcast,
+/// Q and I forms, the ACC forms, `vabs`, `vmove`, `vitof0`, `vftoi0`, ...)
+/// as one `Effect::R5900Vector`. A write to `$vf0` is discarded. `None` for
+/// every other COP2 operation (integer, `vopmula`, `vclip`, fixed-point
+/// conversions, memory and random-number operations).
+fn vu0_vector_op(word: u32) -> Option<Effect> {
+    let mask = ((word >> 21) & 15) as u8;
+    let ft = ((word >> 16) & 31) as u8;
+    let fs = ((word >> 11) & 31) as u8;
+    let fd = ((word >> 6) & 31) as u8;
+    let function = word & 63;
+    let lane = (word & 3) as u8;
+    let acc = || {
+        read(Location::Register {
+            slice: vu_acc_slice(),
+        })
+    };
+    let q = || {
+        read(Location::Register {
+            slice: vu_scalar_slice("r5900_vu_q"),
+        })
+    };
+    let i = || {
+        read(Location::Register {
+            slice: vu_scalar_slice("r5900_vu_i"),
+        })
+    };
+    let fs_vf = || read_vf(fs);
+    let ft_vf = || read_vf(ft);
+    let bc = || read_vf_lane(ft, lane);
+    use R5900FloatOp as F;
+    // `None` as the destination register is ACC.
+    let (op, destination, sources): (F, Option<u8>, Vec<Value>) = if function < 0x3c {
+        let d = Some(fd);
+        match function {
+            0x00..=0x03 => (F::Add, d, vec![fs_vf(), bc()]),
+            0x04..=0x07 => (F::Sub, d, vec![fs_vf(), bc()]),
+            0x08..=0x0b => (F::Madd, d, vec![acc(), fs_vf(), bc()]),
+            0x0c..=0x0f => (F::Msub, d, vec![acc(), fs_vf(), bc()]),
+            0x10..=0x13 => (F::Max, d, vec![fs_vf(), bc()]),
+            0x14..=0x17 => (F::Min, d, vec![fs_vf(), bc()]),
+            0x18..=0x1b => (F::Mul, d, vec![fs_vf(), bc()]),
+            0x1c => (F::Mul, d, vec![fs_vf(), q()]),
+            0x1d => (F::Max, d, vec![fs_vf(), i()]),
+            0x1e => (F::Mul, d, vec![fs_vf(), i()]),
+            0x1f => (F::Min, d, vec![fs_vf(), i()]),
+            0x20 => (F::Add, d, vec![fs_vf(), q()]),
+            0x21 => (F::Madd, d, vec![acc(), fs_vf(), q()]),
+            0x22 => (F::Add, d, vec![fs_vf(), i()]),
+            0x23 => (F::Madd, d, vec![acc(), fs_vf(), i()]),
+            0x24 => (F::Sub, d, vec![fs_vf(), q()]),
+            0x25 => (F::Msub, d, vec![acc(), fs_vf(), q()]),
+            0x26 => (F::Sub, d, vec![fs_vf(), i()]),
+            0x27 => (F::Msub, d, vec![acc(), fs_vf(), i()]),
+            0x28 => (F::Add, d, vec![fs_vf(), ft_vf()]),
+            0x29 => (F::Madd, d, vec![acc(), fs_vf(), ft_vf()]),
+            0x2a => (F::Mul, d, vec![fs_vf(), ft_vf()]),
+            0x2b => (F::Max, d, vec![fs_vf(), ft_vf()]),
+            0x2c => (F::Sub, d, vec![fs_vf(), ft_vf()]),
+            0x2d => (F::Msub, d, vec![acc(), fs_vf(), ft_vf()]),
+            0x2f => (F::Min, d, vec![fs_vf(), ft_vf()]),
+            _ => return None,
+        }
+    } else {
+        // Special2: the fd field and the low two function bits.
+        let index = ((word >> 4) & 0x7c) | (word & 3);
+        let t = Some(ft);
+        match index {
+            0x00..=0x03 => (F::AddA, None, vec![fs_vf(), bc()]),
+            0x04..=0x07 => (F::SubA, None, vec![fs_vf(), bc()]),
+            0x08..=0x0b => (F::MaddA, None, vec![acc(), fs_vf(), bc()]),
+            0x0c..=0x0f => (F::MsubA, None, vec![acc(), fs_vf(), bc()]),
+            0x10 => (F::CvtSW, t, vec![fs_vf()]),
+            0x14 => (F::TruncWS, t, vec![fs_vf()]),
+            0x18..=0x1b => (F::MulA, None, vec![fs_vf(), bc()]),
+            0x1c => (F::MulA, None, vec![fs_vf(), q()]),
+            0x1d => (F::Abs, t, vec![fs_vf()]),
+            0x1e => (F::MulA, None, vec![fs_vf(), i()]),
+            0x20 => (F::AddA, None, vec![fs_vf(), q()]),
+            0x21 => (F::MaddA, None, vec![acc(), fs_vf(), q()]),
+            0x22 => (F::AddA, None, vec![fs_vf(), i()]),
+            0x23 => (F::MaddA, None, vec![acc(), fs_vf(), i()]),
+            0x24 => (F::SubA, None, vec![fs_vf(), q()]),
+            0x25 => (F::MsubA, None, vec![acc(), fs_vf(), q()]),
+            0x26 => (F::SubA, None, vec![fs_vf(), i()]),
+            0x27 => (F::MsubA, None, vec![acc(), fs_vf(), i()]),
+            0x28 => (F::AddA, None, vec![fs_vf(), ft_vf()]),
+            0x29 => (F::MaddA, None, vec![acc(), fs_vf(), ft_vf()]),
+            0x2a => (F::MulA, None, vec![fs_vf(), ft_vf()]),
+            0x2c => (F::SubA, None, vec![fs_vf(), ft_vf()]),
+            0x2d => (F::MsubA, None, vec![acc(), fs_vf(), ft_vf()]),
+            0x30 => (F::Move, t, vec![fs_vf()]),
+            _ => return None,
+        }
+    };
+    let destination = match destination {
+        // Writes to `$vf0` are discarded; an empty mask writes nothing.
+        Some(0) => return Some(Effect::Nop),
+        _ if mask == 0 => return Some(Effect::Nop),
+        Some(index) => vf_slice(index),
+        None => vu_acc_slice(),
+    };
+    Some(Effect::R5900Vector {
+        op,
+        mask,
+        destination,
+        sources,
+    })
+}
+
+fn vu_acc_slice() -> RegisterSlice {
+    RegisterSlice {
+        root: "r5900_vu_acc".into(),
+        low_bit: 0,
+        bits: 128,
+    }
+}
+
 fn vu0_written_registers_and_memory(word: u32) -> (Vec<String>, bool) {
     let function = word & 63;
     let subopcode = word & 0x7ff;
@@ -1011,17 +1129,28 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
                                 _ => {
                                     // Hardware control writes (e.g. FBRST $vi28, CMSAR0/1) have
                                     // external side effects and must not be dead-code eliminated.
+                                    // The written value stays visible; what the hardware then
+                                    // changes is bounded.
                                     let regs = if rd == 28 {
                                         vu0_all_registers()
                                     } else {
                                         Vec::new()
                                     };
-                                    return bounded_opaque(
+                                    let mut row = bounded_opaque(
                                         record,
                                         format!("R5900 VU0 control write: {}", decoded.text),
                                         regs,
                                         true,
                                     );
+                                    row.effects.insert(
+                                        0,
+                                        Effect::R5900System {
+                                            op: R5900SystemOp::Vu0ControlWrite,
+                                            immediate: u16::from(rd),
+                                            source: Some(reg(rt, 32)),
+                                        },
+                                    );
+                                    return row;
                                 }
                             };
                             return instruction(record, LiftStatus::Exact, vec![eff]);
@@ -1030,7 +1159,7 @@ fn scalar(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
                     }
                 }
                 if rs >= 16 {
-                    if let Some(effect) = vu0_q_float_op(word) {
+                    if let Some(effect) = vu0_q_float_op(word).or_else(|| vu0_vector_op(word)) {
                         return instruction(record, LiftStatus::Exact, vec![effect]);
                     }
                     let (regs, memory) = vu0_written_registers_and_memory(word);
@@ -1695,6 +1824,19 @@ fn word_memory(word: u32) -> WordMemory {
     WordMemory::Access { base, range, store }
 }
 
+/// Where an unaligned half's effect sits in the lifted block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HalfPlace {
+    /// Alone on its own instruction.
+    Alone,
+    /// In a branch's delay slot: `[MipsDelaySlot, transfer, commit]` on the
+    /// slot's own instruction, after the branch latched its operands.
+    BranchSlot,
+    /// In a call's delay slot: the slot's effects ride on the call's
+    /// instruction (before the call), and the slot carries the call.
+    CallSlot,
+}
+
 /// One unaligned half of a pair, as lifted on its own.
 #[derive(Clone)]
 struct UnalignedHalf {
@@ -1703,22 +1845,61 @@ struct UnalignedHalf {
     register: u8,
     base: u8,
     offset: i64,
+    place: HalfPlace,
+    /// Index of the transfer among its instruction's effects.
+    effect: usize,
 }
 
-fn unaligned_half(record: &InstructionRecord, lifted: &InstructionIr) -> Option<UnalignedHalf> {
-    let [
-        Effect::R5900Unaligned {
-            op,
-            address,
-            register,
-        },
-    ] = lifted.effects.as_slice()
+fn unaligned_half(
+    record: &InstructionRecord,
+    lifted: &InstructionIr,
+    next: Option<&InstructionRecord>,
+) -> Option<UnalignedHalf> {
+    if lifted.status != LiftStatus::Exact {
+        return None;
+    }
+    let (place, effect, transfer) = match lifted.effects.as_slice() {
+        [transfer @ Effect::R5900Unaligned { .. }] => {
+            let (_, decoded) = decode(record)?;
+            if decoded.control.is_some() {
+                // A call's instruction carrying its slot's transfer.
+                let next = next?;
+                let call = matches!(decoded.control, Some(Control::Direct { link: Some(31) }))
+                    && next.address == record.address.checked_add(4)?
+                    && next.flow == MIPS_SLOT_END;
+                if !call {
+                    return None;
+                }
+                (HalfPlace::CallSlot, 0, transfer)
+            } else {
+                (HalfPlace::Alone, 0, transfer)
+            }
+        }
+        [
+            Effect::MipsDelaySlot { transfer_address },
+            transfer @ Effect::R5900Unaligned { .. },
+            Effect::Branch { .. } | Effect::MipsBranch { .. } | Effect::MipsReturn { .. },
+        ] if transfer_address.checked_add(4) == Some(record.address) => {
+            (HalfPlace::BranchSlot, 1, transfer)
+        }
+        _ => return None,
+    };
+    let Effect::R5900Unaligned {
+        op,
+        address,
+        register,
+    } = transfer
     else {
         return None;
     };
-    let (word, decoded) = decode(record)?;
-    // The record's own word must be this transfer (a call record also
-    // carries its delay slot's effects).
+    // The word that performs the transfer: the record's own, or for a call
+    // the slot after it.
+    let word_record = if place == HalfPlace::CallSlot {
+        next?
+    } else {
+        record
+    };
+    let (word, decoded) = decode(word_record)?;
     let expected = match op {
         R5900UnalignedOp::Lwl => 0x22,
         R5900UnalignedOp::Lwr => 0x26,
@@ -1729,8 +1910,7 @@ fn unaligned_half(record: &InstructionRecord, lifted: &InstructionIr) -> Option<
         R5900UnalignedOp::Sdl => 0x2c,
         R5900UnalignedOp::Sdr => 0x2d,
     };
-    if lifted.status != LiftStatus::Exact
-        || word >> 26 != expected
+    if word >> 26 != expected
         || ((word >> 16) & 31) as u8 != *register
         || decoded.control.is_some()
         || decoded.flow != FlowControl::Next
@@ -1743,6 +1923,8 @@ fn unaligned_half(record: &InstructionRecord, lifted: &InstructionIr) -> Option<
         register: *register,
         base: ((word >> 21) & 31) as u8,
         offset: i64::from(word as i16),
+        place,
+        effect,
     })
 }
 
@@ -1803,18 +1985,24 @@ const UNALIGNED_PAIR_WINDOW: usize = 16;
 /// The merged access is placed on the later half and the earlier half
 /// becomes a no-op. That moves the earlier half's effect down to the later
 /// one, so each instruction in between must commute with it: no control
-/// flow or barrier, no write of the register or the base, no read of a
-/// load's register (it would see a partial value), and no memory access
-/// that may overlap the unit unless both are loads.
-fn merge_unaligned_pairs(block: &Block, lifted: &mut [InstructionIr]) {
-    if block.instructions.len() != lifted.len() {
+/// flow, call or barrier, no write of the register or the base, no read of
+/// a load's register (it would see a partial value), and no memory access
+/// that may overlap the unit unless both are loads. The later half may sit
+/// in the delay slot of a branch (the branch, which only latches its
+/// operands, is then the last instruction in between) or of a call (its
+/// effects ride on the call's instruction, before the call).
+fn merge_unaligned_pairs(records: &[&InstructionRecord], lifted: &mut [InstructionIr]) {
+    if records.len() != lifted.len() {
         return;
     }
-    let halves: Vec<Option<UnalignedHalf>> = block
-        .instructions
-        .iter()
-        .zip(lifted.iter())
-        .map(|(record, lifted)| unaligned_half(record, lifted))
+    let halves: Vec<Option<UnalignedHalf>> = (0..records.len())
+        .map(|index| {
+            unaligned_half(
+                records[index],
+                &lifted[index],
+                records.get(index + 1).copied(),
+            )
+        })
         .collect();
     // Per index: a merged unit's range (relative to its base) or a removed
     // half, which later checks must see instead of the original word.
@@ -1824,40 +2012,81 @@ fn merge_unaligned_pairs(block: &Block, lifted: &mut [InstructionIr]) {
         let Some(head) = halves[first].as_ref() else {
             continue;
         };
-        if removed[first] || merged_range[first].is_some() {
+        if head.place != HalfPlace::Alone || removed[first] || merged_range[first].is_some() {
             continue;
         }
         let width: i64 = if head.op.is_64() { 8 } else { 4 };
         let store = head.op.is_store();
-        let guarded =
-            crate::mips::register_mask(head.register) | crate::mips::register_mask(head.base);
+        let register = crate::mips::register_mask(head.register);
+        let guarded = register | crate::mips::register_mask(head.base);
+        let (unit_start, unit_end) = if head.op.is_left() {
+            (head.offset - (width - 1), head.offset + 1)
+        } else {
+            (head.offset, head.offset + width)
+        };
+        // Set after a branch: its delay slot must be the other half.
+        let mut slot_only = false;
         let last = (first + 1 + UNALIGNED_PAIR_WINDOW).min(lifted.len());
         for second in first + 1..last {
             if let Some(tail) = halves[second].as_ref()
                 && !removed[second]
                 && merged_range[second].is_none()
+                && (tail.place == HalfPlace::BranchSlot) == slot_only
                 && let Some((effect, offset)) = merged_unaligned(head, tail)
             {
-                lifted[second].effects = vec![effect];
-                lifted[second].status = LiftStatus::Exact;
+                lifted[second].effects[tail.effect] = effect;
                 lifted[first].effects = vec![Effect::Nop];
                 lifted[first].status = LiftStatus::Exact;
                 merged_range[second] = Some((head.base, offset, offset + width, store));
                 removed[first] = true;
                 break;
             }
+            if slot_only {
+                break;
+            }
             // `second` lies between the halves: it must commute with `head`.
             if removed[second] {
                 continue;
             }
-            let Some((word, decoded)) = decode(&block.instructions[second]) else {
+            if lifted[second].effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Call { .. }
+                        | Effect::AbiCall { .. }
+                        | Effect::Opaque { .. }
+                        | Effect::BoundedOpaque { memory: true, .. }
+                )
+            }) {
+                break;
+            }
+            let Some((word, decoded)) = decode(records[second]) else {
                 break;
             };
-            if decoded.control.is_some()
-                || decoded.flow != FlowControl::Next
-                || decoded.writes & guarded != 0
-                || (!store && decoded.reads & crate::mips::register_mask(head.register) != 0)
-            {
+            if decoded.writes & guarded != 0 || (!store && decoded.reads & register != 0) {
+                break;
+            }
+            if let Some(control) = decoded.control {
+                // A branch without a link whose delay slot is next (`bc1f`
+                // and `bc1t` read only the COP1 condition).
+                let unlinked = matches!(
+                    control,
+                    Control::Direct { link: None }
+                        | Control::Indirect { link: None, .. }
+                        | Control::Conditional { link: None, .. }
+                        | Control::Coprocessor { likely: false }
+                );
+                if !unlinked
+                    || records[second].flow != MIPS_BEFORE_SLOT
+                    || records
+                        .get(second + 1)
+                        .is_none_or(|slot| slot.address != records[second].address + 4)
+                {
+                    break;
+                }
+                slot_only = true;
+                continue;
+            }
+            if decoded.flow != FlowControl::Next {
                 break;
             }
             let access = match merged_range[second] {
@@ -1878,14 +2107,7 @@ fn merge_unaligned_pairs(block: &Block, lifted: &mut [InstructionIr]) {
                     base,
                     range: Some((start, end)),
                     ..
-                } => {
-                    let (unit_start, unit_end) = if head.op.is_left() {
-                        (head.offset - (width - 1), head.offset + 1)
-                    } else {
-                        (head.offset, head.offset + width)
-                    };
-                    base == head.base && (end <= unit_start || unit_end <= start)
-                }
+                } => base == head.base && (end <= unit_start || unit_end <= start),
                 WordMemory::Access { range: None, .. } => false,
             };
             if !commutes {
@@ -1895,10 +2117,31 @@ fn merge_unaligned_pairs(block: &Block, lifted: &mut [InstructionIr]) {
     }
 }
 
+/// The syscall number of a PS2 kernel call that does not return: a
+/// `syscall` the graph ends the path at (flow `trap`), right after
+/// `addiu $v1, $zero, N` in the same block (so no other path reaches it
+/// with another `$v1`).
+fn exit_syscall(previous: Option<&InstructionRecord>, record: &InstructionRecord) -> Option<u16> {
+    let previous = previous?;
+    if record.flow != "trap"
+        || !record.successors.is_empty()
+        || previous.flow != "next"
+        || previous.address.checked_add(4) != Some(record.address)
+    {
+        return None;
+    }
+    let (word, _) = decode(record)?;
+    let (setup, _) = decode(previous)?;
+    let number = crate::mips::r5900_exit_syscall(setup, word)?;
+    crate::ir::r5900_exit_syscall(number).map(|_| number)
+}
+
 pub(super) fn lift_block(block: &Block, schema_version: u32) -> Vec<InstructionIr> {
     let mut lifted = Vec::with_capacity(block.instructions.len());
     let mut rows = block.instructions.iter().peekable();
+    let mut previous: Option<&InstructionRecord> = None;
     while let Some(record) = rows.next() {
+        let before = previous.replace(record);
         if record.flow == MIPS_BEFORE_SLOT
             && let Some(slot) = rows.peek()
             && slot.flow == MIPS_SLOT_END
@@ -1962,6 +2205,25 @@ pub(super) fn lift_block(block: &Block, schema_version: u32) -> Vec<InstructionI
                     right: Box::new(constant(0, 64)),
                 }],
             ));
+        } else if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+            && let Some(number) = exit_syscall(before, record)
+        {
+            lifted.push(instruction(
+                record,
+                LiftStatus::Exact,
+                vec![
+                    Effect::R5900System {
+                        op: R5900SystemOp::ExitSyscall,
+                        immediate: number,
+                        source: None,
+                    },
+                    // The kernel does not return here.
+                    Effect::Aarch64Trap {
+                        trap: Aarch64TrapKind::Halt,
+                        immediate: number,
+                    },
+                ],
+            ));
         } else {
             let mut result = scalar(record, schema_version);
             // A branch-likely taken slot forms its own block.
@@ -1973,10 +2235,78 @@ pub(super) fn lift_block(block: &Block, schema_version: u32) -> Vec<InstructionI
             lifted.push(result);
         }
     }
-    if schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION {
-        merge_unaligned_pairs(block, &mut lifted);
-    }
     lifted
+}
+
+/// Merge unaligned pairs (see `merge_unaligned_pairs`) over each chain of
+/// blocks that runs straight through: a block whose only successor is a
+/// block that only it enters (not the entry), such as the block of a
+/// branch and its delay slot after the code that falls into it.
+/// `blocks[i]` must be the lifted `graph_blocks[i]`.
+pub(super) fn merge_unaligned_chains(graph_blocks: &[Block], entry: u64, blocks: &mut [IrBlock]) {
+    if graph_blocks.len() != blocks.len()
+        || graph_blocks
+            .iter()
+            .zip(blocks.iter())
+            .any(|(graph, lifted)| graph.instructions.len() != lifted.instructions.len())
+    {
+        return;
+    }
+    let index: std::collections::HashMap<u64, usize> = graph_blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut predecessors = vec![0_usize; graph_blocks.len()];
+    for block in graph_blocks {
+        for successor in &block.successors {
+            if let Some(&target) = index.get(successor) {
+                predecessors[target] += 1;
+            }
+        }
+    }
+    let next: Vec<Option<usize>> = graph_blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| match block.successors.as_slice() {
+            [successor] => index.get(successor).copied().filter(|&target| {
+                target != position
+                    && predecessors[target] == 1
+                    && graph_blocks[target].start != entry
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut entered = vec![false; graph_blocks.len()];
+    for target in next.iter().flatten() {
+        entered[*target] = true;
+    }
+    for (start, &entered) in entered.iter().enumerate() {
+        if entered {
+            continue;
+        }
+        let mut chain = vec![start];
+        while let Some(following) = next[*chain.last().expect("non-empty chain")] {
+            if chain.contains(&following) {
+                break;
+            }
+            chain.push(following);
+        }
+        let records: Vec<&InstructionRecord> = chain
+            .iter()
+            .flat_map(|&position| &graph_blocks[position].instructions)
+            .collect();
+        let mut lifted: Vec<InstructionIr> = chain
+            .iter()
+            .flat_map(|&position| std::mem::take(&mut blocks[position].instructions))
+            .collect();
+        merge_unaligned_pairs(&records, &mut lifted);
+        let mut rest = lifted.into_iter();
+        for &position in &chain {
+            let count = graph_blocks[position].instructions.len();
+            blocks[position].instructions = rest.by_ref().take(count).collect();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2689,6 +3019,29 @@ mod tests {
         ));
     }
 
+    /// Lift `blocks` (each falling into the next) and merge unaligned pairs
+    /// over the chain, as `crate::ir` does for a function.
+    fn lift_chain(blocks: &[Block]) -> Vec<InstructionIr> {
+        let mut graph_blocks = blocks.to_vec();
+        for index in 1..graph_blocks.len() {
+            let start = graph_blocks[index].start;
+            graph_blocks[index - 1].successors = vec![start];
+        }
+        let mut lifted: Vec<IrBlock> = graph_blocks
+            .iter()
+            .map(|block| IrBlock {
+                start: block.start,
+                successors: block.successors.clone(),
+                instructions: lift_block(block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION),
+            })
+            .collect();
+        merge_unaligned_chains(&graph_blocks, graph_blocks[0].start, &mut lifted);
+        lifted
+            .into_iter()
+            .flat_map(|block| block.instructions)
+            .collect()
+    }
+
     fn unaligned_word(op: u32, base: u8, rt: u8, offset: i16) -> u32 {
         (op << 26) | (u32::from(base) << 21) | (u32::from(rt) << 16) | u32::from(offset as u16)
     }
@@ -2737,7 +3090,7 @@ mod tests {
     /// the same registers and memory.
     fn assert_merge_preserves_state(words: &[u32]) {
         let block = straight_block(words);
-        let merged = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+        let merged = lift_chain(std::slice::from_ref(&block));
         let separate: Vec<_> = block
             .instructions
             .iter()
@@ -2780,7 +3133,7 @@ mod tests {
                 let r = unaligned_word(right, 4, 6, offset);
                 for words in [[l, r], [r, l]] {
                     let block = straight_block(&words);
-                    let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+                    let lifted = lift_chain(std::slice::from_ref(&block));
                     assert_eq!(unaligned_effects(&lifted), 0, "{words:08x?}");
                     assert!(matches!(lifted[0].effects.as_slice(), [Effect::Nop]));
                     let bits = (width * 8) as u16;
@@ -2823,10 +3176,7 @@ mod tests {
             unaligned_word(0x2c, 5, 9, 15),
             unaligned_word(0x2d, 5, 9, 8),
         ];
-        let lifted = lift_block(
-            &straight_block(&words),
-            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
-        );
+        let lifted = lift_chain(&[straight_block(&words)]);
         assert_eq!(unaligned_effects(&lifted), 0);
         assert_merge_preserves_state(&words);
         // sdl t0,7(a1); sdl t1,15(a1); sdr t0,0(a1); sdr t1,8(a1): the
@@ -2837,12 +3187,135 @@ mod tests {
             unaligned_word(0x2d, 5, 8, 0),
             unaligned_word(0x2d, 5, 9, 8),
         ];
-        let lifted = lift_block(
-            &straight_block(&words),
-            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
-        );
+        let lifted = lift_chain(&[straight_block(&words)]);
         assert_eq!(unaligned_effects(&lifted), 0);
         assert_merge_preserves_state(&words);
+    }
+
+    #[test]
+    fn unaligned_pairs_merge_into_branch_and_call_delay_slots() {
+        let ldl = unaligned_word(0x1a, 4, 8, 7); // ldl t0,7(a0)
+        let ldr = unaligned_word(0x1b, 4, 8, 0); // ldr t0,0(a0)
+        let sdl = unaligned_word(0x2c, 4, 8, 7);
+        let sdr = unaligned_word(0x2d, 4, 8, 0);
+        // As the analyzer splits them: the code before a delay-slot
+        // transfer, then a block of the transfer and its slot.
+        let split = |words: &[u32]| {
+            let all = straight_block(words);
+            let count = all.instructions.len();
+            let mut pair = all.instructions[count - 2..].to_vec();
+            pair[0].flow = MIPS_BEFORE_SLOT.to_owned();
+            pair[1].flow = MIPS_SLOT_END.to_owned();
+            vec![
+                Block {
+                    start: all.start,
+                    successors: Vec::new(),
+                    instructions: all.instructions[..count - 2].to_vec(),
+                },
+                Block {
+                    start: pair[0].address,
+                    successors: Vec::new(),
+                    instructions: pair,
+                },
+            ]
+        };
+        // beq a1,zero,+0x10 (and an unrelated mtc1) with the right half in
+        // the branch's slot.
+        let beq_a1 = 0x10a0_0004;
+        let mtc1 = 0x4480_0000; // mtc1 zero,$f0
+        for words in [[ldl, mtc1, beq_a1, ldr], [sdl, mtc1, beq_a1, sdr]] {
+            let blocks = split(&words);
+            let lifted = lift_chain(&blocks);
+            assert_eq!(unaligned_effects(&lifted), 0, "{words:08x?}");
+            assert!(matches!(lifted[0].effects.as_slice(), [Effect::Nop]));
+            assert!(matches!(
+                lifted[3].effects.as_slice(),
+                [
+                    Effect::MipsDelaySlot { .. },
+                    Effect::Write { .. },
+                    Effect::MipsBranch { .. }
+                ]
+            ));
+            // The same state at the branch as the halves give.
+            let mut separate: Vec<_> = blocks
+                .iter()
+                .flat_map(|block| lift_block(block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION))
+                .collect();
+            assert_eq!(unaligned_effects(&separate[..1]), 1);
+            separate[0] = scalar(
+                &blocks[0].instructions[0],
+                R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+            );
+            for seed in 0..8 {
+                for skew in 0..8 {
+                    let a = run_lifted(lifted.clone(), seed, skew);
+                    let b = run_lifted(separate.clone(), seed, skew);
+                    assert_eq!(a.register("r5900_r8"), b.register("r5900_r8"));
+                    for address in 0x1ff0..0x2020 {
+                        assert_eq!(a.load(address, 8), b.load(address, 8));
+                    }
+                }
+            }
+        }
+        // bc1f with the right half in its slot.
+        let bc1f = 0x4500_0004;
+        let lifted = lift_chain(&split(&[sdl, bc1f, sdr]));
+        assert!(matches!(lifted[0].effects.as_slice(), [Effect::Nop]));
+        // A branch that reads the half-loaded register keeps the halves.
+        let beq_t0 = 0x1100_0004; // beq t0,zero,+0x10
+        let lifted = lift_chain(&split(&[ldl, beq_t0, ldr]));
+        assert_eq!(unaligned_effects(&lifted), 1);
+        // jal f with the right half in its slot: the merged access rides on
+        // the call's instruction, before the call.
+        let jal = 0x0c04_0100;
+        for words in [[ldl, jal, ldr], [sdl, jal, sdr]] {
+            let lifted = lift_chain(&split(&words));
+            assert!(matches!(lifted[0].effects.as_slice(), [Effect::Nop]));
+            assert!(matches!(
+                lifted[1].effects.as_slice(),
+                [Effect::Write { .. }]
+            ));
+            assert!(matches!(
+                lifted[2].effects.as_slice(),
+                [Effect::AbiCall { .. }]
+            ));
+        }
+        // A call between the halves is never crossed.
+        let mut blocks = split(&[ldl, jal, 0]);
+        blocks.push(straight_block(&[ldr]));
+        blocks[2].start = 0x100010;
+        blocks[2].instructions[0].address = 0x100010;
+        let lifted = lift_chain(&blocks);
+        assert_eq!(unaligned_effects(&lifted), 2);
+        // A block another path also enters is not part of the chain.
+        let mut blocks = split(&[ldl, beq_a1, ldr]);
+        let lifted_blocks: Vec<IrBlock> = blocks
+            .iter()
+            .map(|block| IrBlock {
+                start: block.start,
+                successors: Vec::new(),
+                instructions: lift_block(block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION),
+            })
+            .collect();
+        let second = blocks[1].start;
+        blocks[0].successors = vec![second];
+        let mut other = straight_block(&[0]);
+        other.start = 0x200000;
+        other.instructions[0].address = 0x200000;
+        other.successors = vec![second];
+        blocks.push(other.clone());
+        let mut with_other = lifted_blocks;
+        with_other.push(IrBlock {
+            start: other.start,
+            successors: other.successors.clone(),
+            instructions: lift_block(&other, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION),
+        });
+        merge_unaligned_chains(&blocks, blocks[0].start, &mut with_other);
+        let lifted: Vec<_> = with_other
+            .into_iter()
+            .flat_map(|block| block.instructions)
+            .collect();
+        assert_eq!(unaligned_effects(&lifted), 1);
     }
 
     #[test]
@@ -2877,10 +3350,7 @@ mod tests {
             // Two left halves.
             vec![ldl, ldl],
         ] {
-            let lifted = lift_block(
-                &straight_block(&words),
-                R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
-            );
+            let lifted = lift_chain(&[straight_block(&words)]);
             let expected = words
                 .iter()
                 .filter(|&&word| matches!(word >> 26, 0x1a | 0x1b | 0x22 | 0x2c | 0x2d))
@@ -2890,12 +3360,211 @@ mod tests {
         // A load through another base between load halves cannot alias a
         // store, so the halves merge.
         let words = [ldl, 0x8ca7_0000, ldr];
-        let lifted = lift_block(
-            &straight_block(&words),
-            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
-        );
+        let lifted = lift_chain(&[straight_block(&words)]);
         assert_eq!(unaligned_effects(&lifted), 0);
         assert_merge_preserves_state(&words);
+    }
+
+    /// A VU0 macro-mode word: COP2 with the CO bit, `.xyzw` mask, ft, fs,
+    /// and the low 11 bits (fd and function, or a special2 index).
+    fn vu0(mask: u8, ft: u8, fs: u8, low: u32) -> u32 {
+        0x4a00_0000
+            | (u32::from(mask) << 21)
+            | (u32::from(ft) << 16)
+            | (u32::from(fs) << 11)
+            | (low & 0x7ff)
+    }
+
+    fn special1(fd: u8, function: u32) -> u32 {
+        (u32::from(fd) << 6) | function
+    }
+
+    fn special2(index: u32) -> u32 {
+        ((index >> 2) << 6) | 0x3c | (index & 3)
+    }
+
+    fn run_one(word: u32, seed: u64) -> (Machine, Machine) {
+        let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+        assert_eq!(lifted.status, LiftStatus::Exact, "0x{word:08x}");
+        let mut ir = function(vec![IrBlock {
+            start: 0x100000,
+            successors: vec![],
+            instructions: vec![lifted],
+        }]);
+        ir.entry = 0x100000;
+        ir.schema_version = R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION;
+        let before = Machine::new(seed);
+        let after = run_ir(&ir, seed, 4).unwrap().machine;
+        (before, after)
+    }
+
+    fn lane(value: u128, lane: u32) -> u32 {
+        (value >> (32 * lane)) as u32
+    }
+
+    #[test]
+    fn vu0_lane_operations_follow_the_mask_and_broadcast_sources() {
+        let vf = |machine: &Machine, index: u8| {
+            if index == 0 {
+                0x3f80_0000_u128 << 96
+            } else {
+                machine.register(&format!("r5900_vf{index}")).unwrap()
+            }
+        };
+        for seed in 0..32 {
+            // vadd.xyz vf4, vf5, vf6: w keeps its value.
+            let (before, after) = run_one(vu0(0b1110, 6, 5, special1(4, 0x28)), seed);
+            for l in 0..4 {
+                let expected = if l == 3 {
+                    lane(vf(&before, 4), l)
+                } else {
+                    R5900FloatOp::Add
+                        .eval(&[lane(vf(&before, 5), l), lane(vf(&before, 6), l)])
+                        .unwrap()
+                };
+                assert_eq!(lane(vf(&after, 4), l), expected, "vadd lane {l}");
+            }
+            // vmulx.xyzw vf4, vf4, vf4x: every lane uses the old x.
+            let (before, after) = run_one(vu0(0b1111, 4, 4, special1(4, 0x18)), seed);
+            let x = lane(vf(&before, 4), 0);
+            for l in 0..4 {
+                let expected = R5900FloatOp::Mul
+                    .eval(&[lane(vf(&before, 4), l), x])
+                    .unwrap();
+                assert_eq!(lane(vf(&after, 4), l), expected, "vmulx lane {l}");
+            }
+            // vmadd.xy vf1, vf2, vf3 reads ACC.
+            let (before, after) = run_one(vu0(0b1100, 3, 2, special1(1, 0x29)), seed);
+            let acc = before.register("r5900_vu_acc").unwrap();
+            for l in 0..4 {
+                let expected = if l >= 2 {
+                    lane(vf(&before, 1), l)
+                } else {
+                    R5900FloatOp::Madd
+                        .eval(&[
+                            lane(acc, l),
+                            lane(vf(&before, 2), l),
+                            lane(vf(&before, 3), l),
+                        ])
+                        .unwrap()
+                };
+                assert_eq!(lane(vf(&after, 1), l), expected, "vmadd lane {l}");
+            }
+            // vmulq.w vf7, vf0, Q: vf0 is (0, 0, 0, 1.0).
+            let (before, after) = run_one(vu0(0b0001, 0, 0, special1(7, 0x1c)), seed);
+            let q = before.register("r5900_vu_q").unwrap() as u32;
+            assert_eq!(
+                lane(vf(&after, 7), 3),
+                R5900FloatOp::Mul.eval(&[0x3f80_0000, q]).unwrap()
+            );
+            assert_eq!(lane(vf(&after, 7), 0), lane(vf(&before, 7), 0));
+            // vmula.xyzw ACC, vf1, vf2 writes ACC only.
+            let (before, after) = run_one(vu0(0b1111, 2, 1, special2(0x2a)), seed);
+            let acc = after.register("r5900_vu_acc").unwrap();
+            for l in 0..4 {
+                let expected = R5900FloatOp::MulA
+                    .eval(&[lane(vf(&before, 1), l), lane(vf(&before, 2), l)])
+                    .unwrap();
+                assert_eq!(lane(acc, l), expected, "vmula lane {l}");
+            }
+            // vitof0 / vftoi0 / vabs / vmove write ft.
+            for (index, op) in [
+                (0x10, R5900FloatOp::CvtSW),
+                (0x14, R5900FloatOp::TruncWS),
+                (0x1d, R5900FloatOp::Abs),
+                (0x30, R5900FloatOp::Move),
+            ] {
+                let (before, after) = run_one(vu0(0b1011, 9, 8, special2(index)), seed);
+                for l in 0..4 {
+                    let expected = if l == 1 {
+                        lane(vf(&before, 9), l)
+                    } else {
+                        op.eval(&[lane(vf(&before, 8), l)]).unwrap()
+                    };
+                    assert_eq!(lane(vf(&after, 9), l), expected, "{op:?} lane {l}");
+                }
+            }
+        }
+        // Writes to vf0 and an empty mask change nothing.
+        for word in [
+            vu0(0b1111, 6, 5, special1(0, 0x28)),
+            vu0(0, 6, 5, special1(4, 0x28)),
+            vu0(0b1111, 0, 5, special2(0x30)),
+        ] {
+            let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.status, LiftStatus::Exact);
+            assert!(
+                matches!(lifted.effects.as_slice(), [Effect::Nop]),
+                "0x{word:08x}"
+            );
+        }
+        // The lane model passes SSA construction and keeps the mask.
+        let lifted = scalar(
+            &record(vu0(0b1110, 6, 5, special1(4, 0x28))),
+            R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        );
+        assert!(matches!(
+            lifted.effects.as_slice(),
+            [Effect::R5900Vector { op: R5900FloatOp::Add, mask: 0b1110, destination, .. }]
+                if destination.root == "r5900_vf4"
+        ));
+    }
+
+    #[test]
+    fn exit_syscalls_end_the_path_cleanly() {
+        let mut setup = record(0x2403_0004); // addiu v1, zero, 4
+        setup.successors = vec![0x100004];
+        let mut call = record(0x0000_000c); // syscall
+        call.address = 0x100004;
+        call.flow = "trap".to_owned();
+        call.successors = Vec::new();
+        let block = Block {
+            start: 0x100000,
+            successors: Vec::new(),
+            instructions: vec![setup.clone(), call.clone()],
+        };
+        let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+        assert_eq!(lifted[1].status, LiftStatus::Exact);
+        assert!(matches!(
+            lifted[1].effects.as_slice(),
+            [
+                Effect::R5900System {
+                    op: R5900SystemOp::ExitSyscall,
+                    immediate: 4,
+                    source: None,
+                },
+                Effect::Aarch64Trap {
+                    trap: Aarch64TrapKind::Halt,
+                    immediate: 4,
+                },
+            ]
+        ));
+        // A returning syscall number, or a syscall another path may reach
+        // (it starts its block), stays unresolved.
+        let mut other = setup.clone();
+        other.bytes = format!("{:08x}", 0x2403_0008_u32.swap_bytes());
+        for instructions in [vec![other, call.clone()], vec![call.clone()]] {
+            let block = Block {
+                start: instructions[0].address,
+                successors: Vec::new(),
+                instructions,
+            };
+            let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.last().unwrap().status, LiftStatus::Opaque);
+        }
+        for code in [4_u16, 5, 6, 7, 35, 36] {
+            assert_eq!(
+                crate::mips::r5900_exit_syscall(0x2403_0000 | u32::from(code), 0x0000_000c),
+                Some(code)
+            );
+            assert!(crate::ir::r5900_exit_syscall(code).is_some());
+        }
+        for code in [0_u16, 8, 34, 0xfffc] {
+            assert_eq!(
+                crate::mips::r5900_exit_syscall(0x2403_0000 | u32::from(code), 0x0000_000c),
+                None
+            );
+        }
     }
 
     #[test]
@@ -3070,9 +3739,17 @@ mod tests {
         );
         assert!(matches!(
             ctc_fbrst.effects.as_slice(),
-            [Effect::BoundedOpaque { registers, memory: true, .. }]
-                if registers.len() >= 45 && registers.iter().any(|r| r == "r5900_vu_q")
+            [
+                Effect::R5900System {
+                    op: R5900SystemOp::Vu0ControlWrite,
+                    immediate: 28,
+                    source: Some(_),
+                },
+                Effect::BoundedOpaque { registers, memory: true, .. },
+            ] if registers.len() >= 45 && registers.iter().any(|r| r == "r5900_vu_q")
         ));
+        assert_eq!(ctc_fbrst.status, LiftStatus::Partial);
+        assert!(!r5900_defined_domain_partial(&ctc_fbrst));
         // vcallms clobbers all VU0 state + memory; cache has memory=true.
         let vcallms = scalar(
             &record(0x4a00_0038),
@@ -3108,9 +3785,10 @@ mod tests {
                 "syscall {code} should resume"
             );
         }
-        // COP2/VU0 vector arithmetic (`vmul.xyz`), `ei`, and remaining MMI (`paddh`)
-        // lift as BoundedOpaque with memory=false (preserving GPRs/stack).
-        for word in [0x4be5_212a_u32, 0x4200_0038, 0x7085_1008] {
+        // COP2/VU0 operations without a lane model (`vitof4`, `vclipw`), `ei`, and
+        // remaining MMI (`paddh`) lift as BoundedOpaque with memory=false
+        // (preserving GPRs/stack).
+        for word in [0x4be5_213d_u32, 0x4bc5_21ff, 0x4200_0038, 0x7085_1008] {
             let lifted = scalar(&record(word), R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
             assert_eq!(lifted.status, LiftStatus::Partial, "0x{word:08x}");
             assert!(matches!(

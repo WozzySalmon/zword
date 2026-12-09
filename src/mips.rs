@@ -53,6 +53,17 @@ pub(crate) fn r5900_setup_syscall(previous: u32, current: u32) -> Option<i16> {
     }
 }
 
+/// `addiu $v1, $zero, N; syscall` for a PS2 kernel call that never
+/// returns (`Exit` 4, `LoadExecPS2` 5, `ExecPS2` 6, `ExecOSD` 7,
+/// `ExitThread` 35, `ExitDeleteThread` 36): `N`.
+pub(crate) fn r5900_exit_syscall(previous: u32, current: u32) -> Option<u16> {
+    if current != 0x0000_000c || previous >> 16 != 0x2403 {
+        return None;
+    }
+    let number = previous as u16;
+    matches!(number, 4 | 5 | 6 | 7 | 35 | 36).then_some(number)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BranchCondition {
     Equal(u8, u8),

@@ -840,6 +840,36 @@ fn render_instructions(
                     let args: Vec<String> = sources.iter().map(|s| expression.value(s)).collect();
                     assignment(binding, format!("r5900_{}({})", op.name(), args.join(", ")))
                 }
+                Effect::R5900Vector {
+                    op,
+                    mask,
+                    destination,
+                    sources,
+                } => {
+                    let mut args: Vec<String> =
+                        sources.iter().map(|s| expression.value(s)).collect();
+                    if *mask != 15 {
+                        args.push(expression.slice(destination));
+                    }
+                    assignment(
+                        binding,
+                        format!("r5900_v{}_{mask:x}({})", op.name(), args.join(", ")),
+                    )
+                }
+                Effect::R5900System {
+                    op,
+                    immediate,
+                    source,
+                } => {
+                    let mut args: Vec<String> =
+                        source.iter().map(|s| expression.value(s)).collect();
+                    args.extend(op.argument_registers(*immediate).iter().map(|root| {
+                        expression.read(&Variable::Register {
+                            root: (*root).into(),
+                        })
+                    }));
+                    format!("{}({});", op.intrinsic(*immediate), args.join(", "))
+                }
                 Effect::R5900Unaligned {
                     op,
                     address,

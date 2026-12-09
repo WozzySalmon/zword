@@ -2229,6 +2229,7 @@ impl<S: Sink> Lower<'_, S> {
                     | X86SystemOp::Breakpoint
                     | X86SystemOp::Halt
             } | Effect::Aarch64System { .. }
+                | Effect::R5900System { .. }
         );
         let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
             effect: Box::new(effect.clone()),
@@ -3010,6 +3011,38 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             value_reads(sources, &mut reads)?;
             writes.push(register(&destination.root));
+        }
+        Effect::R5900Vector {
+            op,
+            mask,
+            destination,
+            sources,
+        } => {
+            if !crate::ir::r5900_vector_valid(*op, *mask, destination, sources) {
+                return Err(Stop::Malformed);
+            }
+            value_reads(sources, &mut reads)?;
+            let root = register(&destination.root);
+            if *mask != 15 {
+                // The lanes outside the mask keep their value.
+                reads.insert(root.clone());
+            }
+            writes.push(root);
+        }
+        Effect::R5900System {
+            op,
+            immediate,
+            source,
+        } => {
+            if !op.valid(*immediate, source.as_ref()) {
+                return Err(Stop::Malformed);
+            }
+            value_reads(source.iter(), &mut reads)?;
+            reads.extend(
+                op.argument_registers(*immediate)
+                    .iter()
+                    .map(|root| register(root)),
+            );
         }
         Effect::R5900Unaligned {
             op,

@@ -2191,6 +2191,48 @@ impl Machine {
                     staged.bounded.push(Key::Memory);
                 }
             }
+            Effect::R5900Vector {
+                op,
+                mask: lanes,
+                destination,
+                sources,
+            } => {
+                if !crate::ir::r5900_vector_valid(*op, *lanes, destination, sources) {
+                    return unmodeled("malformed R5900 vector effect");
+                }
+                let mut known = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let bits = crate::ir::r5900_vector_source_bits(source).unwrap_or(128);
+                    known.push(self.value(source)?.map(|value| (value & mask(bits), bits)));
+                }
+                let old = if *lanes == 15 {
+                    Some(0)
+                } else {
+                    self.slice(destination)?
+                };
+                let result = match (old, known.into_iter().collect::<Option<Vec<_>>>()) {
+                    (Some(old), Some(sources)) => {
+                        crate::ir::r5900_vector_eval(*op, *lanes, old, &sources)
+                    }
+                    _ => None,
+                };
+                self.stage_register(staged, index, destination, result, false)?;
+            }
+            // A kept side effect: the value written to a VU0 control register
+            // or a kernel call's arguments. It writes no tracked state; a
+            // `BoundedOpaque` or trap beside it says what else happens.
+            Effect::R5900System {
+                op,
+                immediate,
+                source,
+            } => {
+                if !op.valid(*immediate, source.as_ref()) {
+                    return unmodeled("malformed R5900 system effect");
+                }
+                if let Some(source) = source {
+                    self.value(source)?;
+                }
+            }
             other => return unmodeled(effect_name(other)),
         }
         Ok(())

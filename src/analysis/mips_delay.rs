@@ -338,7 +338,14 @@ impl<S: CodeSource> Traversal<'_, S> {
                     let r5900_break = matches!(self.profile, Profile::R5900)
                         && (raw_word >> 26) == 0
                         && (raw_word & 63) == 0x0d;
-                    if !matches!(self.profile, Profile::Mips(_)) && !r5900_break {
+                    // So does a PS2 kernel call that never returns (`Exit`,
+                    // `ExitThread`, ...) right after its `$v1` setup.
+                    let r5900_exit = matches!(self.profile, Profile::R5900)
+                        && !self.leaders.contains(&pc)
+                        && previous
+                            .and_then(|word| mips::r5900_exit_syscall(word, raw_word))
+                            .is_some();
+                    if !matches!(self.profile, Profile::Mips(_)) && !r5900_break && !r5900_exit {
                         self.warn(format!("unresolved {architecture} exception at 0x{pc:x}"));
                     }
                     self.record(pc, raw, Some(decoded), "trap", Vec::new());
@@ -650,6 +657,26 @@ mod tests {
         }
         assert_eq!(rows[7].flow, "trap");
         assert!(rows[7].successors.is_empty());
+    }
+
+    #[test]
+    fn r5900_exit_syscalls_end_the_path_without_a_warning() {
+        for code in [4_u32, 5, 6, 7, 35, 36] {
+            let graph = graph(&[0x2403_0000 | code, 0x0000_000c, JR_RA, 0]);
+            let rows = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .collect::<Vec<_>>();
+            assert_eq!(graph.status, AnalysisStatus::Complete, "{code}");
+            assert!(graph.warnings.is_empty(), "{code}: {:?}", graph.warnings);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].flow, "trap");
+            assert!(rows[1].successors.is_empty());
+        }
+        // A jump straight to the syscall skips the `$v1` setup.
+        let graph = graph(&[0x0800_0404, 0, 0, 0x2403_0004, 0x0000_000c, JR_RA, 0]);
+        assert_eq!(graph.status, AnalysisStatus::Partial);
     }
 
     #[test]

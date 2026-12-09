@@ -1411,6 +1411,33 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 destination,
                 cr_field,
             } => self.power_float(*op, *single, operands, destination.as_ref(), *cr_field)?,
+            Effect::R5900Vector {
+                op,
+                mask,
+                destination,
+                sources,
+            } => {
+                if !crate::ir::r5900_vector_valid(*op, *mask, destination, sources) {
+                    return Err(Stop::Unmodeled("malformed R5900 vector effect".to_owned()));
+                }
+                let mut values = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let bits = crate::ir::r5900_vector_source_bits(source).unwrap_or(128);
+                    values.push((self.value(source)?, bits));
+                }
+                let old = self.machine.read_slice(destination);
+                let Some(result) = crate::ir::r5900_vector_eval(*op, *mask, old, &values) else {
+                    return Err(Stop::Unmodeled(format!("malformed r5900_v{}", op.name())));
+                };
+                self.write_slice(destination, result);
+            }
+            // The kernel call's trap, or the control register's bounded
+            // effects beside it, stop the emulator.
+            Effect::R5900System { source, .. } => {
+                if let Some(source) = source {
+                    self.value(source)?;
+                }
+            }
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "effect {} is not evaluated by the emulator",

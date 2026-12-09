@@ -527,7 +527,9 @@ fn r5900_upper_observed_map(function: &Function) -> (bool, Vec<bool>) {
                                 IntrinsicDef::Effect { effect, .. }
                                     if matches!(
                                         effect.as_ref(),
-                                        Effect::R5900Unaligned { .. } | Effect::R5900Float { .. }
+                                        Effect::R5900Unaligned { .. }
+                                            | Effect::R5900Float { .. }
+                                            | Effect::R5900System { .. }
                                     )
                             )
                         });
@@ -908,6 +910,29 @@ impl Printer<'_> {
                     .effects
                     .iter()
                     .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            })
+    }
+
+    /// Whether the block ends at a PS2 kernel call that never returns: its
+    /// intrinsic line already shows where the path ends.
+    fn ends_in_r5900_exit(&self, block: BlockId) -> bool {
+        let block = &self.function.blocks[block as usize];
+        block.insn_count > 0
+            && super::original_instruction(
+                self.ir,
+                self.function,
+                block.first_insn + block.insn_count - 1,
+            )
+            .is_some_and(|instruction| {
+                instruction.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::R5900System {
+                            op: crate::ir::R5900SystemOp::ExitSyscall,
+                            ..
+                        }
+                    )
+                })
             })
     }
 
@@ -3381,6 +3406,72 @@ impl Printer<'_> {
                 }
             }
             first = !printed_any;
+        } else if let Effect::R5900Vector {
+            op,
+            mask,
+            destination,
+            sources,
+        } = effect.as_ref()
+        {
+            let text = format!(
+                "__r5900_v{}_{}",
+                crate::ir::r5900_vector_name(*op),
+                crate::ir::r5900_lane_mask_name(*mask)
+            );
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            for source in sources {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                self.r5900_float_source(line, source, reads, args);
+            }
+            if *mask != 15 {
+                // The lanes outside the mask keep the destination's value.
+                line.text.push_str(", keep=");
+                self.r5900_float_source(
+                    line,
+                    &IrValue::Read {
+                        location: Box::new(Location::Register {
+                            slice: destination.clone(),
+                        }),
+                    },
+                    reads,
+                    args,
+                );
+            }
+        } else if let Effect::R5900System {
+            op,
+            immediate,
+            source,
+        } = effect.as_ref()
+        {
+            let text = op.intrinsic(*immediate);
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            if let Some(source) = source {
+                first = false;
+                self.r5900_float_source(line, source, reads, args);
+            }
+            for root in op.argument_registers(*immediate) {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                self.r5900_float_source(
+                    line,
+                    &IrValue::Read {
+                        location: Box::new(Location::Register {
+                            slice: crate::ir::RegisterSlice {
+                                root: (*root).into(),
+                                low_bit: 0,
+                                bits: 64,
+                            },
+                        }),
+                    },
+                    reads,
+                    args,
+                );
+            }
         } else if let Effect::R5900Float { op, sources, .. } = effect.as_ref() {
             let text = format!("__r5900_{}", op.name());
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
@@ -3389,33 +3480,7 @@ impl Printer<'_> {
                 if !std::mem::replace(&mut first, false) {
                     line.text.push_str(", ");
                 }
-                match source {
-                    crate::ir::Value::Constant { value, .. } => {
-                        let _ = write!(line.text, "{value:#x}");
-                    }
-                    crate::ir::Value::Read { location } => {
-                        if let crate::ir::Location::Register { slice } = location.as_ref()
-                            && let Some(arg) =
-                                reads.iter().zip(args.iter()).find_map(|(&var, &arg)| {
-                                    (function.var_name(var) == slice.root).then_some(arg)
-                                })
-                        {
-                            if slice.low_bit != 0 {
-                                line.text.push_str("(uint32_t)(");
-                                self.operand(line, arg, SHIFT);
-                                let _ = write!(line.text, " >> {})", slice.low_bit);
-                            } else if function.value(arg).bits > u16::from(slice.bits) {
-                                line.text.push_str("(uint32_t)");
-                                self.operand(line, arg, UNARY);
-                            } else {
-                                self.operand(line, arg, TERNARY + 1);
-                            }
-                        } else {
-                            line.text.push_str("__invalid_intrinsic()");
-                        }
-                    }
-                    _ => line.text.push_str("__invalid_intrinsic()"),
-                }
+                self.r5900_float_source(line, source, reads, args);
             }
         } else if let Effect::R5900Unaligned {
             op,
@@ -3513,6 +3578,53 @@ impl Printer<'_> {
             if let Some(&(bind, _)) = results.first() {
                 let _ = write!(line.text, ".{}", written(bind));
             }
+        }
+    }
+
+    /// One source of an R5900 COP1 or VU0 intrinsic: a literal, the vector
+    /// constant of `$vf0`, or a register (a lane of a vector register is
+    /// shifted down; a wider value is narrowed to the slice).
+    fn r5900_float_source(
+        &mut self,
+        line: &mut Line,
+        source: &IrValue,
+        reads: &[super::hir::VarId],
+        args: &[ValueId],
+    ) {
+        let function = self.function;
+        match source {
+            IrValue::Constant { value, .. } => {
+                let _ = write!(line.text, "{value:#x}");
+            }
+            // `$vf0`: (0.0, 0.0, 0.0, 1.0f).
+            IrValue::Binary {
+                op: BinaryOp::ShiftLeft,
+                bits: 128,
+                ..
+            } => {
+                let _ = write!(line.text, "{:#x}", 0x3f80_0000_u128 << 96);
+            }
+            IrValue::Read { location } => {
+                if let Location::Register { slice } = location.as_ref()
+                    && let Some(arg) = reads.iter().zip(args.iter()).find_map(|(&var, &arg)| {
+                        (function.var_name(var) == slice.root).then_some(arg)
+                    })
+                {
+                    if slice.low_bit != 0 {
+                        let _ = write!(line.text, "(uint{}_t)(", slice.bits);
+                        self.operand(line, arg, SHIFT);
+                        let _ = write!(line.text, " >> {})", slice.low_bit);
+                    } else if function.value(arg).bits > u16::from(slice.bits) {
+                        let _ = write!(line.text, "(uint{}_t)", slice.bits);
+                        self.operand(line, arg, UNARY);
+                    } else {
+                        self.operand(line, arg, TERNARY + 1);
+                    }
+                } else {
+                    line.text.push_str("__invalid_intrinsic()");
+                }
+            }
+            _ => line.text.push_str("__invalid_intrinsic()"),
         }
     }
 
@@ -4452,6 +4564,9 @@ impl Printer<'_> {
                     Basis::Derived,
                 );
                 line.text.push_str("(); /* inferred after call */");
+            }
+            Terminator::NoReturn if self.ends_in_r5900_exit(block) => {
+                line.text.push_str("/* does not return */");
             }
             Terminator::NoReturn => {
                 self.token(line, "__trap", TokenKind::Keyword, origin, Basis::Derived);

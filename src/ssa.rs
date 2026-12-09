@@ -922,6 +922,42 @@ fn effect_access(
             value_reads(sources, &mut access.reads, remaining_nodes)?;
             access.writes = Writes::One(register(&destination.root));
         }
+        Effect::R5900Vector {
+            op,
+            mask,
+            destination,
+            sources,
+        } => {
+            if schema_version < crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+                || !crate::ir::r5900_vector_valid(*op, *mask, destination, sources)
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(sources, &mut access.reads, remaining_nodes)?;
+            let root = register(&destination.root);
+            if *mask != 15 {
+                // The lanes outside the mask keep their value.
+                access.reads.insert(root.clone());
+            }
+            access.writes = Writes::One(root);
+        }
+        Effect::R5900System {
+            op,
+            immediate,
+            source,
+        } => {
+            if schema_version < crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+                || !op.valid(*immediate, source.as_ref())
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(source.iter(), &mut access.reads, remaining_nodes)?;
+            access.reads.extend(
+                op.argument_registers(*immediate)
+                    .iter()
+                    .map(|root| register(root)),
+            );
+        }
         Effect::R5900Unaligned {
             op,
             address,
