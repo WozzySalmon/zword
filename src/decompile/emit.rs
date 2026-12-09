@@ -1585,6 +1585,26 @@ fn inline_conversions(
                     a,
                     b,
                 ) if matches!(function.value(*b).op, Op::Const(_)) => (*a, true),
+                _ if power_float_rules(function)
+                    && let Some(inner) = whole_byte_swap(function, id) =>
+                {
+                    if fixed(inner, kind, var_of) {
+                        kind[slot] = Kind::Trivial;
+                        var_of[slot] = NONE;
+                    } else if kind[inner as usize] == Kind::Fold
+                        && function.value(inner).class == Class::Int
+                    {
+                        // Move the variable from the unwrapped ByteSwap to
+                        // its inner value so big-endian stores print the
+                        // variable once without a dead ByteSwap temporary or
+                        // duplicated loads.
+                        kind[inner as usize] = Kind::Var;
+                        var_of[inner as usize] = var;
+                        kind[slot] = Kind::Trivial;
+                        var_of[slot] = NONE;
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let total = size[operand as usize]

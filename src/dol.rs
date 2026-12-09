@@ -282,12 +282,12 @@ fn scan_small_data(
     read_word: &impl Fn(u64) -> Option<u32>,
     registers: &mut [Option<u64>; 32],
     budget: &mut usize,
-) {
+) -> bool {
     let mut pc = start;
     while *budget > 0 {
         *budget -= 1;
         let Some(word) = read_word(pc) else {
-            return;
+            return false;
         };
         let rt = ((word >> 21) & 31) as usize;
         let ra = ((word >> 16) & 31) as usize;
@@ -310,15 +310,21 @@ fn scan_small_data(
             18 => {
                 let link = word & 1 != 0;
                 if !link || word & 2 != 0 || depth > 0 {
-                    return;
+                    return false;
                 }
                 let offset = i64::from(((word & 0x03ff_fffc) << 6) as i32 >> 6);
                 let target = wrap(pc.wrapping_add_signed(offset));
-                scan_small_data(target, depth + 1, read_word, registers, budget);
+                let returned = scan_small_data(target, depth + 1, read_word, registers, budget);
                 // A call may change every volatile register; r2 and r13
-                // are dedicated by the EABI.
+                // are dedicated by the EABI. If the helper stopped early
+                // (nested call, branch, or unmodeled op), stop scanning the
+                // caller too so later instructions are not scanned with
+                // stale register state.
                 for register in [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
                     registers[register] = None;
+                }
+                if !returned {
+                    return false;
                 }
             }
             // Loads: the destination (and the base of an update form).
@@ -351,16 +357,17 @@ fn scan_small_data(
                     let rb = ((word >> 11) & 31) as usize;
                     registers[ra] = if rt == rb { registers[rt] } else { None };
                 }
-                _ => return,
+                _ => return false,
             },
             // blr returns from a helper; anything else ends the scan.
-            19 if word == 0x4e80_0020 => return,
+            19 if word == 0x4e80_0020 => return true,
             // isync
             19 if word == 0x4c00_012c => {}
-            _ => return,
+            _ => return false,
         }
         pc = wrap(pc.wrapping_add(4));
     }
+    false
 }
 
 #[cfg(test)]

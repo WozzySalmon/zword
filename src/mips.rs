@@ -38,15 +38,16 @@ pub(crate) fn is_r5900_file(path: &Path) -> bool {
 /// PS2 EE BIOS syscalls invoked via `addiu $v1, $zero, N; syscall`. Most
 /// positive (0..=255) and negative interrupt-safe (-255..=-1) syscalls return
 /// to the following instruction; process/thread exits (`Exit` 4,
-/// `_ExceptionEpilogue` 5, `LoadExecPS2` 6, `ExecPS2` 7, `ExitThread` 35,
-/// `ExitDeleteThread` 36, and their negative interrupt-safe aliases) do not.
+/// `ResumeIntrDispatch` 5, `LoadExecPS2` 6, `ExecPS2` 7, `ExitThread` 35,
+/// `ExitDeleteThread` 36, `ExecOSD` 0x7b, and their negative interrupt-safe
+/// aliases) do not.
 pub(crate) fn r5900_setup_syscall(previous: u32, current: u32) -> Option<i16> {
     if current != 0x0000_000c || previous >> 16 != 0x2403 {
         return None;
     }
     let imm = (previous as u16) as i16;
     let abs = imm.unsigned_abs();
-    if abs <= 255 && !matches!(abs, 4 | 5 | 6 | 7 | 35 | 36) {
+    if abs <= 255 && !matches!(abs, 4 | 5 | 6 | 7 | 35 | 36 | 0x7b) {
         Some(imm)
     } else {
         None
@@ -54,14 +55,14 @@ pub(crate) fn r5900_setup_syscall(previous: u32, current: u32) -> Option<i16> {
 }
 
 /// `addiu $v1, $zero, N; syscall` for a PS2 kernel call that never
-/// returns (`Exit` 4, `LoadExecPS2` 5, `ExecPS2` 6, `ExecOSD` 7,
-/// `ExitThread` 35, `ExitDeleteThread` 36): `N`.
+/// returns (`Exit` 4, `LoadExecPS2` 6, `ExecPS2` 7, `ExitThread` 35,
+/// `ExitDeleteThread` 36, `ExecOSD` 0x7b): `N`.
 pub(crate) fn r5900_exit_syscall(previous: u32, current: u32) -> Option<u16> {
     if current != 0x0000_000c || previous >> 16 != 0x2403 {
         return None;
     }
     let number = previous as u16;
-    matches!(number, 4 | 5 | 6 | 7 | 35 | 36).then_some(number)
+    matches!(number, 4 | 6 | 7 | 35 | 36 | 0x7b).then_some(number)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

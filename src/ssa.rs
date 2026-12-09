@@ -1281,13 +1281,17 @@ fn effect_access(
             operands,
             destination,
             cr_field,
+            duplicate_ps1,
             ..
         } => {
             let valid = operands.len() == op.operand_count()
                 && if op.is_comparison() {
-                    destination.is_none() && cr_field.is_some_and(|field| field < 8)
+                    !*duplicate_ps1
+                        && destination.is_none()
+                        && cr_field.is_some_and(|field| field < 8)
                 } else if op.is_store() {
-                    cr_field.is_none()
+                    !*duplicate_ps1
+                        && cr_field.is_none()
                         && matches!(destination, Some(Location::Memory { bits, .. })
                             if Some(*bits) == op.store_bits())
                 } else {
@@ -1298,6 +1302,8 @@ fn effect_access(
                                 if slice.low_bit == 0
                                     && slice.bits == 64
                                     && crate::power_ir::is_float_root(&slice.root)
+                                    && (!*duplicate_ps1
+                                        || crate::power_ir::ps1_root_for(&slice.root).is_some())
                         )
                 };
             if !valid {
@@ -1307,7 +1313,14 @@ fn effect_access(
             if let Some(dest) = destination {
                 match dest {
                     Location::Register { slice } => {
-                        access.writes = Writes::One(register(&slice.root));
+                        if *duplicate_ps1
+                            && let Some(ps1) = crate::power_ir::ps1_root_for(&slice.root)
+                        {
+                            access.writes =
+                                Writes::Many(Box::new([register(&slice.root), register(ps1)]));
+                        } else {
+                            access.writes = Writes::One(register(&slice.root));
+                        }
                     }
                     Location::Memory { address, .. } => {
                         address_reads(address, &mut access.reads);

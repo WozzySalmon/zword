@@ -1410,7 +1410,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 operands,
                 destination,
                 cr_field,
-            } => self.power_float(*op, *single, operands, destination.as_ref(), *cr_field)?,
+                duplicate_ps1,
+            } => self.power_float(
+                *op,
+                *single,
+                operands,
+                destination.as_ref(),
+                *cr_field,
+                *duplicate_ps1,
+            )?,
             Effect::R5900Vector {
                 op,
                 mask,
@@ -2174,6 +2182,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         operands: &[Value],
         destination: Option<&Location>,
         cr_field: Option<u8>,
+        duplicate_ps1: bool,
     ) -> Result<(), Stop> {
         self.notes.float = true;
         if operands.len() != op.operand_count() {
@@ -2351,78 +2360,90 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 if let Some(nan) = propagated {
                     let quiet = nan | (1 << 51);
                     let rounds_single = single || op == PowerFloatOp::RoundSingle;
-                    self.write_slice(
-                        slice,
-                        u128::from(if rounds_single {
-                            quiet & !((1_u64 << 29) - 1)
-                        } else {
-                            quiet
-                        }),
-                    );
-                    return Ok(());
-                }
-                // Single-precision fused forms round once, from the exact
-                // `a * c ± b` (`fused_single`); other single forms round the
-                // double result, which is exact for one operation on
-                // operands that are singles already.
-                let fused = |a: f64, c: f64, b: f64| {
-                    if single {
-                        fused_single(a, c, b)
+                    if rounds_single {
+                        quiet & !((1_u64 << 29) - 1)
                     } else {
-                        a.mul_add(c, b)
+                        quiet
                     }
-                };
-                let mut result = match op {
-                    PowerFloatOp::Add => d(0)? + d(1)?,
-                    PowerFloatOp::Subtract => d(0)? - d(1)?,
-                    PowerFloatOp::Multiply => d(0)? * d(1)?,
-                    PowerFloatOp::Divide => d(0)? / d(1)?,
-                    PowerFloatOp::FusedMultiplyAdd => fused(d(0)?, d(1)?, d(2)?),
-                    PowerFloatOp::FusedMultiplySubtract => fused(d(0)?, d(1)?, -d(2)?),
-                    PowerFloatOp::NegatedFusedMultiplyAdd => {
-                        let r = fused(d(0)?, d(1)?, d(2)?);
-                        if r.is_nan() { r } else { -r }
-                    }
-                    PowerFloatOp::NegatedFusedMultiplySubtract => {
-                        let r = fused(d(0)?, d(1)?, -d(2)?);
-                        if r.is_nan() { r } else { -r }
-                    }
-                    PowerFloatOp::SquareRoot => d(0)?.sqrt(),
-                    PowerFloatOp::ReciprocalEstimate => 1.0 / d(0)?,
-                    PowerFloatOp::ReciprocalSqrtEstimate => 1.0 / d(0)?.sqrt(),
-                    PowerFloatOp::RoundSingle => f64::from(d(0)? as f32),
-                    PowerFloatOp::RoundNearest => d(0)?.round(),
-                    PowerFloatOp::RoundZero => d(0)?.trunc(),
-                    PowerFloatOp::RoundPlusInf => d(0)?.ceil(),
-                    PowerFloatOp::RoundMinusInf => d(0)?.floor(),
-                    PowerFloatOp::WidenSingle
-                    | PowerFloatOp::NarrowSingleStore { .. }
-                    | PowerFloatOp::PairedSingleStore { .. }
-                    | PowerFloatOp::Select
-                    | PowerFloatOp::Negate
-                    | PowerFloatOp::Abs
-                    | PowerFloatOp::NegateAbs
-                    | PowerFloatOp::CopySign
-                    | PowerFloatOp::ToInt32 { .. }
-                    | PowerFloatOp::ToInt64 { .. }
-                    | PowerFloatOp::FromInt64 { .. }
-                    | PowerFloatOp::CompareUnordered
-                    | PowerFloatOp::CompareOrdered => unreachable!(),
-                };
-                if single && !result.is_nan() {
-                    result = f64::from(result as f32);
-                }
-                // No operand was a NaN: a NaN result is one the invalid
-                // operation generates (`inf - inf`, `0 * inf`, `sqrt(-1)`),
-                // the default quiet NaN.
-                if result.is_nan() {
-                    PPC_DEFAULT_QNAN
                 } else {
-                    result.to_bits()
+                    // Single-precision fused forms round once, from the exact
+                    // `a * c ± b` (`fused_single`); other single forms round the
+                    // double result, which is exact for one operation on
+                    // operands that are singles already.
+                    let fused = |a: f64, c: f64, b: f64| {
+                        if single {
+                            fused_single(a, c, b)
+                        } else {
+                            a.mul_add(c, b)
+                        }
+                    };
+                    let mut result = match op {
+                        PowerFloatOp::Add => d(0)? + d(1)?,
+                        PowerFloatOp::Subtract => d(0)? - d(1)?,
+                        PowerFloatOp::Multiply => d(0)? * d(1)?,
+                        PowerFloatOp::Divide => d(0)? / d(1)?,
+                        PowerFloatOp::FusedMultiplyAdd => fused(d(0)?, d(1)?, d(2)?),
+                        PowerFloatOp::FusedMultiplySubtract => fused(d(0)?, d(1)?, -d(2)?),
+                        PowerFloatOp::NegatedFusedMultiplyAdd => {
+                            let r = fused(d(0)?, d(1)?, d(2)?);
+                            if r.is_nan() { r } else { -r }
+                        }
+                        PowerFloatOp::NegatedFusedMultiplySubtract => {
+                            let r = fused(d(0)?, d(1)?, -d(2)?);
+                            if r.is_nan() { r } else { -r }
+                        }
+                        PowerFloatOp::SquareRoot => d(0)?.sqrt(),
+                        PowerFloatOp::ReciprocalEstimate => 1.0 / d(0)?,
+                        PowerFloatOp::ReciprocalSqrtEstimate => 1.0 / d(0)?.sqrt(),
+                        PowerFloatOp::RoundSingle => f64::from(d(0)? as f32),
+                        PowerFloatOp::RoundNearest => d(0)?.round(),
+                        PowerFloatOp::RoundZero => d(0)?.trunc(),
+                        PowerFloatOp::RoundPlusInf => d(0)?.ceil(),
+                        PowerFloatOp::RoundMinusInf => d(0)?.floor(),
+                        PowerFloatOp::WidenSingle
+                        | PowerFloatOp::NarrowSingleStore { .. }
+                        | PowerFloatOp::PairedSingleStore { .. }
+                        | PowerFloatOp::Select
+                        | PowerFloatOp::Negate
+                        | PowerFloatOp::Abs
+                        | PowerFloatOp::NegateAbs
+                        | PowerFloatOp::CopySign
+                        | PowerFloatOp::ToInt32 { .. }
+                        | PowerFloatOp::ToInt64 { .. }
+                        | PowerFloatOp::FromInt64 { .. }
+                        | PowerFloatOp::CompareUnordered
+                        | PowerFloatOp::CompareOrdered => unreachable!(),
+                    };
+                    if single && !result.is_nan() {
+                        result = f64::from(result as f32);
+                    }
+                    // No operand was a NaN: a NaN result is one the invalid
+                    // operation generates (`inf - inf`, `0 * inf`, `sqrt(-1)`),
+                    // the default quiet NaN.
+                    if result.is_nan() {
+                        PPC_DEFAULT_QNAN
+                    } else {
+                        result.to_bits()
+                    }
                 }
             }
         };
         self.write_slice(slice, u128::from(encoded));
+        if duplicate_ps1 {
+            let Some(ps1) = crate::power_ir::ps1_root_for(&slice.root) else {
+                return Err(Stop::Unmodeled(
+                    "PowerPC duplicate_ps1 destination is not a ps0 FPR".to_owned(),
+                ));
+            };
+            self.write_slice(
+                &crate::ir::RegisterSlice {
+                    root: ps1.to_owned().into(),
+                    low_bit: 0,
+                    bits: 64,
+                },
+                u128::from(encoded),
+            );
+        }
         Ok(())
     }
 

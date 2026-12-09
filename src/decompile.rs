@@ -1122,6 +1122,7 @@ fn render_instructions(
                     single,
                     operands,
                     destination,
+                    duplicate_ps1,
                     ..
                 } => {
                     let args: Vec<_> = operands
@@ -1142,6 +1143,9 @@ fn render_instructions(
                             let rhs = format!("{name}({})", args.join(", "));
                             match binding.writes.as_slice() {
                                 [single_write] => format!("d{single_write} = {rhs};"),
+                                [ps0, ps1] if *duplicate_ps1 => {
+                                    format!("(d{ps0}, d{ps1}) = {rhs};")
+                                }
                                 [lt, gt, eq, so] if op.is_comparison() => {
                                     format!("(d{lt}, d{gt}, d{eq}, d{so}) = {rhs};")
                                 }

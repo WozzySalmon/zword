@@ -2317,10 +2317,13 @@ impl std::fmt::Display for StaleArtifact {
 
 impl std::error::Error for StaleArtifact {}
 
-/// `error` as `StaleArtifact` when the artifact's profile is not frozen,
+/// `error` as `StaleArtifact` when the artifact's profile (or its base row,
+/// for twin ids like call-site-evidence and readable twins) is not frozen,
 /// otherwise unchanged: for a frozen profile a mismatch is a defect.
 fn stale_unless_frozen(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
-    if UNFROZEN_PROFILES.contains(&semantic_profile) {
+    if UNFROZEN_PROFILES.contains(&semantic_profile)
+        || UNFROZEN_PROFILES.contains(&profile::base_profile_id(semantic_profile))
+    {
         StaleArtifact {
             semantic_profile,
             reason: format!("{error:#}"),
@@ -7553,5 +7556,34 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn stale_unless_frozen_matches_unfrozen_twins_but_keeps_frozen_profiles_strict() {
+        let r5900_base = profile::R5900_QUADWORD_MEMORY_PROFILE;
+        let r5900_twin = profile::with_call_site_evidence(profile::r5900_quadword_memory()).id;
+        assert_ne!(r5900_twin, r5900_base);
+        assert!(
+            stale_unless_frozen(r5900_base, anyhow::anyhow!("mismatch"))
+                .downcast_ref::<StaleArtifact>()
+                .is_some()
+        );
+        assert!(
+            stale_unless_frozen(r5900_twin, anyhow::anyhow!("mismatch"))
+                .downcast_ref::<StaleArtifact>()
+                .is_some()
+        );
+        let frozen_base = profile::MIPS_HI_LO_PROFILE;
+        let frozen_twin = profile::with_call_site_evidence(profile::pre_ppu_condition()).id;
+        assert!(
+            stale_unless_frozen(frozen_base, anyhow::anyhow!("mismatch"))
+                .downcast_ref::<StaleArtifact>()
+                .is_none()
+        );
+        assert!(
+            stale_unless_frozen(frozen_twin, anyhow::anyhow!("mismatch"))
+                .downcast_ref::<StaleArtifact>()
+                .is_none()
+        );
     }
 }

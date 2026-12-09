@@ -160,6 +160,14 @@ pub(crate) fn is_float_root(root: &str) -> bool {
     FPRS.contains(&root) || PS1_FPRS.contains(&root)
 }
 
+/// The Gekko/Broadway paired-single slot-1 root corresponding to a ps0 FPR
+/// root (`ppc_f{n}` -> `ppc_ps1_f{n}`).
+pub(crate) fn ps1_root_for(root: &str) -> Option<&'static str> {
+    FPRS.iter()
+        .position(|&name| name == root)
+        .map(|index| PS1_FPRS[index])
+}
+
 pub(crate) fn names(variant: Variant) -> &'static Names {
     if variant.wide() { &NAMES64 } else { &NAMES32 }
 }
@@ -641,10 +649,14 @@ impl Lifter {
                 Effect::PowerFloat {
                     destination,
                     cr_field,
+                    duplicate_ps1,
                     ..
                 } => {
                     if let Some(Location::Register { slice }) = destination {
                         written.push(slice.root.as_str());
+                        if *duplicate_ps1 && let Some(ps1) = ps1_root_for(slice.root.as_str()) {
+                            written.push(ps1);
+                        }
                     }
                     if let Some(field) = cr_field {
                         let base = 4 * usize::from(*field & 7);
@@ -1326,7 +1338,8 @@ impl Lifter {
     /// D-form scalar floating-point loads and stores (`lfs*`, `lfd*`, `stfs*`, `stfd*`).
     fn float_memory(&self, word: u32, instruction: &Insn) -> Lifted {
         let (displacement, base) = mem(instruction)?;
-        let fpr = reg(FPRS[usize::from(rt(word))], 0, 64);
+        let frs = usize::from(rt(word));
+        let fpr = reg(FPRS[frs], 0, 64);
         let address = self.address(base, displacement);
         let big_endian = !self.variant.little_endian();
         let mut effects = match instruction.mnemonic {
@@ -1336,6 +1349,7 @@ impl Lifter {
                 operands: vec![self.load(address, 32, false)],
                 destination: Some(fpr),
                 cr_field: None,
+                duplicate_ps1: self.variant.is_gekko(),
             }],
             "lfd" | "lfdu" => vec![write_loc(fpr, self.load(address, 64, false))],
             "stfs" | "stfsu" => vec![Effect::PowerFloat {
@@ -1344,6 +1358,7 @@ impl Lifter {
                 operands: vec![read_loc(fpr)],
                 destination: Some(Location::Memory { address, bits: 32 }),
                 cr_field: None,
+                duplicate_ps1: false,
             }],
             "stfd" | "stfdu" => vec![self.store(address, 64, read_loc(fpr), false)],
             _ => return None,
@@ -1408,6 +1423,7 @@ impl Lifter {
                         bits: 64,
                     }),
                     cr_field: None,
+                    duplicate_ps1: false,
                 }
             } else {
                 Effect::PowerFloat {
@@ -1419,6 +1435,7 @@ impl Lifter {
                         bits: 32,
                     }),
                     cr_field: None,
+                    duplicate_ps1: false,
                 }
             });
         } else {
@@ -1428,6 +1445,7 @@ impl Lifter {
                 operands: vec![self.load(address.clone(), 32, false)],
                 destination: Some(fpr),
                 cr_field: None,
+                duplicate_ps1: false,
             });
             effects.push(if w_bit == 0 {
                 Effect::PowerFloat {
@@ -1436,6 +1454,7 @@ impl Lifter {
                     operands: vec![self.load(offset_address(&address, 4), 32, false)],
                     destination: Some(ps1),
                     cr_field: None,
+                    duplicate_ps1: false,
                 }
             } else {
                 write_loc(ps1, self.c(1.0_f64.to_bits()))
@@ -1476,6 +1495,7 @@ impl Lifter {
                 operands: vec![fa, fb],
                 destination: None,
                 cr_field: Some(field),
+                duplicate_ps1: false,
             }]);
         }
         // Record forms (Rc = 1) copy FPSCR exception summary into CR1; keep opaque.
@@ -1611,6 +1631,7 @@ impl Lifter {
                 operands,
                 destination: Some(fd),
                 cr_field: None,
+                duplicate_ps1: self.variant.is_gekko() && single,
             }],
         ))
     }
@@ -2102,6 +2123,7 @@ impl Lifter {
                         operands: vec![self.load(address, 32, false)],
                         destination: Some(fpr),
                         cr_field: None,
+                        duplicate_ps1: self.variant.is_gekko(),
                     }],
                     "stfsx" | "stfsux" => vec![Effect::PowerFloat {
                         op: PowerFloatOp::NarrowSingleStore { big_endian },
@@ -2109,6 +2131,7 @@ impl Lifter {
                         operands: vec![read_loc(fpr)],
                         destination: Some(Location::Memory { address, bits: 32 }),
                         cr_field: None,
+                        duplicate_ps1: false,
                     }],
                     "lfdx" | "lfdux" => vec![write_loc(fpr, self.load(address, 64, false))],
                     _ => vec![self.store(address, 64, read_loc(fpr), false)],
@@ -2607,6 +2630,64 @@ mod tests {
                 ))
                 .count(),
             2
+        );
+    }
+
+    /// On Gekko/Broadway, `lfs*` and single-precision arithmetic fill both
+    /// ps0 and ps1, so a following `psq_st` (W = 0) stores the same value to
+    /// both words rather than a stale `ppc_ps1_f*` entry value, and leaves no
+    /// dead `__byte_swap_lane_bits32_32` temporaries. `lfd` and `fmr` write
+    /// ps0 alone.
+    #[test]
+    fn gekko_single_ops_fill_ps1_and_psq_st_omits_dead_byte_swaps() {
+        // lfs f0, 0(r4); psq_st f0, 0(r3), 0, 0; psq_st f0, 8(r3), 0, 0; blr
+        let text = decompiled(
+            Variant::Ppc32Gekko,
+            crate::dol::FORMAT,
+            &[
+                (lfs(0, 4, 0), "next"),
+                (0xf003_0000, "next"), // psq_st f0, 0(r3), 0, 0
+                (0xf003_0008, "next"), // psq_st f0, 8(r3), 0, 0
+                BLR,
+            ],
+        );
+        assert!(
+            !text.contains("ppc_ps1_f0") && !text.contains("ppc_f0"),
+            "lfs must fill both ps0 and ps1 on Gekko:\n{text}"
+        );
+        assert!(
+            !text.contains("__byte_swap_lane_bits32_32"),
+            "psq_st must not print dead byte-swap temporaries:\n{text}"
+        );
+        // fadds f0, f1, f2; psq_st f0, 0(r3), 0, 0; blr
+        let fadds_text = decompiled(
+            Variant::Ppc32Gekko,
+            crate::dol::FORMAT,
+            &[
+                (0xec01_102a, "next"), // fadds f0, f1, f2
+                (0xf003_0000, "next"), // psq_st f0, 0(r3), 0, 0
+                BLR,
+            ],
+        );
+        assert!(
+            fadds_text.contains("&ppc_ps1_f0=")
+                && !fadds_text.contains("__ppc_double_to_single(ppc_ps1_f0)")
+                && !fadds_text.contains("__ppc_double_to_single(ppc_f0)"),
+            "fadds must fill both ps0 and ps1 on Gekko:\n{fadds_text}"
+        );
+        // fmr f0, f1; psq_st f0, 0(r3), 0, 0; blr leaves ps1 untouched.
+        let fmr_text = decompiled(
+            Variant::Ppc32Gekko,
+            crate::dol::FORMAT,
+            &[
+                (0xfc00_0890, "next"), // fmr f0, f1
+                (0xf003_0000, "next"), // psq_st f0, 0(r3), 0, 0
+                BLR,
+            ],
+        );
+        assert!(
+            fmr_text.contains("__ppc_double_to_single(ppc_ps1_f0)"),
+            "fmr must not fill ps1 on Gekko:\n{fmr_text}"
         );
     }
 

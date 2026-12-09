@@ -2469,6 +2469,7 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination: Some(Location::Register { slice }),
                 cr_field: None,
+                duplicate_ps1,
                 ..
             } if schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION => {
                 let [operand] = operands.as_slice() else {
@@ -2483,7 +2484,22 @@ impl<S: Sink> Lower<'_, S> {
                 let raw = self.value(operand, 0)?;
                 let raw = self.fit(raw, 32)?;
                 let widened = self.value_op(ValueOp::PowerSingle { widen: true }, &[raw], 64)?;
-                self.write_slice(slice, widened, false)
+                self.write_slice(slice, widened, false)?;
+                if *duplicate_ps1 {
+                    let Some(ps1) = crate::power_ir::ps1_root_for(&slice.root) else {
+                        return Err(Stop::Malformed);
+                    };
+                    self.write_slice(
+                        &RegisterSlice {
+                            root: ps1.to_owned().into(),
+                            low_bit: 0,
+                            bits: 64,
+                        },
+                        widened,
+                        false,
+                    )?;
+                }
+                Ok(())
             }
             Effect::PowerFloat {
                 op:
@@ -3239,13 +3255,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             operands,
             destination,
             cr_field,
+            duplicate_ps1,
             ..
         } => {
             let valid = operands.len() == op.operand_count()
                 && if op.is_comparison() {
-                    destination.is_none() && cr_field.is_some_and(|field| field < 8)
+                    !*duplicate_ps1
+                        && destination.is_none()
+                        && cr_field.is_some_and(|field| field < 8)
                 } else if op.is_store() {
-                    cr_field.is_none()
+                    !*duplicate_ps1
+                        && cr_field.is_none()
                         && matches!(destination, Some(Location::Memory { bits, .. })
                             if Some(*bits) == op.store_bits())
                 } else {
@@ -3256,6 +3276,8 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                                 if slice.low_bit == 0
                                     && slice.bits == 64
                                     && crate::power_ir::is_float_root(&slice.root)
+                                    && (!*duplicate_ps1
+                                        || crate::power_ir::ps1_root_for(&slice.root).is_some())
                         )
                 };
             if !valid {
@@ -3268,6 +3290,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     reads.insert(Variable::Memory);
                 }
                 writes.push(output);
+                if *duplicate_ps1
+                    && let Location::Register { slice } = dest
+                    && let Some(ps1) = crate::power_ir::ps1_root_for(&slice.root)
+                {
+                    writes.push(register(ps1));
+                }
             } else if let Some(field) = cr_field {
                 let base = 4 * usize::from(*field);
                 for bit in 0..4 {

@@ -97,6 +97,7 @@ struct Traversal<'a, S> {
     leaders: BTreeSet<u64>,
     slots: BTreeSet<u64>,
     resumed_syscalls: BTreeSet<u64>,
+    exit_syscalls: BTreeSet<u64>,
     calls: BTreeMap<u64, u64>,
     queue: VecDeque<u64>,
     warnings: Vec<String>,
@@ -183,6 +184,7 @@ fn analyze_profile(
         leaders: BTreeSet::from([entry]),
         slots: BTreeSet::new(),
         resumed_syscalls: BTreeSet::new(),
+        exit_syscalls: BTreeSet::new(),
         calls: BTreeMap::new(),
         queue: VecDeque::from([entry]),
         warnings: Vec::new(),
@@ -345,6 +347,9 @@ impl<S: CodeSource> Traversal<'_, S> {
                         && previous
                             .and_then(|word| mips::r5900_exit_syscall(word, raw_word))
                             .is_some();
+                    if r5900_exit {
+                        self.exit_syscalls.insert(pc);
+                    }
                     if !matches!(self.profile, Profile::Mips(_)) && !r5900_break && !r5900_exit {
                         self.warn(format!("unresolved {architecture} exception at 0x{pc:x}"));
                     }
@@ -520,7 +525,7 @@ impl<S: CodeSource> Traversal<'_, S> {
     }
 
     fn enqueue_successor(&mut self, pc: u64, target: u64) -> bool {
-        if self.resumed_syscalls.contains(&target) {
+        if self.resumed_syscalls.contains(&target) || self.exit_syscalls.contains(&target) {
             self.warn(format!(
                 "unexplored R5900 successor 0x{target:x} of 0x{pc:x} skips the syscall setup"
             ));
@@ -661,7 +666,7 @@ mod tests {
 
     #[test]
     fn r5900_exit_syscalls_end_the_path_without_a_warning() {
-        for code in [4_u32, 5, 6, 7, 35, 36] {
+        for code in [4_u32, 6, 7, 35, 36, 0x7b] {
             let graph = graph(&[0x2403_0000 | code, 0x0000_000c, JR_RA, 0]);
             let rows = graph
                 .blocks
@@ -674,9 +679,40 @@ mod tests {
             assert_eq!(rows[1].flow, "trap");
             assert!(rows[1].successors.is_empty());
         }
+        // Syscall 5 (`ResumeIntrDispatch`) is not a clean noreturn exit.
+        let graph_5 = graph(&[0x2403_0005, 0x0000_000c, JR_RA, 0]);
+        assert_eq!(graph_5.status, AnalysisStatus::Partial);
         // A jump straight to the syscall skips the `$v1` setup.
-        let graph = graph(&[0x0800_0404, 0, 0, 0x2403_0004, 0x0000_000c, JR_RA, 0]);
-        assert_eq!(graph.status, AnalysisStatus::Partial);
+        let graph_jump = graph(&[0x0800_0404, 0, 0, 0x2403_0004, 0x0000_000c, JR_RA, 0]);
+        assert_eq!(graph_jump.status, AnalysisStatus::Partial);
+        // A branch discovered *after* the exit syscall was walked must still
+        // warn and mark the graph Partial:
+        // 0x1000: beq $a0, $zero, 0x1010 (taken -> 0x1010 li v1, 4; syscall)
+        // 0x1004: nop
+        // 0x1008: beq $zero, $zero, 0x1014 (jumps directly to syscall with v1=0x3c)
+        // 0x100c: addiu $v1, $zero, 0x3c (delay slot)
+        // 0x1010: addiu $v1, $zero, 4
+        // 0x1014: syscall
+        // 0x1018: jr $ra; nop
+        let graph_late = graph(&[
+            0x1080_0003,
+            0x0000_0000,
+            0x1000_0002,
+            0x2403_003c,
+            0x2403_0004,
+            0x0000_000c,
+            JR_RA,
+            0x0000_0000,
+        ]);
+        assert_eq!(graph_late.status, AnalysisStatus::Partial);
+        assert!(
+            graph_late
+                .warnings
+                .iter()
+                .any(|w| w.contains("skips the syscall setup")),
+            "expected skipped-setup warning, got {:?}",
+            graph_late.warnings
+        );
     }
 
     #[test]

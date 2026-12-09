@@ -2029,7 +2029,6 @@ fn merge_unaligned_pairs(records: &[&InstructionRecord], lifted: &mut [Instructi
         let last = (first + 1 + UNALIGNED_PAIR_WINDOW).min(lifted.len());
         for second in first + 1..last {
             if let Some(tail) = halves[second].as_ref()
-                && !removed[second]
                 && merged_range[second].is_none()
                 && (tail.place == HalfPlace::BranchSlot) == slot_only
                 && let Some((effect, offset)) = merged_unaligned(head, tail)
@@ -2045,9 +2044,6 @@ fn merge_unaligned_pairs(records: &[&InstructionRecord], lifted: &mut [Instructi
                 break;
             }
             // `second` lies between the halves: it must commute with `head`.
-            if removed[second] {
-                continue;
-            }
             if lifted[second].effects.iter().any(|effect| {
                 matches!(
                     effect,
@@ -3552,14 +3548,14 @@ mod tests {
             let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);
             assert_eq!(lifted.last().unwrap().status, LiftStatus::Opaque);
         }
-        for code in [4_u16, 5, 6, 7, 35, 36] {
+        for code in [4_u16, 6, 7, 35, 36, 0x7b] {
             assert_eq!(
                 crate::mips::r5900_exit_syscall(0x2403_0000 | u32::from(code), 0x0000_000c),
                 Some(code)
             );
             assert!(crate::ir::r5900_exit_syscall(code).is_some());
         }
-        for code in [0_u16, 8, 34, 0xfffc] {
+        for code in [0_u16, 5, 8, 34, 0xfffc] {
             assert_eq!(
                 crate::mips::r5900_exit_syscall(0x2403_0000 | u32::from(code), 0x0000_000c),
                 None

@@ -2627,14 +2627,14 @@ pub enum R5900SystemOp {
 }
 
 /// The PS2 kernel calls that never return to their caller: name and the
-/// number of `$a0`.. arguments, by `$v1` syscall number.
+/// number of `$a0`.. arguments, by `$v1` syscall number (ps2sdk `syscallnr.h`).
 pub(crate) const R5900_EXIT_SYSCALLS: [(u16, &str, u8); 6] = [
     (4, "Exit", 1),
-    (5, "LoadExecPS2", 3),
-    (6, "ExecPS2", 4),
-    (7, "ExecOSD", 2),
+    (6, "LoadExecPS2", 3),
+    (7, "ExecPS2", 4),
     (35, "ExitThread", 0),
     (36, "ExitDeleteThread", 0),
+    (0x7b, "ExecOSD", 2),
 ];
 
 pub(crate) fn r5900_exit_syscall(number: u16) -> Option<(&'static str, u8)> {
@@ -3051,6 +3051,10 @@ pub enum Effect {
         operands: Vec<Value>,
         destination: Option<Location>,
         cr_field: Option<u8>,
+        /// On Gekko/Broadway (`HID2[PSE]=1`), `lfs*` and single-precision
+        /// arithmetic fill both ps0 (`ppc_f{n}`) and ps1 (`ppc_ps1_f{n}`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        duplicate_ps1: bool,
     },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.

@@ -170,10 +170,16 @@ fn analyzer_version(
     }
     let pe_x64 = format == "pe" && architecture == "x86_64";
     if matches!(profile, AnalysisProfile::PrePeUnwindInCode)
-        && format == "elf"
-        && crate::power::Variant::for_architecture(architecture).is_some()
+        && ((format == "elf" && crate::power::Variant::for_architecture(architecture).is_some())
+            || (format == crate::dol::FORMAT && architecture == crate::power::PPC32_ARCHITECTURE))
     {
         return POWER_LEGACY_ANALYZER;
+    }
+    if matches!(profile, AnalysisProfile::PreXbeKernelImports)
+        && format == "elf"
+        && architecture == crate::mips::R5900_ARCHITECTURE
+    {
+        return R5900_LEGACY_ANALYZER;
     }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
@@ -4811,7 +4817,8 @@ mod derived {
         if encoded.manifest_digest != artifact_id {
             let alternatives: &[AnalysisProfile] = match encoded.manifest.analyzer_version.as_str()
             {
-                POWER_LEGACY_ANALYZER => &[AnalysisProfile::PrePeUnwindInCode],
+                POWER_ANALYZER => &[AnalysisProfile::PrePeUnwindInCode],
+                R5900_ANALYZER => &[AnalysisProfile::PreXbeKernelImports],
                 FUNCTION_BOUNDS_ANALYZER
                     if graph.format == "macho" && graph.architecture == "x86_64" =>
                 {

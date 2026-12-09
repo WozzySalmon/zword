@@ -277,6 +277,14 @@ fn infer_guarded(
             }
             registers[rt(instruction)] = Value::Unknown;
             registers[ra(instruction)] = Value::Unknown;
+            // `lmw` writes `rt..32`; `lswx`/`lswi` can write arbitrary GPRs.
+            if instruction >> 26 == 46 {
+                for register in rt(instruction)..32 {
+                    registers[register] = Value::Unknown;
+                }
+            } else if instruction >> 26 == 31 && matches!((instruction >> 1) & 0x3ff, 533 | 597) {
+                registers.fill(Value::Unknown);
+            }
             if matches!(record.flow.as_str(), "call" | "indirect_call") {
                 for register in [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
                     registers[register] = Value::Unknown;

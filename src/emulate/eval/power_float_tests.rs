@@ -30,6 +30,7 @@ fn result(op: PowerFloatOp, single: bool, operands: Vec<Value>) -> u64 {
             },
         }),
         cr_field: None,
+        duplicate_ps1: false,
     };
     let mut machine = Machine::default();
     let mut memory = Memory::new(super::super::memory::Loader::new(None), u64::MAX, 1 << 30);
