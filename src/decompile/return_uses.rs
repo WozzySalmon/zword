@@ -101,6 +101,9 @@ pub struct CallerIndex {
     jumps: Vec<(u64, u64)>,
     /// Addresses some instruction or datum may take, sorted.
     taken: Vec<u64>,
+    /// The index of an R5900 or 32-bit PowerPC image, which answers in
+    /// place of the x86-64 fields above (`console`).
+    console: Option<Box<console::ConsoleIndex>>,
 }
 
 /// The facts of a PE32+ image the index needs: its base, and the exception
@@ -116,6 +119,12 @@ impl CallerIndex {
     /// or when a bound is reached or a read fails (no answer is then
     /// better than one that missed a caller).
     pub fn build(image: &Image) -> Option<Self> {
+        if let Some(console) = console::ConsoleIndex::build(image) {
+            return Some(Self {
+                console: Some(Box::new(console)),
+                ..Self::default()
+            });
+        }
         if image.info.architecture != "x86_64" {
             return None;
         }
@@ -338,6 +347,7 @@ impl CallerIndex {
             calls,
             jumps,
             taken,
+            console: None,
         }
     }
 
@@ -345,6 +355,9 @@ impl CallerIndex {
     /// the call sites and the jumps to the entry when it is, `None` when it
     /// may be read or the evidence does not say.
     pub fn unread_result(&self, entry: u64) -> Option<UnreadResult> {
+        if let Some(console) = &self.console {
+            return console.unread_result(entry);
+        }
         if self.taken.binary_search(&entry).is_ok() {
             return None;
         }
@@ -720,6 +733,9 @@ pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
                 )
         })
 }
+
+#[path = "return_uses_console.rs"]
+mod console;
 
 #[cfg(test)]
 #[path = "return_uses_tests.rs"]
