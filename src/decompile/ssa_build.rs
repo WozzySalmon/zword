@@ -189,6 +189,38 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
 
+/// Single-precision floating-point argument registers of PS2 R5900 EABI64 (`$f12-$f19`).
+pub(crate) const R5900_FLOAT_ARGUMENTS: [&str; 8] = [
+    "r5900_f12",
+    "r5900_f13",
+    "r5900_f14",
+    "r5900_f15",
+    "r5900_f16",
+    "r5900_f17",
+    "r5900_f18",
+    "r5900_f19",
+];
+
+/// Floating-point argument registers of PowerPC SysV / GameCube-Wii EABI (`f1-f8`).
+pub(crate) const POWER_FLOAT_ARGUMENTS: [&str; 8] = [
+    "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+];
+
+pub(crate) fn console_float_arguments(
+    convention: CallConvention,
+    schema_version: u32,
+) -> &'static [&'static str] {
+    match convention {
+        CallConvention::R5900Eabi64 => &R5900_FLOAT_ARGUMENTS,
+        CallConvention::Ppc32Sysv | CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2
+            if schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION =>
+        {
+            &POWER_FLOAT_ARGUMENTS
+        }
+        _ => &[],
+    }
+}
+
 /// [`build_with_call_contracts`] that also observes the floating-point
 /// values of `float_sites` (semantic row 74, `xmm_results`): the listed
 /// XMM registers are candidate arguments of a Microsoft x64 call there,
@@ -4054,6 +4086,7 @@ impl Sink for Recorder<'_> {
                 // The value the return register holds at the call is
                 // recorded with the call, so it is live there.
                 if convention != CallConvention::MipsO32
+                    && convention != CallConvention::R5900Eabi64
                     && !convention.input_registers().contains(&root)
                 {
                     self.read(var)?;
@@ -4104,6 +4137,7 @@ struct Builder<'a> {
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
     go_calls: Vec<(InsnIx, CallConvention)>,
+    float_calls: Vec<(InsnIx, CallConvention)>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -4165,6 +4199,7 @@ impl<'a> Builder<'a> {
             block_first: Vec::with_capacity(blocks),
             insns: Vec::new(),
             go_calls: Vec::new(),
+            float_calls: Vec::new(),
             uses: BitMatrix::new(0, 0),
             defs: BitMatrix::new(0, 0),
             any_reads: BitMatrix::new(0, 0),
@@ -4346,6 +4381,18 @@ impl<'a> Builder<'a> {
                 {
                     self.go_calls.push((index, convention));
                 }
+                if let Some(convention) = instruction.effects.iter().find_map(|effect| match effect
+                {
+                    Effect::AbiCall { convention, .. }
+                        if !console_float_arguments(*convention, self.ir.schema_version)
+                            .is_empty() =>
+                    {
+                        Some(*convention)
+                    }
+                    _ => None,
+                }) {
+                    self.float_calls.push((index, convention));
+                }
                 plan.uses = std::mem::take(&mut recorder.uses);
                 plan.defs = std::mem::take(&mut recorder.defs);
                 plan.unknowns = Some(unknowns);
@@ -4372,6 +4419,18 @@ impl<'a> Builder<'a> {
         for (index, convention) in std::mem::take(&mut self.go_calls) {
             let plan = &mut self.plans[index as usize];
             for root in convention.input_registers() {
+                if let Some(var) = self.vars.lookup_register(root)
+                    && !plan.uses.contains(&var)
+                {
+                    plan.uses.push(var);
+                }
+            }
+        }
+        // R5900 and schema-61+ PowerPC calls observe any float argument
+        // register the function itself touches.
+        for (index, convention) in std::mem::take(&mut self.float_calls) {
+            let plan = &mut self.plans[index as usize];
+            for root in console_float_arguments(convention, self.ir.schema_version) {
                 if let Some(var) = self.vars.lookup_register(root)
                     && !plan.uses.contains(&var)
                 {
@@ -5969,6 +6028,7 @@ impl Sink for Builder<'_> {
         let carried = integer_return_register(convention).filter(|root| {
             self.options.call_results
                 && convention != CallConvention::MipsO32
+                && convention != CallConvention::R5900Eabi64
                 && !convention.input_registers().contains(root)
         });
         // The XMM registers that hold a floating-point argument nothing
@@ -5989,11 +6049,13 @@ impl Sink for Builder<'_> {
             .enumerate()
             .filter(|(index, _)| float_arguments & (1 << index) != 0)
             .map(|(_, root)| root);
+        let console_float = console_float_arguments(convention, self.ir.schema_version);
         for root in convention
             .input_registers()
             .iter()
             .chain(carried.iter())
             .chain(float)
+            .chain(console_float.iter())
         {
             let Some(var) = self.vars.lookup_register(root) else {
                 continue;

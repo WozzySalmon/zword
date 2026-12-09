@@ -105,6 +105,7 @@ struct Traversal<'a, S> {
     limits: Limits,
     profile: Profile,
     tables: &'a [crate::jump_table::Dispatch],
+    tail_jumps: &'a BTreeMap<u64, String>,
 }
 
 pub(super) fn analyze(
@@ -113,6 +114,7 @@ pub(super) fn analyze(
     limits: Limits,
     local_call_evidence: bool,
 ) -> Result<FunctionGraph> {
+    let empty = BTreeMap::new();
     analyze_profile(
         source,
         entry,
@@ -121,6 +123,7 @@ pub(super) fn analyze(
             local_call_evidence,
         },
         &[],
+        &empty,
     )
 }
 
@@ -130,7 +133,8 @@ pub(super) fn analyze_mips(
     limits: Limits,
     variant: crate::mips64::Variant,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::Mips(variant), &[])
+    let empty = BTreeMap::new();
+    analyze_profile(source, entry, limits, Profile::Mips(variant), &[], &empty)
 }
 
 #[cfg(test)]
@@ -139,7 +143,8 @@ pub(super) fn analyze_r5900(
     entry: u64,
     limits: Limits,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::R5900, &[])
+    let empty = BTreeMap::new();
+    analyze_profile(source, entry, limits, Profile::R5900, &[], &empty)
 }
 
 pub(super) fn analyze_r5900_with_tables(
@@ -147,8 +152,9 @@ pub(super) fn analyze_r5900_with_tables(
     entry: u64,
     limits: Limits,
     tables: &[crate::jump_table::Dispatch],
+    tail_jumps: &BTreeMap<u64, String>,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::R5900, tables)
+    analyze_profile(source, entry, limits, Profile::R5900, tables, tail_jumps)
 }
 
 fn analyze_profile(
@@ -157,6 +163,7 @@ fn analyze_profile(
     limits: Limits,
     profile: Profile,
     tables: &[crate::jump_table::Dispatch],
+    tail_jumps: &BTreeMap<u64, String>,
 ) -> Result<FunctionGraph> {
     let architecture = profile.name();
     if limits.max_instructions == 0
@@ -192,6 +199,7 @@ fn analyze_profile(
         limits,
         profile,
         tables,
+        tail_jumps,
     };
     walk.run()?;
     Ok(finalize(
@@ -434,7 +442,14 @@ impl<S: CodeSource> Traversal<'_, S> {
                         [decoded.target, Some(self.profile.advance(slot))]
                     }
                 }
-                FlowControl::UnconditionalBranch => [decoded.target, None],
+                FlowControl::UnconditionalBranch => {
+                    if let Some(evidence) = self.tail_jumps.get(&slot) {
+                        push_warning(&mut self.warnings, evidence.clone());
+                        [None, None]
+                    } else {
+                        [decoded.target, None]
+                    }
+                }
                 FlowControl::Return => [None, None],
                 _ => {
                     if let Some(dispatch) = self.tables.iter().find(|t| t.jump_address == slot) {

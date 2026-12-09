@@ -1444,6 +1444,10 @@ pub(super) fn read_by_an_instruction(function: &Function, value: ValueId) -> boo
 /// return, what an earlier call left in the return register and the entry
 /// stack pointer (`mov rax, rsp` of a prologue) are leftovers.
 pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> bool {
+    let check_phi_reads = super::emit::power_float_rules(function)
+        || function.vars.iter().any(|var| {
+            matches!(&var.variable, Variable::Register { root } if root.starts_with("r5900_"))
+        });
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {
@@ -1453,6 +1457,9 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
         seen.push(id);
         match &function.value(id).op {
             Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                if check_phi_reads && read_by_an_instruction(function, id) {
+                    continue;
+                }
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }
             Op::Phi { .. } => return false,
@@ -1966,6 +1973,13 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         let mut inputs: Vec<VarId> = convention
             .input_registers()
             .iter()
+            .chain(
+                super::ssa_build::console_float_arguments(
+                    convention,
+                    function.source_schema_version,
+                )
+                .iter(),
+            )
             .filter_map(|root| register(function, root))
             .collect();
         // A jump to a Go function may enter the write barrier's common
@@ -2018,7 +2032,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                         Variable::Register {
                             root: (*root).into(),
                         },
-                        64,
+                        super::eval::root_bits(root),
                         Class::Int,
                     );
                     values.push((RetLoc::Live(var), value));
@@ -2417,6 +2431,7 @@ const MAX_STACK_CHAIN: usize = 256;
 /// at function entry: a chain of additions and subtractions of constants
 /// (pushes, pops, frame allocation and release) ending at the entry value.
 fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option<i64> {
+    let wide_r5900_sp = function.var_name(sp) == "r5900_r29";
     let mut offset: i64 = 0;
     for _ in 0..MAX_STACK_CHAIN {
         let current = function.values.get(value as usize)?;
@@ -2430,6 +2445,11 @@ fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option
         };
         match current.op {
             Op::LiveIn(var) if var == sp => return Some(offset),
+            Op::Ext { v, .. } | Op::Extract { lo: 0, v } | Op::Insert { lo: 0, v, .. }
+                if wide_r5900_sp =>
+            {
+                value = v;
+            }
             Op::Bin(BinaryOp::Add, a, b) => match (constant(a), constant(b)) {
                 (None, Some(c)) => {
                     offset = offset.checked_add(c)?;
@@ -3219,6 +3239,51 @@ fn arguments(
                 _ => Confidence::Medium,
             },
         });
+    }
+    // PS2 R5900 (`$f12-$f19`) and schema-61+ PowerPC (`f1-f8`) pass floating-
+    // point arguments in a separate register class. Append any float argument
+    // registers up to the last one the caller computed specifically for this
+    // call (not a leftover temporary already read by another instruction).
+    let console_floats =
+        super::ssa_build::console_float_arguments(convention, function.source_schema_version);
+    if !console_floats.is_empty() && source == Source::Heuristic {
+        let lane = if convention == CallConvention::R5900Eabi64 {
+            FloatLane::Float
+        } else {
+            FloatLane::Double
+        };
+        let fp_state: Vec<Option<(&Arg, Held, bool)>> = console_floats
+            .iter()
+            .map(|root| {
+                let var = register(function, root)?;
+                let arg = site
+                    .args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(var))?;
+                let h = held(function, arg);
+                if h == Held::Unknown {
+                    return None;
+                }
+                let set_for_call = h == Held::Set && !leftover(function, arg.value, false);
+                Some((arg, h, set_for_call))
+            })
+            .collect();
+        let fp_count = fp_state
+            .iter()
+            .rposition(|entry| entry.is_some_and(|(_, _, set_for_call)| set_for_call))
+            .map_or(0, |last| last + 1);
+        for entry in fp_state.iter().take(fp_count) {
+            let Some((arg, _, _)) = entry else {
+                break;
+            };
+            let ArgLoc::Register(var) = arg.loc;
+            args.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value: arg.value,
+                confidence: Confidence::Medium,
+                float: Some(lane),
+            });
+        }
     }
     // A Go call whose further results the function reads (in `x4`, say)
     // may take every register below as an argument: the convention passes

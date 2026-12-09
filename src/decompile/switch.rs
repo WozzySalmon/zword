@@ -283,6 +283,18 @@ impl Evaluate<'_> {
                 }
                 loaded
             }
+            Op::Intrinsic { .. }
+                if super::emit::power_float_rules(self.function)
+                    && let Some(inner) = super::emit::whole_byte_swap(self.function, id) =>
+            {
+                let operand = self.eval(inner)? & mask(bits);
+                match bits {
+                    16 => u128::from((operand as u16).swap_bytes()),
+                    32 => u128::from((operand as u32).swap_bytes()),
+                    64 => u128::from((operand as u64).swap_bytes()),
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
         let result = result & mask(bits);

@@ -106,7 +106,7 @@ const R5900_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-dis
 /// carry no writable-table assumption, jump-table settling never keeps an
 /// unverified table, and kernel calls that never return (`Exit`,
 /// `ExitThread`, ...) end their path without a warning.
-const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v3");
+const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v4");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs of sweep profile v104, which reach the analyzer as

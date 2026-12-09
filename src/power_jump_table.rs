@@ -146,9 +146,13 @@ fn step(registers: &mut [Value; 32], word: u32, wrap: impl Fn(u64) -> u64) -> bo
         }
         // lwz rT, D(rA)
         32 => {
-            registers[rt(word)] = match registers[ra(word)] {
-                Value::Slot(table) if simm(word) == 0 => Value::Row(table),
-                _ => Value::Unknown,
+            registers[rt(word)] = if ra(word) == 0 {
+                Value::Unknown
+            } else {
+                match registers[ra(word)] {
+                    Value::Slot(table) if simm(word) == 0 => Value::Row(table),
+                    _ => Value::Unknown,
+                }
             };
             true
         }
@@ -297,7 +301,7 @@ fn infer_guarded(
         }
     }
     let (compare_address, selector, limit) = compare?;
-    if selector == 0 || limit >= MAX_ENTRIES {
+    if limit >= MAX_ENTRIES {
         return None;
     }
     // bgt: taken when sel > N (rows 0..=N), dispatch falls through.

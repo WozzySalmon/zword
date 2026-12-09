@@ -53,7 +53,10 @@ use std::collections::HashSet;
 
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
-use super::emit::{Kind, VarInfo, printed_operands, terminator_operands, writes_memory};
+use super::emit::{
+    Kind, VarInfo, printed_operands_with_r5900, r5900_upper_observed_map, terminator_operands,
+    writes_memory,
+};
 use super::hir::{Class, Function, Op, Target, Terminator, ValueId};
 use super::limits::{Budget, LimitHit};
 use super::switch::Switches;
@@ -211,6 +214,7 @@ pub(crate) fn rematerialize(
             }
         }
     };
+    let (_, upper_observed) = r5900_upper_observed_map(function);
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {
             budget.spend(1)?;
@@ -228,7 +232,7 @@ pub(crate) fn rematerialize(
                 }
                 _ => {}
             }
-            printed_operands(function, calls, id, &mut operands);
+            printed_operands_with_r5900(function, calls, &upper_observed, id, &mut operands);
             let state = state_at[id as usize];
             let (pointer, hides_arguments) = match &function.value(id).op {
                 Op::Call(site) => (

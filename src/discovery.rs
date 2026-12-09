@@ -1208,6 +1208,11 @@ fn discover_core(
         state.scan_power_data_pointers();
         state.traverse();
     }
+    if limits.max_scan_bytes > 0 && policy.r5900_frames && isa == InstructionSet::R5900 && !overlaps
+    {
+        state.scan_r5900_data_pointers();
+        state.traverse();
+    }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
         if overlaps {
             state
@@ -2050,6 +2055,19 @@ impl Traversal<'_> {
                             {
                                 self.observe_objc_tail_stub(cursor, target);
                             }
+                            if isa == InstructionSet::R5900
+                                && flow == FlowControl::UnconditionalBranch
+                                && !self.candidates.contains_key(&target)
+                                && !self.decoded.is_interior(target)
+                                && self.is_r5900_direct_j(cursor)
+                                && self.looks_like_r5900_function_start(target)
+                            {
+                                self.candidate(
+                                    target,
+                                    CandidateConfidence::Inferred,
+                                    CandidateEvidence::DirectCall { source: cursor },
+                                );
+                            }
                             self.enqueue(target, confidence, isa);
                         } else {
                             self.warnings.insert(if direct_target.is_some() {
@@ -2721,6 +2739,8 @@ impl Traversal<'_> {
     /// A leaf function reached only through data is not seeded.
     fn scan_power_data_pointers(&mut self) {
         const MFLR_R0: u32 = 0x7c08_02a6;
+        const BLR: u32 = 0x4e80_0020;
+        const BCTR: u32 = 0x4e80_0420;
         let mut scanned = 0_usize;
         for index in 0..self.image.info.segments.len() {
             let segment = &self.image.info.segments[index];
@@ -2762,7 +2782,33 @@ impl Traversal<'_> {
                     let first = u32::from_be_bytes(words[4..].try_into().expect("four bytes"));
                     // stwu r1,-N(r1) with a negative displacement.
                     let frame = first >> 16 == 0x9421 && first & 0x8000 != 0;
-                    if !(frame || first == MFLR_R0 || previous == 0) {
+                    // Leaf vtable methods on GameCube/Wii typically follow `blr`
+                    // directly; accept `previous == BLR` unless a `bctr` sits
+                    // right before `target` with no frame prologue in between
+                    // (which marks a switch-table case block).
+                    let after_blr_not_switch = previous == BLR && {
+                        let back = target.min(64);
+                        let start = target - back;
+                        self.image
+                            .read_code(start, back as usize)
+                            .ok()
+                            .is_none_or(|window| {
+                                let mut saw_bctr = false;
+                                for chunk in window.chunks_exact(4).rev() {
+                                    let w =
+                                        u32::from_be_bytes(chunk.try_into().expect("four bytes"));
+                                    if w == BCTR {
+                                        saw_bctr = true;
+                                        break;
+                                    }
+                                    if (w >> 16 == 0x9421 && w & 0x8000 != 0) || w == MFLR_R0 {
+                                        break;
+                                    }
+                                }
+                                !saw_bctr
+                            })
+                    };
+                    if !(frame || first == MFLR_R0 || previous == 0 || after_blr_not_switch) {
                         continue;
                     }
                     if self.candidates.len() == self.limits.max_candidates
@@ -2782,6 +2828,176 @@ impl Traversal<'_> {
                 }
                 delta += usable as u64;
                 scanned += usable;
+            }
+        }
+    }
+
+    fn is_r5900_direct_j(&self, address: u64) -> bool {
+        self.image
+            .read_code(address, 4)
+            .ok()
+            .and_then(|bytes| bytes.get(..4)?.try_into().ok())
+            .is_some_and(|raw| (u32::from_le_bytes(raw) >> 26) == 2)
+    }
+
+    fn looks_like_r5900_function_start(&self, target: u64) -> bool {
+        const JR_RA: u32 = 0x03e0_0008;
+        if target % 4 != 0 || !self.is_code_address(target) {
+            return false;
+        }
+        let Ok(first_bytes) = self.image.read_code(target, 4) else {
+            return false;
+        };
+        let Ok(first_raw) = first_bytes[..4].try_into() else {
+            return false;
+        };
+        let first = u32::from_le_bytes(first_raw);
+        if crate::r5900::decode(target, &first_raw).is_none() {
+            return false;
+        }
+        // `addiu $sp, $sp, -N` / `daddiu $sp, $sp, -N`
+        if matches!(first >> 16, 0x27bd | 0x67bd) && ((first as u16) as i16) < 0 {
+            return true;
+        }
+        // Preceded by `jr $ra; <slot>` + 0..=2 zero padding words, and not
+        // right after an indirect `jr $rX` switch dispatch (with no prologue
+        // in between).
+        let read_word = |addr: u64| -> Option<u32> {
+            let b = self.image.read_code(addr, 4).ok()?;
+            Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+        };
+        let mut after_ret = false;
+        for back in [8_u64, 12, 16] {
+            let Some(ret_pc) = target.checked_sub(back) else {
+                continue;
+            };
+            if read_word(ret_pc) != Some(JR_RA) {
+                continue;
+            }
+            let mut pad = ret_pc + 8;
+            let mut all_zero = true;
+            while pad < target {
+                if read_word(pad) != Some(0) {
+                    all_zero = false;
+                    break;
+                }
+                pad += 4;
+            }
+            if all_zero {
+                after_ret = true;
+                break;
+            }
+        }
+        if !after_ret {
+            return false;
+        }
+        // Reject switch-table case labels that follow `jr $rX` (`rX != 31`).
+        let back = target.min(64);
+        let start = target - back;
+        if let Ok(window) = self.image.read_code(start, back as usize) {
+            for chunk in window.chunks_exact(4).rev() {
+                let w = u32::from_le_bytes(chunk.try_into().expect("four bytes"));
+                // `jr rs` (opcode 0, funct 8, rt=rd=shamt=0) with rs != $ra (31).
+                if (w & 0xfc1f_ffff) == 0x0000_0008 && ((w >> 21) & 31) != 31 {
+                    return false;
+                }
+                if matches!(w >> 16, 0x27bd | 0x67bd) && ((w as u16) as i16) < 0 {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Seed PS2 R5900 functions from 32-bit little-endian code pointers in
+    /// non-code ranges (`.rodata`, `.data`, callback tables, vtables). PS2
+    /// ELFs often map `.text` and `.data` into one RWX LOAD segment, so we
+    /// subtract `code_ranges` from every readable segment rather than checking
+    /// `!segment.executable`.
+    fn scan_r5900_data_pointers(&mut self) {
+        let mut scanned = 0_usize;
+        let code_ranges = self.code_ranges.clone().unwrap_or_default();
+        for index in 0..self.image.info.segments.len() {
+            let segment = &self.image.info.segments[index];
+            if !segment.readable {
+                continue;
+            }
+            let (base, backed) = (segment.address, segment.file_size.min(segment.memory_size));
+            let seg_end = base.saturating_add(backed);
+            // Collect non-code subranges of this segment.
+            let mut spans = vec![base..seg_end];
+            for code in code_ranges {
+                let mut next_spans = Vec::with_capacity(spans.len());
+                for span in spans {
+                    if code.end <= span.start || code.start >= span.end {
+                        next_spans.push(span);
+                    } else {
+                        if span.start < code.start {
+                            next_spans.push(span.start..code.start);
+                        }
+                        if code.end < span.end {
+                            next_spans.push(code.end..span.end);
+                        }
+                    }
+                }
+                spans = next_spans;
+            }
+            let executable = segment.executable;
+            for span in spans {
+                let mut cursor = (span.start + 3) & !3;
+                while cursor.checked_add(4).is_some_and(|end| end <= span.end) {
+                    if scanned >= self.limits.max_scan_bytes {
+                        self.warnings.insert("data pointer scan limit reached");
+                        return;
+                    }
+                    let remaining_span = (span.end - cursor) as usize;
+                    let wanted = (self.limits.max_scan_bytes - scanned)
+                        .min(WINDOW_BYTES)
+                        .min(remaining_span);
+                    let bytes = if executable {
+                        self.image.read_code(cursor, wanted.max(4))
+                    } else {
+                        self.image
+                            .read_data_chunk(index, cursor - base, wanted.max(4))
+                    };
+                    let Ok(bytes) = bytes else {
+                        break;
+                    };
+                    let usable = bytes.len() & !3;
+                    if usable == 0 {
+                        break;
+                    }
+                    for (row, value) in bytes[..usable].chunks_exact(4).enumerate() {
+                        let target =
+                            u64::from(u32::from_le_bytes(value.try_into().expect("four bytes")));
+                        if target % 4 != 0
+                            || target < 8
+                            || !self.is_code_address(target)
+                            || self.decoded.is_start(target)
+                            || self.decoded.is_interior(target)
+                            || self.candidates.contains_key(&target)
+                        {
+                            continue;
+                        }
+                        if !self.looks_like_r5900_function_start(target) {
+                            continue;
+                        }
+                        if self.candidates.len() == self.limits.max_candidates {
+                            self.warnings.insert("candidate limit reached");
+                            return;
+                        }
+                        let Some(slot) = cursor.checked_add((row * 4) as u64) else {
+                            continue;
+                        };
+                        self.candidate(
+                            target,
+                            CandidateConfidence::Inferred,
+                            CandidateEvidence::DataPointer { slot },
+                        );
+                    }
+                    cursor += usable as u64;
+                    scanned += usable;
+                }
             }
         }
     }

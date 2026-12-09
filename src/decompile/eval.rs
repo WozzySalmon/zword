@@ -27,7 +27,10 @@ use crate::ir::{
 use crate::ssa::Variable;
 
 use super::calls::{ArgPlace, CallTable, RecoveredCall};
-use super::emit::{Cond, Node, Stmt, Tree, VarIx, printed_operands, returned_at};
+use super::emit::{
+    Cond, Node, Stmt, Tree, VarIx, printed_operands_with_r5900, r5900_low64_insert,
+    r5900_upper_observed_map, returned_at,
+};
 use super::hir::{
     self, BlockId, BlockKind, Class, CondCode, Flag, IntrinsicDef, Op, Pred, Target, Terminator,
     ValueId, X86Cc,
@@ -1857,14 +1860,16 @@ impl Machine {
                 let scalar_result = super::ssa_build::integer_return_register(*convention);
                 let carried_result = scalar_result.iter().filter(|root| {
                     *convention != CallConvention::MipsO32
+                        && *convention != CallConvention::R5900Eabi64
                         && !convention.input_registers().contains(root)
                 });
                 // The Microsoft x64 convention passes floating-point
-                // arguments in XMM0 to XMM3 (semantic row 73 shows them).
+                // arguments in XMM0 to XMM3 (semantic row 73 shows them),
+                // and R5900 / schema-61+ PowerPC observe touched float args.
                 let float_arguments: &[&str] = if *convention == CallConvention::MicrosoftX64 {
                     &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
                 } else {
-                    &[]
+                    super::ssa_build::console_float_arguments(*convention, schema_version)
                 };
                 let args = if *convention == CallConvention::MipsO32 && !after_slot {
                     Vec::new()
@@ -4662,6 +4667,7 @@ struct TreeRun<'a> {
     variables: Vec<Option<V>>,
     named_calls: Vec<usize>,
     scratch: Vec<Vec<ValueId>>,
+    r5900_upper_observed: Vec<bool>,
 }
 
 impl TreeRun<'_> {
@@ -4689,8 +4695,20 @@ impl TreeRun<'_> {
         if depth > 256 {
             return invalid("expression nesting exceeds the emitter's bound");
         }
+        if let Some(low) = r5900_low64_insert(self.run.function, &self.r5900_upper_observed, id) {
+            self.operand(low, depth + 1)?;
+            let value = V::Int(self.run.int(low)?);
+            self.run.values[id as usize] = Some(value);
+            return Ok(());
+        }
         let mut operands = self.scratch.pop().unwrap_or_default();
-        printed_operands(self.run.function, self.calls, id, &mut operands);
+        printed_operands_with_r5900(
+            self.run.function,
+            self.calls,
+            &self.r5900_upper_observed,
+            id,
+            &mut operands,
+        );
         let mut result = Ok(());
         for &operand in &operands {
             result = self.operand(operand, depth + 1);
@@ -4839,6 +4857,7 @@ pub fn run_tree(
         variables: vec![None; tree.vars.len()],
         named_calls: Vec::new(),
         scratch: Vec::new(),
+        r5900_upper_observed: r5900_upper_observed_map(function).1,
     };
     let label = |compiled: &Compiled<'_>, block: BlockId| {
         compiled
@@ -5054,6 +5073,7 @@ impl<'a> TreeDriver<'a> {
                 variables: vec![None; tree.vars.len()],
                 named_calls: Vec::new(),
                 scratch: Vec::new(),
+                r5900_upper_observed: r5900_upper_observed_map(function).1,
             },
             calls,
             observed: Vec::new(),
@@ -5164,7 +5184,15 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
                     && (tree.named_calls.contains(&index) || scalar_refines(*target, *tree_target))
                     && tree_args.iter().all(|(name, value)| {
                         args.iter().any(|(known, expected)| {
-                            known == name && scalar_refines(*expected, *value)
+                            known == name
+                                && (scalar_refines(*expected, *value)
+                                    || (known.starts_with("r5900_r")
+                                        && matches!(
+                                            (*expected, *value),
+                                            (Some(e), Some(v))
+                                                if v <= u128::from(u64::MAX)
+                                                    && (e & u128::from(u64::MAX)) == v
+                                        )))
                         })
                     })
             }

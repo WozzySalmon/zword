@@ -7657,6 +7657,171 @@ mod tests {
     }
 
     #[test]
+    fn dol_recovers_r0_switch_blr_leaf_clean_loads_and_float_params() -> Result<()> {
+        let mut file = vec![0_u8; 0x300];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        // Text 0: file 0x100, address 0x80003100, size 0x100.
+        put(&mut file, 0x00, 0x100);
+        put(&mut file, 0x48, 0x8000_3100);
+        put(&mut file, 0x90, 0x100);
+        // Data 0: file 0x200, address 0x80004000, size 0x100.
+        put(&mut file, 0x1c, 0x200);
+        put(&mut file, 0x64, 0x8000_4000);
+        put(&mut file, 0xac, 0x100);
+        // Entry = 0x80003100.
+        put(&mut file, 0xe0, 0x8000_3100);
+
+        let text: &[(u64, &[u32])] = &[
+            // 0x80003100: switch with r0 as the selector (lwz r0, 8(r3);
+            // cmplwi r0, 1; bgt 0x8000312c; lis r4, 0x8000; addi r4, r4, 0x4000;
+            // slwi r0, r0, 2; lwzx r0, r4, r0; mtctr r0; bctr;
+            // case 0: li r3, 10; blr; case 1/default: li r3, 20; blr)
+            (
+                0x8000_3100,
+                &[
+                    0x8003_0008,
+                    0x2800_0001,
+                    0x4181_0024,
+                    0x3c80_8000,
+                    0x3884_4000,
+                    0x5400_103a,
+                    0x7c04_002e,
+                    0x7c09_03a6,
+                    0x4e80_0420,
+                    0x3860_000a,
+                    0x4e80_0020,
+                    0x3860_0014,
+                    0x4e80_0020,
+                ],
+            ),
+            // 0x80003134: leaf function directly after blr, seeded only by .data:
+            // lwz r3, 0(r3); blr
+            (0x8000_3134, &[0x8063_0000, 0x4e80_0020]),
+            // 0x80003140: float params ppc_f1, ppc_f2 passed to 0x80003168:
+            // mflr r0; stwu r1, -0x10(r1); stw r0, 0x14(r1); fadds f1, f1, f2;
+            // bl 0x80003168; lwz r0, 0x14(r1); addi r1, r1, 0x10; mtlr r0; blr
+            (
+                0x8000_3140,
+                &[
+                    0x7c08_02a6,
+                    0x9421_fff0,
+                    0x9001_0014,
+                    0xec21_102a,
+                    0x4800_0019,
+                    0x8001_0014,
+                    0x3821_0010,
+                    0x7c08_03a6,
+                    0x4e80_0020,
+                ],
+            ),
+            // 0x80003168: blr
+            (0x8000_3168, &[0x4e80_0020]),
+        ];
+        for (address, words) in text {
+            for (index, word) in words.iter().enumerate() {
+                let at = 0x100 + (*address - 0x8000_3100) as usize + 4 * index;
+                put(&mut file, at, *word);
+            }
+        }
+        let data: &[u32] = &[
+            0x8000_3124, // switch case 0
+            0x8000_312c, // switch case 1
+            0x8000_3134, // pointer to blr-preceded leaf
+            0x8000_3140, // pointer to float caller
+        ];
+        for (index, word) in data.iter().enumerate() {
+            put(&mut file, 0x200 + 4 * index, *word);
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "zword-sweep-dol-r0-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root)?;
+        let path = root.join("r0_switch.dol");
+        fs::write(&path, &file)?;
+        let image = crate::image::Image::open(&path)?;
+        let _ = fs::remove_dir_all(&root);
+
+        let discovery = crate::discovery::discover(&image, DiscoveryLimits::default());
+        assert!(
+            discovery
+                .candidates
+                .iter()
+                .any(|c| c.address == 0x8000_3134),
+            "expected blr-preceded leaf function at 0x80003134 to be discovered"
+        );
+        assert!(
+            discovery
+                .candidates
+                .iter()
+                .all(|c| c.address != 0x8000_3124),
+            "switch case label after bctr must not be seeded"
+        );
+
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+
+        // 1. r0-selector switch recovers as a structured C switch, not __jump_indirect.
+        let switch_graph = crate::analysis::analyze_function(&image, 0x8000_3100, limits)?;
+        let switch_text = crate::decompile::pipeline::run_with(
+            &switch_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            switch_text.contains("switch (") && !switch_text.contains("__jump_indirect"),
+            "expected structured switch for r0 selector:\n{switch_text}"
+        );
+        assert!(
+            !switch_text.contains("__load_le32")
+                && !switch_text.contains("__byte_swap_lane_bits32_32"),
+            "expected clean big-endian load without byte-swap noise:\n{switch_text}"
+        );
+
+        // 2. Big-endian leaf load prints cleanly as *(uint32_t*)ppc32_r3.
+        let leaf_graph = crate::analysis::analyze_function(&image, 0x8000_3134, limits)?;
+        let leaf_text = crate::decompile::pipeline::run_with(
+            &leaf_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            leaf_text.contains("*(uint32_t*)ppc32_r3")
+                && !leaf_text.contains("__load_le32")
+                && !leaf_text.contains("__byte_swap_lane_bits32_32"),
+            "expected clean big-endian dereference:\n{leaf_text}"
+        );
+
+        // 3. PPC32 float parameters and float call argument render cleanly.
+        let float_graph = crate::analysis::analyze_function(&image, 0x8000_3140, limits)?;
+        let float_text = crate::decompile::pipeline::run_with(
+            &float_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            float_text.contains("uint64_t ppc_f1")
+                && float_text.contains("uint64_t ppc_f2")
+                && float_text.contains("/*double*/"),
+            "expected ppc_f1/ppc_f2 params and float call arg:\n{float_text}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn v128_is_the_default_for_pe32_i386_and_v120_and_v70_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v128-{}-{}",

@@ -424,6 +424,155 @@ pub fn printed_operands(
     }
 }
 
+/// Whether `id` is an R5900 128-bit low-64 `Op::Insert` whose upper 64 bits
+/// are never observed anywhere in `function`, so only its low 64-bit `v`
+/// operand is shown.
+pub(super) fn r5900_low64_insert(
+    function: &Function,
+    upper_observed: &[bool],
+    id: ValueId,
+) -> Option<ValueId> {
+    if upper_observed.is_empty() {
+        return None;
+    }
+    let value = function.value(id);
+    if value.bits != 128 || upper_observed.get(id as usize).copied().unwrap_or(true) {
+        return None;
+    }
+    match value.op {
+        Op::Insert { lo: 0, v, .. } if function.value(v).bits == 64 => Some(v),
+        _ => None,
+    }
+}
+
+/// Like [`printed_operands`], omitting the untouched upper-64-bit `into`
+/// operand of an R5900 128-bit low-64 `Op::Insert` when nothing in `function`
+/// ever observes bits `64..128` of that value.
+pub(super) fn printed_operands_with_r5900(
+    function: &Function,
+    calls: &CallTable,
+    upper_observed: &[bool],
+    id: ValueId,
+    out: &mut Vec<ValueId>,
+) {
+    if let Some(low) = r5900_low64_insert(function, upper_observed, id) {
+        out.clear();
+        out.push(low);
+        return;
+    }
+    printed_operands(function, calls, id, out);
+}
+
+/// Whether any 128-bit value in an R5900 function has its upper 64 bits
+/// observed (quadword store, high extract, 128-bit arithmetic/compare, or
+/// non-scalar intrinsic). Returns `(has_r5900_gpr, observed_per_value)`.
+pub(super) fn r5900_upper_observed_map(function: &Function) -> (bool, Vec<bool>) {
+    let has_r5900 = function.vars.iter().any(|var| {
+        matches!(
+            &var.variable,
+            crate::ssa::Variable::Register { root } if root.starts_with("r5900_r")
+        )
+    });
+    if !has_r5900 {
+        return (false, Vec::new());
+    }
+    let mut observed = vec![false; function.values.len()];
+    let mut worklist: Vec<ValueId> = Vec::new();
+    let mark = |id: ValueId, observed: &mut [bool], worklist: &mut Vec<ValueId>| {
+        if let Some(slot) = observed.get_mut(id as usize)
+            && !*slot
+        {
+            *slot = true;
+            worklist.push(id);
+        }
+    };
+    let source_reads_upper64 = |source: &crate::ir::Value| -> bool {
+        matches!(
+            source,
+            crate::ir::Value::Read { location }
+                if matches!(
+                    location.as_ref(),
+                    crate::ir::Location::Register { slice }
+                        if u16::from(slice.low_bit) + u16::from(slice.bits) > 64
+                )
+        )
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Store { v, .. } if function.value(*v).bits > 64 => {
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Extract { v, lo } if u16::from(*lo) + value.bits > 64 => {
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Bin(_, a, b) if value.bits > 64 => {
+                mark(*a, &mut observed, &mut worklist);
+                mark(*b, &mut observed, &mut worklist);
+            }
+            Op::Cmp { a, b, .. }
+                if function.value(*a).bits > 64 || function.value(*b).bits > 64 =>
+            {
+                mark(*a, &mut observed, &mut worklist);
+                mark(*b, &mut observed, &mut worklist);
+            }
+            Op::Not(a) | Op::Neg(a) if value.bits > 64 => {
+                mark(*a, &mut observed, &mut worklist);
+            }
+            Op::Intrinsic { name, args } => {
+                let is_scalar_r5900 =
+                    function
+                        .intrinsics
+                        .get(*name as usize)
+                        .is_some_and(|intrinsic| {
+                            matches!(
+                                intrinsic,
+                                IntrinsicDef::Effect { effect, .. }
+                                    if match effect.as_ref() {
+                                        Effect::R5900Unaligned { .. }
+                                        | Effect::R5900System { .. } => true,
+                                        Effect::R5900Float { sources, .. } => {
+                                            !sources.iter().any(source_reads_upper64)
+                                        }
+                                        _ => false,
+                                    }
+                            )
+                        });
+                if !is_scalar_r5900 {
+                    for &arg in args {
+                        if function.value(arg).bits > 64 {
+                            mark(arg, &mut observed, &mut worklist);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        let Some(value) = function.values.get(id as usize) else {
+            continue;
+        };
+        match &value.op {
+            Op::Phi { inputs, .. } => {
+                for &(_, arg) in inputs {
+                    mark(arg, &mut observed, &mut worklist);
+                }
+            }
+            Op::Insert { into, lo: 0, .. } => mark(*into, &mut observed, &mut worklist),
+            Op::Insert { into, v, .. } => {
+                mark(*into, &mut observed, &mut worklist);
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Select { t, f, .. } => {
+                mark(*t, &mut observed, &mut worklist);
+                mark(*f, &mut observed, &mut worklist);
+            }
+            _ => {}
+        }
+    }
+    (true, observed)
+}
+
 /// The operands of a block's terminator that the output shows.
 pub fn terminator_operands(
     function: &Function,
@@ -567,6 +716,59 @@ fn power_f1_returned(function: &Function, value: ValueId) -> bool {
             && !has_non_return_reader(function, value))
 }
 
+/// Whether `id` is the register result of an R5900 floating-point or VU0
+/// scalar/vector operation (`R5900Float`, `R5900Vector`).
+fn r5900_float_result(function: &Function, id: ValueId) -> bool {
+    let mut current = id;
+    for _ in 0..4 {
+        match function.value(current).op {
+            Op::Extract { v, .. } | Op::Ext { v, .. } => current = v,
+            Op::Result { of, .. } => {
+                let Op::Intrinsic { name, .. } = function.value(of).op else {
+                    return false;
+                };
+                return matches!(
+                    function.intrinsics.get(name as usize),
+                    Some(IntrinsicDef::Effect { effect, .. })
+                        if matches!(
+                            effect.as_ref(),
+                            Effect::R5900Float { .. } | Effect::R5900Vector { .. }
+                        )
+                );
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether the value `$f0` holds at an R5900 return is the function's
+/// floating-point result: computed float/VU0 results (even if also stored or
+/// compared) or constants/entry moves, plus loads that are not copied away.
+fn r5900_f0_returned(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![(value, 0_u8)];
+    let mut loaded = false;
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            Op::Phi { .. } | Op::CallResult { .. } | Op::Unknown { .. } => return false,
+            Op::LiveIn(_) | Op::Const(_) => {}
+            _ if r5900_float_result(function, id) => {}
+            _ => loaded = true,
+        }
+    }
+    !loaded
+        || (!super::calls::leftover(function, value, true)
+            && !has_non_return_reader(function, value))
+}
+
 /// [`returned`] with the register that holds the value.
 ///
 /// A return observes a floating-point return register only where a value
@@ -601,9 +803,7 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                     super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
                 }
                 "ppc_f1" => power_f1_returned(function, value).then_some((loc, value)),
-                "r5900_f0" => (!super::calls::leftover(function, value, true)
-                    && !has_non_return_reader(function, value))
-                .then_some((loc, value)),
+                "r5900_f0" => r5900_f0_returned(function, value).then_some((loc, value)),
                 _ => None,
             }
         }
@@ -1053,6 +1253,7 @@ struct Plan {
     /// Results of each effect statement, in definition order.
     binds: IdMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
+    r5900_upper_observed: Vec<bool>,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -1344,6 +1545,7 @@ fn plan(
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
     let count = function.values.len();
+    let (_, r5900_upper_observed) = r5900_upper_observed_map(function);
     let positions = Positions::new(function);
     let mut marked = vec![false; count];
     let mut uses = vec![0u32; count];
@@ -1416,7 +1618,13 @@ fn plan(
                 }
             }
             _ => {
-                printed_operands(function, calls, id, &mut operands);
+                printed_operands_with_r5900(
+                    function,
+                    calls,
+                    &r5900_upper_observed,
+                    id,
+                    &mut operands,
+                );
                 let block = positions.block[id as usize];
                 for &operand in &operands {
                     read(
@@ -1503,7 +1711,15 @@ fn plan(
         &mut vars,
         budget,
     )?;
-    inline_conversions(function, graph, &mut kind, &mut var_of, &vars, budget)?;
+    inline_conversions(
+        function,
+        graph,
+        &r5900_upper_observed,
+        &mut kind,
+        &mut var_of,
+        &vars,
+        budget,
+    )?;
     super::condense_inline::inline_single_use(
         function,
         &graph.dom.rpo,
@@ -1531,6 +1747,7 @@ fn plan(
         vars,
         binds,
         hidden_saves,
+        r5900_upper_observed,
     })
 }
 
@@ -1549,6 +1766,7 @@ const MAX_INLINE_NODES: u8 = 4;
 fn inline_conversions(
     function: &Function,
     graph: &Graph,
+    r5900_upper_observed: &[bool],
     kind: &mut [Kind],
     var_of: &mut [u32],
     vars: &[VarInfo],
@@ -1575,6 +1793,9 @@ fn inline_conversions(
             }
             let (operand, constant) = match &function.value(id).op {
                 Op::Ext { v, .. } | Op::Extract { v, .. } => (*v, false),
+                _ if let Some(low) = r5900_low64_insert(function, r5900_upper_observed, id) => {
+                    (low, false)
+                }
                 Op::Bin(
                     BinaryOp::Add
                     | BinaryOp::Subtract
@@ -1586,7 +1807,8 @@ fn inline_conversions(
                     b,
                 ) if matches!(function.value(*b).op, Op::Const(_)) => (*a, true),
                 _ if power_float_rules(function)
-                    && let Some(inner) = whole_byte_swap(function, id) =>
+                    && let Some(inner) = whole_byte_swap(function, id)
+                    && !matches!(function.value(inner).op, Op::Load { .. }) =>
                 {
                     if fixed(inner, kind, var_of) {
                         kind[slot] = Kind::Trivial;
@@ -1597,7 +1819,9 @@ fn inline_conversions(
                         // Move the variable from the unwrapped ByteSwap to
                         // its inner value so big-endian stores print the
                         // variable once without a dead ByteSwap temporary or
-                        // duplicated loads.
+                        // duplicated loads. Never touch `ByteSwap(Op::Load)`,
+                        // which `emit_text` prints directly as a big-endian
+                        // dereference only while the Load has no variable.
                         kind[inner as usize] = Kind::Var;
                         var_of[inner as usize] = var;
                         kind[slot] = Kind::Trivial;
@@ -2278,7 +2502,13 @@ impl Builder<'_> {
                 continue;
             }
             let mut operands = std::mem::take(&mut self.scratch);
-            printed_operands(function, self.calls, id, &mut operands);
+            printed_operands_with_r5900(
+                function,
+                self.calls,
+                &self.plan.r5900_upper_observed,
+                id,
+                &mut operands,
+            );
             let mut reads = Reads {
                 size: 1,
                 loads: Vec::new(),

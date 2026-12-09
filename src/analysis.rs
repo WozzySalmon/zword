@@ -1946,7 +1946,17 @@ fn analyze_function_as(
     }
     if isa == InstructionSet::R5900 {
         let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
-        let mut graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
+        let mut tail_jumps: BTreeMap<u64, String> = BTreeMap::new();
+        let mut graph =
+            mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables, &tail_jumps)?;
+        // Cut tail jumps before jump-table discovery so inlined callees do not
+        // contribute foreign jump tables or inflate the graph.
+        let initial_tails = r5900_tail_jumps(image, &graph);
+        if !initial_tails.is_empty() {
+            tail_jumps.extend(initial_tails);
+            graph =
+                mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables, &tail_jumps)?;
+        }
         for _ in 0..16 {
             let found = crate::r5900_jump_table::infer_all(image, &graph);
             let mut added = false;
@@ -1962,11 +1972,28 @@ fn analyze_function_as(
             if !added {
                 break;
             }
-            graph = mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables)?;
+            graph =
+                mips_delay::analyze_r5900_with_tables(image, entry, limits, &tables, &tail_jumps)?;
+            let more_tails = r5900_tail_jumps(image, &graph);
+            let mut cut_more = false;
+            for (slot, warning) in more_tails {
+                if tail_jumps.insert(slot, warning).is_none() {
+                    cut_more = true;
+                }
+            }
+            if cut_more {
+                graph = mips_delay::analyze_r5900_with_tables(
+                    image,
+                    entry,
+                    limits,
+                    &tables,
+                    &tail_jumps,
+                )?;
+            }
         }
         // Re-validate recovered jump tables against the final graph so any
         // dispatch invalidated by newly discovered predecessors is dropped.
-        let (_, settled_graph) = settle_r5900_tables(
+        let (settled_tables, settled_graph) = settle_r5900_tables(
             tables,
             graph,
             |graph| {
@@ -1976,9 +2003,27 @@ fn analyze_function_as(
                     .collect()
             },
             |dispatch| dispatch.jump_address,
-            |tables| mips_delay::analyze_r5900_with_tables(image, entry, limits, tables),
+            |tables| {
+                mips_delay::analyze_r5900_with_tables(image, entry, limits, tables, &tail_jumps)
+            },
         )?;
         graph = settled_graph;
+        let final_tails = r5900_tail_jumps(image, &graph);
+        let mut added_final = false;
+        for (slot, warning) in final_tails {
+            if tail_jumps.insert(slot, warning).is_none() {
+                added_final = true;
+            }
+        }
+        if added_final {
+            graph = mips_delay::analyze_r5900_with_tables(
+                image,
+                entry,
+                limits,
+                &settled_tables,
+                &tail_jumps,
+            )?;
+        }
         graph.format = image.info.format.clone();
         graph.architecture = image.info.architecture.clone();
         graph.boundary_confidence = boundary_confidence(image, &graph);
@@ -3309,6 +3354,306 @@ fn select_tail_jumps(
                 ),
             ));
         }
+    }
+    found
+}
+
+fn r5900_record_word(record: &InstructionRecord) -> Option<u32> {
+    if record.bytes.len() != 8 {
+        return None;
+    }
+    let mut raw = [0_u8; 4];
+    for (slot, pair) in raw.iter_mut().zip(record.bytes.as_bytes().chunks_exact(2)) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(u32::from_le_bytes(raw))
+}
+
+/// Track `$sp` (`r29`) and GPR copies of it across an R5900 graph, returning
+/// `(sp_before, sp_after)` for each instruction address and whether any block
+/// allocated a non-zero stack frame.
+fn r5900_stack_offsets(graph: &FunctionGraph) -> (BTreeMap<u64, (Option<i64>, Option<i64>)>, bool) {
+    type State = [Option<i64>; 32];
+    const SP: usize = 29;
+    // Callee-saved GPRs in R5900 EABI64: $s0-$s7 (16..=23), $gp (28), $sp (29), $fp (30).
+    const PRESERVED: u32 = (0xff << 16) | (1 << 28) | (1 << 29) | (1 << 30);
+
+    let index: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| (block.start, at))
+        .collect();
+    let Some(&first) = index.get(&graph.entry) else {
+        return (BTreeMap::new(), false);
+    };
+    let mut entry_states: Vec<Option<State>> = vec![None; graph.blocks.len()];
+    let mut initial: State = [None; 32];
+    initial[SP] = Some(0);
+    entry_states[first] = Some(initial);
+    let mut work = VecDeque::from([first]);
+    let mut visits = vec![0usize; graph.blocks.len()];
+    let mut offsets: BTreeMap<u64, (Option<i64>, Option<i64>)> = BTreeMap::new();
+    let mut has_frame = false;
+
+    let step_word = |state: &mut State, address: u64, word: u32| {
+        let op = word >> 26;
+        let rs = ((word >> 21) & 31) as usize;
+        let rt = ((word >> 16) & 31) as usize;
+        let rd = ((word >> 11) & 31) as usize;
+        let funct = word & 63;
+        match op {
+            // addiu / daddiu rt, rs, imm
+            9 | 25 => {
+                if rt != 0 {
+                    let imm = i64::from((word as u16) as i16);
+                    state[rt] = state[rs].and_then(|base| base.checked_add(imm));
+                }
+            }
+            // daddu / addu / or rd, rs, rt (register moves with $zero)
+            0 if matches!(funct, 0x21 | 0x25 | 0x2d) && ((word >> 6) & 31) == 0 => {
+                if rd != 0 {
+                    state[rd] = if rt == 0 {
+                        state[rs]
+                    } else if rs == 0 {
+                        state[rt]
+                    } else {
+                        None
+                    };
+                }
+            }
+            _ => {
+                if let Some(decoded) = crate::r5900::decode(address, &word.to_le_bytes()) {
+                    let mut mask = decoded.writes;
+                    while mask != 0 {
+                        let reg = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if reg < 32 {
+                            state[reg] = None;
+                        }
+                    }
+                } else {
+                    *state = [None; 32];
+                }
+            }
+        }
+    };
+
+    while let Some(block_index) = work.pop_front() {
+        let Some(mut state) = entry_states[block_index] else {
+            continue;
+        };
+        let block = &graph.blocks[block_index];
+        let mut pending_call = false;
+        for record in &block.instructions {
+            let before = state[SP];
+            if before.is_some_and(|off| off < 0) {
+                has_frame = true;
+            }
+            let mut is_call = false;
+            if let Some(word) = r5900_record_word(record) {
+                if let Some(decoded) = crate::r5900::decode(record.address, &word.to_le_bytes())
+                    && matches!(decoded.flow, FlowControl::Call | FlowControl::IndirectCall)
+                {
+                    is_call = true;
+                }
+                step_word(&mut state, record.address, word);
+            } else {
+                state = [None; 32];
+            }
+            if pending_call {
+                // Delay slot ran before the call; now apply call clobbers.
+                for (reg, slot) in state.iter_mut().enumerate() {
+                    if (PRESERVED & (1_u32 << reg)) == 0 {
+                        *slot = None;
+                    }
+                }
+                pending_call = false;
+            }
+            if is_call {
+                pending_call = true;
+            }
+            let after = state[SP];
+            offsets
+                .entry(record.address)
+                .and_modify(|(prev_before, prev_after)| {
+                    if *prev_before != before {
+                        *prev_before = None;
+                    }
+                    if *prev_after != after {
+                        *prev_after = None;
+                    }
+                })
+                .or_insert((before, after));
+        }
+        for &successor in &block.successors {
+            let Some(&next) = index.get(&successor) else {
+                continue;
+            };
+            let changed = match &mut entry_states[next] {
+                None => {
+                    entry_states[next] = Some(state);
+                    true
+                }
+                Some(existing) => {
+                    let mut changed = false;
+                    for (slot, &incoming) in existing.iter_mut().zip(&state) {
+                        if *slot != incoming && slot.is_some() {
+                            *slot = None;
+                            changed = true;
+                        }
+                    }
+                    changed
+                }
+            };
+            if changed && visits[next] < MAX_STACK_REVISITS {
+                visits[next] += 1;
+                work.push_back(next);
+            }
+        }
+    }
+    (offsets, has_frame)
+}
+
+/// Direct `j target` tail jumps in an R5900 graph whose delay slot leaves `$sp`
+/// at entry (`offset == 0`) and targets another function start.
+fn r5900_tail_jumps(image: &Image, graph: &FunctionGraph) -> BTreeMap<u64, String> {
+    let extents = image.function_extents();
+    let range_of = |start: u64| {
+        let end = extents
+            .get(&start)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                extents
+                    .range(start.saturating_add(1)..)
+                    .next()
+                    .map(|(&next, _)| next)
+            })
+            .unwrap_or(u64::MAX);
+        start..end
+    };
+    // Only exclude an "own" range when the image actually declared `graph.entry`;
+    // in stripped PS2 ELFs `extents` is empty and `range_of` would span to u64::MAX.
+    let own = if extents.contains_key(&graph.entry) {
+        range_of(graph.entry)
+    } else {
+        0..0
+    };
+    let read_word = |address: u64| -> Option<u32> {
+        let bytes = image.read_code(address, 4).ok()?;
+        bytes.get(..4)?.try_into().ok().map(u32::from_le_bytes)
+    };
+    let is_prologue = |target: u64| -> bool {
+        read_word(target)
+            .is_some_and(|word| matches!(word >> 16, 0x27bd | 0x67bd) && ((word as u16) as i16) < 0)
+    };
+    let after_ret = |target: u64| -> bool {
+        // `jr $ra; <slot>` followed by 0..=2 zero padding words before `target`.
+        for back in [8_u64, 12, 16] {
+            let Some(ret_pc) = target.checked_sub(back) else {
+                continue;
+            };
+            if read_word(ret_pc) != Some(0x03e0_0008) {
+                continue;
+            }
+            let mut pad = ret_pc + 8;
+            let mut all_zero = true;
+            while pad < target {
+                if read_word(pad) != Some(0) {
+                    all_zero = false;
+                    break;
+                }
+                pad += 4;
+            }
+            if all_zero {
+                return true;
+            }
+        }
+        false
+    };
+
+    let (offsets, has_frame) = r5900_stack_offsets(graph);
+    let mut found = BTreeMap::new();
+    let mut j_slots: BTreeSet<u64> = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for block in &graph.blocks {
+        for pair in block.instructions.windows(2) {
+            let [jump, slot] = pair else {
+                continue;
+            };
+            if jump.flow != "mips_delay"
+                || slot.flow != "mips_delay_end"
+                || slot.address != jump.address.wrapping_add(4)
+            {
+                continue;
+            }
+            let Some(word) = r5900_record_word(jump) else {
+                continue;
+            };
+            // Only 26-bit `j target` (opcode 2), not intra-function `b` (`beq $0,$0`).
+            if word >> 26 != 2 {
+                continue;
+            }
+            let [target] = slot.successors[..] else {
+                continue;
+            };
+            j_slots.insert(slot.address);
+            candidates.push((jump.address, slot.address, target));
+        }
+    }
+
+    for (jump_pc, slot_pc, target) in candidates {
+        if target == graph.entry || own.contains(&target) {
+            continue;
+        }
+        let sp_before_jump = offsets.get(&jump_pc).and_then(|(b, _)| *b);
+        let sp_after_slot = offsets.get(&slot_pc).and_then(|(_, a)| *a);
+        if sp_after_slot != Some(0) {
+            continue;
+        }
+        let declared = extents.contains_key(&target);
+        let popped = sp_before_jump.is_some_and(|off| off != 0) || has_frame;
+        let prologue = !declared && !popped && is_prologue(target);
+        let padded_ret = !declared && !popped && !prologue && after_ret(target);
+        let thunk = jump_pc == graph.entry && target < graph.entry;
+        if !(declared || popped || prologue || padded_ret || thunk) {
+            continue;
+        }
+        let range = if declared {
+            range_of(target)
+        } else if graph.entry < target {
+            target..u64::MAX
+        } else {
+            target..graph.entry
+        };
+        let entered_otherwise = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|other| {
+                !j_slots.contains(&other.address)
+                    && !range.contains(&other.address)
+                    && other.successors.contains(&target)
+            });
+        if entered_otherwise {
+            continue;
+        }
+        let evidence = if declared {
+            "a function start the image declares"
+        } else if popped {
+            "inferred: R5900 tail jump after popping the stack frame"
+        } else if prologue {
+            "inferred: R5900 tail jump to a stack-frame prologue"
+        } else if padded_ret {
+            "inferred: R5900 tail jump to a function start after jr $ra"
+        } else {
+            "inferred: the function's first instruction jumps below its entry"
+        };
+        found.insert(
+            slot_pc,
+            format!("{TAIL_JUMP_WARNING_PREFIX}jump at 0x{slot_pc:x} to 0x{target:x}, {evidence}"),
+        );
     }
     found
 }

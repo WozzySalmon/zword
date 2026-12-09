@@ -115,6 +115,15 @@ pub(crate) enum FloatConvention {
     /// Go's register ABI on arm64: V0 is the first floating-point result
     /// register, with no positional argument reading.
     GoInternalArm64,
+    /// PlayStation 2 Emotion Engine (R5900) EABI64: `$f0` returns, `$f12-$f19`
+    /// are single-precision floating-point argument registers.
+    R5900Eabi64,
+    /// PowerPC 32-bit System V / GameCube-Wii EABI: `f1` returns, `f1-f8` are
+    /// floating-point argument registers.
+    Ppc32Sysv,
+    /// PowerPC 64-bit ELFv1/ELFv2: `f1` returns, `f1-f8` are the first eight
+    /// floating-point argument registers.
+    Ppc64,
 }
 
 impl FloatConvention {
@@ -127,6 +136,9 @@ impl FloatConvention {
             CallConvention::Aapcs64 => Some(Self::Aapcs64),
             CallConvention::GoInternalAmd64 => Some(Self::GoInternalAmd64),
             CallConvention::GoInternalArm64 => Some(Self::GoInternalArm64),
+            CallConvention::R5900Eabi64 => Some(Self::R5900Eabi64),
+            CallConvention::Ppc32Sysv => Some(Self::Ppc32Sysv),
+            CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 => Some(Self::Ppc64),
             _ => None,
         }
     }
@@ -140,6 +152,19 @@ impl FloatConvention {
                 "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
             ],
             Self::Aapcs64 => &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+            Self::R5900Eabi64 => &[
+                "r5900_f12",
+                "r5900_f13",
+                "r5900_f14",
+                "r5900_f15",
+                "r5900_f16",
+                "r5900_f17",
+                "r5900_f18",
+                "r5900_f19",
+            ],
+            Self::Ppc32Sysv | Self::Ppc64 => &[
+                "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+            ],
             Self::GoInternalAmd64 | Self::GoInternalArm64 => &[],
         }
     }
@@ -149,6 +174,8 @@ impl FloatConvention {
         match self {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "xmm0",
             Self::Aapcs64 | Self::GoInternalArm64 => "v0",
+            Self::R5900Eabi64 => "r5900_f0",
+            Self::Ppc32Sysv | Self::Ppc64 => "ppc_f1",
         }
     }
 
@@ -158,6 +185,9 @@ impl FloatConvention {
         match self {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "rax",
             Self::Aapcs64 | Self::GoInternalArm64 => "x0",
+            Self::R5900Eabi64 => "r5900_r2",
+            Self::Ppc32Sysv => "ppc32_r3",
+            Self::Ppc64 => "ppc_r3",
         }
     }
 

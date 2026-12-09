@@ -475,100 +475,6 @@ struct Printer<'a> {
     r5900_upper_observed: &'a [bool],
 }
 
-fn r5900_upper_observed_map(function: &Function) -> (bool, Vec<bool>) {
-    let has_r5900 = function.vars.iter().any(|var| {
-        matches!(
-            &var.variable,
-            crate::ssa::Variable::Register { root } if root.starts_with("r5900_r")
-        )
-    });
-    if !has_r5900 {
-        return (false, Vec::new());
-    }
-    let mut observed = vec![false; function.values.len()];
-    let mut worklist: Vec<ValueId> = Vec::new();
-    let mark = |id: ValueId, observed: &mut [bool], worklist: &mut Vec<ValueId>| {
-        if let Some(slot) = observed.get_mut(id as usize)
-            && !*slot
-        {
-            *slot = true;
-            worklist.push(id);
-        }
-    };
-    for value in &function.values {
-        match &value.op {
-            Op::Store { v, .. } if function.value(*v).bits > 64 => {
-                mark(*v, &mut observed, &mut worklist);
-            }
-            Op::Extract { v, lo } if u16::from(*lo) + value.bits > 64 => {
-                mark(*v, &mut observed, &mut worklist);
-            }
-            Op::Bin(_, a, b) if value.bits > 64 => {
-                mark(*a, &mut observed, &mut worklist);
-                mark(*b, &mut observed, &mut worklist);
-            }
-            Op::Cmp { a, b, .. }
-                if function.value(*a).bits > 64 || function.value(*b).bits > 64 =>
-            {
-                mark(*a, &mut observed, &mut worklist);
-                mark(*b, &mut observed, &mut worklist);
-            }
-            Op::Not(a) | Op::Neg(a) if value.bits > 64 => {
-                mark(*a, &mut observed, &mut worklist);
-            }
-            Op::Intrinsic { name, args } => {
-                let is_scalar_r5900 =
-                    function
-                        .intrinsics
-                        .get(*name as usize)
-                        .is_some_and(|intrinsic| {
-                            matches!(
-                                intrinsic,
-                                IntrinsicDef::Effect { effect, .. }
-                                    if matches!(
-                                        effect.as_ref(),
-                                        Effect::R5900Unaligned { .. }
-                                            | Effect::R5900Float { .. }
-                                            | Effect::R5900System { .. }
-                                    )
-                            )
-                        });
-                if !is_scalar_r5900 {
-                    for &arg in args {
-                        if function.value(arg).bits > 64 {
-                            mark(arg, &mut observed, &mut worklist);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    while let Some(id) = worklist.pop() {
-        let Some(value) = function.values.get(id as usize) else {
-            continue;
-        };
-        match &value.op {
-            Op::Phi { inputs, .. } => {
-                for &(_, arg) in inputs {
-                    mark(arg, &mut observed, &mut worklist);
-                }
-            }
-            Op::Insert { into, lo: 0, .. } => mark(*into, &mut observed, &mut worklist),
-            Op::Insert { into, v, .. } => {
-                mark(*into, &mut observed, &mut worklist);
-                mark(*v, &mut observed, &mut worklist);
-            }
-            Op::Select { t, f, .. } => {
-                mark(*t, &mut observed, &mut worklist);
-                mark(*f, &mut observed, &mut worklist);
-            }
-            _ => {}
-        }
-    }
-    (true, observed)
-}
-
 /// What a value is given to, for the readable-text layer's implicit
 /// conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4692,7 +4598,13 @@ impl Printer<'_> {
             return 0;
         }
         let mut operands = Vec::new();
-        emit::printed_operands(self.function, self.calls, id, &mut operands);
+        emit::printed_operands_with_r5900(
+            self.function,
+            self.calls,
+            self.r5900_upper_observed,
+            id,
+            &mut operands,
+        );
         operands
             .iter()
             .map(|&operand| self.reads(operand, var, depth + 1))
@@ -6111,7 +6023,11 @@ impl Printer<'_> {
                 _ => None,
             };
             line.text.push_str(if float {
-                "uint128_t"
+                match super::eval::root_bits(&param.name) {
+                    32 => "uint32_t",
+                    64 => "uint64_t",
+                    _ => "uint128_t",
+                }
             } else {
                 typed.or(inferred.as_deref()).unwrap_or(scalar_type)
             });
@@ -6833,7 +6749,7 @@ fn emit_with(
     } else {
         super::inferred_types::Inferred::default()
     };
-    let (r5900_has_gpr, r5900_upper_observed) = r5900_upper_observed_map(function);
+    let (r5900_has_gpr, r5900_upper_observed) = emit::r5900_upper_observed_map(function);
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
         let mut printer = Printer {
             ir,

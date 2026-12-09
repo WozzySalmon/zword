@@ -293,6 +293,8 @@ impl SemanticProfile {
     /// register of its position.
     pub const fn renders_float_parameters(&self) -> bool {
         self.renders_float_returns()
+            || base_profile_id(self.id) == R5900_QUADWORD_MEMORY_PROFILE
+            || has_power_float(self.id)
     }
 
     /// Whether the library-types layer may type a pointer the text steps

@@ -4021,4 +4021,145 @@ mod tests {
         );
         assert!(text.contains("if ("), "expected structured branch:\n{text}");
     }
+
+    #[test]
+    fn r5900_tail_call_float_abi_and_dead_upper_unknown_pruning() {
+        let mut elf = vec![0_u8; 0x500];
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        // Minimal 32-bit little-endian MIPS (R5900/EABI64) ELF with one PT_LOAD at 0x100000.
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        put16(&mut elf, 16, 2); // ET_EXEC
+        put16(&mut elf, 18, 8); // EM_MIPS
+        put32(&mut elf, 20, 1); // EV_CURRENT
+        put32(&mut elf, 24, 0x100100); // e_entry
+        put32(&mut elf, 28, 52); // e_phoff
+        put32(&mut elf, 36, 0x2092_4001); // EF_MIPS_MACH_5900 | EF_MIPS_ABI_EABI64
+        put16(&mut elf, 40, 52); // e_ehsize
+        put16(&mut elf, 42, 32); // e_phentsize
+        put16(&mut elf, 44, 1); // e_phnum
+        // PT_LOAD: offset 0x100, vaddr 0x100100, filesz/memsz 0x400, PF_R|PF_W|PF_X
+        put32(&mut elf, 52, 1); // p_type = PT_LOAD
+        put32(&mut elf, 56, 0x100);
+        put32(&mut elf, 60, 0x100100);
+        put32(&mut elf, 64, 0x100100);
+        put32(&mut elf, 68, 0x400);
+        put32(&mut elf, 72, 0x400);
+        put32(&mut elf, 76, 7);
+        put32(&mut elf, 80, 0x10);
+
+        let write_words = |buf: &mut [u8], addr: u64, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                let off = 0x100 + (addr - 0x100100) as usize + 4 * i;
+                buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        // 0x100100: tail-call caller -> pops frame in delay slot of `j 0x100300`.
+        write_words(
+            &mut elf,
+            0x100100,
+            &[
+                0x27bd_fff0, // addiu $sp, $sp, -16
+                0xffbf_0000, // sd $ra, 0($sp)
+                0x0c04_0080, // jal 0x100200
+                0x0000_0000, // nop
+                0xdfbf_0000, // ld $ra, 0($sp)
+                0x0804_00c0, // j 0x100300
+                0x27bd_0010, // addiu $sp, $sp, 16
+            ],
+        );
+        // 0x100200: helper callee (jr $ra; nop)
+        write_words(&mut elf, 0x100200, &[0x03e0_0008, 0x0000_0000]);
+        // 0x100300: tail-call target (addiu $v0, $a0, 1; jr $ra; nop)
+        write_words(&mut elf, 0x100300, &[0x2482_0001, 0x03e0_0008, 0x0000_0000]);
+        // 0x100340: float params ($f12, $f13), float call arg ($f12) on a
+        // conditional call clobbering $t0, vsqrt via $t0, float return in $f0
+        // (must not leak unknown_r5900_r8_* or bogus r5900_r8 param).
+        write_words(
+            &mut elf,
+            0x100340,
+            &[
+                0x27bd_fff0, // addiu $sp, $sp, -16
+                0xffbf_0000, // sd $ra, 0($sp)
+                0x460d_6000, // add.s $f0, $f12, $f13
+                0xe7a0_0008, // swc1 $f0, 8($sp)
+                0x1080_0004, // beq $a0, $zero, 0x100364
+                0x0000_0000, // nop
+                0x460d_6300, // add.s $f12, $f12, $f13
+                0x0c04_0080, // jal 0x100200
+                0x0000_0000, // nop
+                // 0x100364:
+                0xc7a0_0008, // lwc1 $f0, 8($sp)
+                0x4408_0000, // mfc1 $t0, $f0
+                0x48a8_0800, // qmtc2 $t0, $vf1
+                0x4a01_03bd, // vsqrt $Q, $vf1x
+                0x4a00_03bf, // vwaitq
+                0x4848_b000, // cfc2 $t0, $vi22
+                0x4488_0000, // mtc1 $t0, $f0
+                0xdfbf_0000, // ld $ra, 0($sp)
+                0x03e0_0008, // jr $ra
+                0x27bd_0010, // addiu $sp, $sp, 16
+            ],
+        );
+
+        let path =
+            std::env::temp_dir().join(format!("zword-r5900-tail-float-{}.elf", std::process::id()));
+        std::fs::write(&path, &elf).unwrap();
+        let image = crate::image::Image::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+
+        // 1. Tail call cuts `j 0x100300` instead of inlining or emitting __jump_unrecovered.
+        let tail_graph = crate::analysis::analyze_function(&image, 0x100100, limits).unwrap();
+        let tail_out = crate::decompile::pipeline::run_with(
+            &tail_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        );
+        let tail_text = tail_out.decompilation.text();
+        assert_eq!(
+            tail_out.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete,
+            "tail-call function should be complete:\n{tail_text}"
+        );
+        assert!(
+            tail_text.contains("/* tail call */") && !tail_text.contains("__jump_unrecovered"),
+            "expected tail call for j 0x100300:\n{tail_text}"
+        );
+
+        // 2. Float params/return + no unknown_r5900_r8_* + no bogus r5900_r8 param + no r5900_r2 note.
+        let float_graph = crate::analysis::analyze_function(&image, 0x100340, limits).unwrap();
+        let float_out = crate::decompile::pipeline::run_with(
+            &float_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        );
+        let float_text = float_out.decompilation.text();
+        assert_eq!(
+            float_out.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete,
+            "float+vsqrt function should be complete:\n{float_text}"
+        );
+        assert!(
+            float_text.contains("uint32_t r5900_f12")
+                && float_text.contains("uint32_t r5900_f13")
+                && float_text.contains("sub_100200(/*float*/")
+                && float_text.contains("/*float*/ __r5900_sqrts("),
+            "expected float params, float call arg, and float sqrt return:\n{float_text}"
+        );
+        assert!(
+            !float_text.contains("unknown_r5900_")
+                && !float_text.contains("r5900_r8")
+                && !float_text.contains("r5900_r2 is set"),
+            "expected dead upper-64 unknown and bogus r5900_r8/r5900_r2 noise gone:\n{float_text}"
+        );
+    }
 }
