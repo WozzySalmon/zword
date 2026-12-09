@@ -3257,6 +3257,12 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// jump is a tail call, with the stack as at entry, is for the decompiler
 /// to show; it leaves the jump unrecovered otherwise.
 fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
+    if matches!(
+        isa,
+        InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Ppc32Gekko)
+    ) {
+        return power_tail_jumps(image, graph, isa);
+    }
     if isa != InstructionSet::X86 {
         return Vec::new();
     }
@@ -3267,6 +3273,178 @@ fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<
         |address| image.read_code(address, 1).ok(),
         isa,
     )
+}
+
+/// The offset of `r1` from its value at entry before each instruction of a
+/// 32-bit PowerPC graph, and whether the path there popped a frame (`r1`
+/// went from below its entry value back to it). `None` where paths
+/// disagree or an instruction sets `r1` some other way. Frames are opened
+/// with `stwu r1,-N(r1)` and closed with `addi r1,r1,N` or by loading the
+/// back chain (`lwz r1,0(r1)`).
+fn power_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, Option<(i64, bool)>> {
+    type State = Option<(i64, bool)>;
+    // Indexed stores of op 31, whose `rD` field is a source.
+    const STORES: [u32; 16] = [
+        150, 151, 183, 215, 247, 407, 439, 661, 662, 663, 695, 725, 727, 759, 918, 983,
+    ];
+    let step = |state: State, word: u32| -> State {
+        let (op, d, a) = (word >> 26, (word >> 21) & 31, (word >> 16) & 31);
+        let immediate = i64::from(word as u16 as i16);
+        let (offset, popped) = state?;
+        let moved = |to: i64| Some((to, popped || (offset != 0 && to == 0)));
+        match op {
+            // stwu r1, -N(r1)
+            37 if d == 1 && a == 1 => moved(offset.checked_add(immediate)?),
+            37 if a == 1 => None,
+            // addi r1, r1, N
+            14 if d == 1 && a == 1 => moved(offset.checked_add(immediate)?),
+            // lwz r1, 0(r1): the back chain, which holds the entry value.
+            32 if d == 1 && a == 1 && immediate == 0 && offset != 0 => moved(0),
+            14 | 15 | 32..=35 | 40..=43 | 46 if d == 1 => None,
+            24..=29 if a == 1 => None,
+            31 if a == 1
+                && matches!((word >> 1) & 0x3ff, 444 | 183 | 124 | 412 | 476 | 28 | 60) =>
+            {
+                None
+            }
+            31 if d == 1 && !STORES.contains(&((word >> 1) & 0x3ff)) => None,
+            _ => state,
+        }
+    };
+    let index: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| (block.start, at))
+        .collect();
+    let mut offsets: BTreeMap<u64, State> = BTreeMap::new();
+    let Some(&first) = index.get(&graph.entry) else {
+        return offsets;
+    };
+    let mut entry_states: Vec<Option<State>> = vec![None; graph.blocks.len()];
+    entry_states[first] = Some(Some((0, false)));
+    let mut work = VecDeque::from([first]);
+    let mut visits = vec![0usize; graph.blocks.len()];
+    while let Some(block_index) = work.pop_front() {
+        let Some(mut state) = entry_states[block_index] else {
+            continue;
+        };
+        let block = &graph.blocks[block_index];
+        for record in &block.instructions {
+            offsets
+                .entry(record.address)
+                .and_modify(|before| {
+                    if *before != state {
+                        *before = None;
+                    }
+                })
+                .or_insert(state);
+            let mut buffer = [0; 15];
+            state = match record_bytes(record, &mut buffer) {
+                Some(bytes) if bytes.len() == 4 => step(
+                    state,
+                    u32::from_be_bytes(bytes.try_into().expect("four bytes")),
+                ),
+                _ => None,
+            };
+        }
+        for &successor in &block.successors {
+            let Some(&next) = index.get(&successor) else {
+                continue;
+            };
+            let changed = match &mut entry_states[next] {
+                None => {
+                    entry_states[next] = Some(state);
+                    true
+                }
+                Some(existing) if *existing != state && existing.is_some() => {
+                    *existing = None;
+                    true
+                }
+                Some(_) => false,
+            };
+            if changed && visits[next] < MAX_STACK_REVISITS {
+                visits[next] += 1;
+                work.push_back(next);
+            }
+        }
+    }
+    offsets
+}
+
+/// Plain `b` tail jumps of a 32-bit PowerPC graph (GameCube, Wii and PowerPC
+/// ELF code have no unwind rows to say where functions end). A `b` leaves
+/// the function when `r1` is back at its entry value and the target opens
+/// a stack frame (`mflr r0` or `stwu r1,-N(r1)`, which no label inside a
+/// function does), when the path popped this function's own frame first,
+/// or when the `b` is the function's first instruction (a thunk). A target
+/// the graph also reaches another way, from outside the callee, is kept.
+fn power_tail_jumps(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+) -> Vec<(u64, String)> {
+    const MFLR_R0: u32 = 0x7c08_02a6;
+    let read_word = |address: u64| -> Option<u32> {
+        let bytes = image.read_code(address, 4).ok()?;
+        Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
+    };
+    let records = || graph.blocks.iter().flat_map(|block| &block.instructions);
+    let mut offsets = None;
+    let mut found = Vec::new();
+    for record in records() {
+        let [target] = record.successors[..] else {
+            continue;
+        };
+        if record.flow != "branch"
+            || target == graph.entry
+            || direct_record_target(isa, record) != Some(target)
+        {
+            continue;
+        }
+        let Some(Some((0, popped))) = offsets
+            .get_or_insert_with(|| power_stack_offsets(graph))
+            .get(&record.address)
+            .copied()
+        else {
+            continue;
+        };
+        let opens = read_word(target).is_some_and(|first| {
+            first == MFLR_R0 || (first >> 16 == 0x9421 && first & 0x8000 != 0)
+        });
+        let thunk = record.address == graph.entry;
+        if !(opens || popped || thunk) {
+            continue;
+        }
+        let callee = if graph.entry < target {
+            target..u64::MAX
+        } else {
+            target..graph.entry
+        };
+        let entered_otherwise = records().any(|other| {
+            other.address != record.address
+                && !callee.contains(&other.address)
+                && other.successors.contains(&target)
+        });
+        if entered_otherwise {
+            continue;
+        }
+        let evidence = if opens {
+            "inferred: PowerPC tail branch to a stack-frame prologue"
+        } else if popped {
+            "inferred: PowerPC tail branch after popping the stack frame"
+        } else {
+            "inferred: the function's first instruction branches away"
+        };
+        found.push((
+            record.address,
+            format!(
+                "{TAIL_JUMP_WARNING_PREFIX}jump at 0x{:x} to 0x{target:x}, {evidence}",
+                record.address
+            ),
+        ));
+    }
+    found
 }
 
 /// `tail_jumps` over the image's declared extents and a byte reader.
@@ -5768,6 +5946,89 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GameCube DOL whose one text section at 0x80003100 holds `words`.
+    fn dol_with_text(words: &[(u32, u32)]) -> Image {
+        let mut file = vec![0_u8; 0x200];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        for (offset, word) in [
+            (0x00, 0x100),
+            (0x48, 0x8000_3100),
+            (0x90, 0x100),
+            (0xe0, 0x8000_3100),
+        ] {
+            put(&mut file, offset, word);
+        }
+        for &(address, word) in words {
+            put(&mut file, 0x100 + (address - 0x8000_3100) as usize, word);
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "zword-analysis-dol-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, file).unwrap();
+        let image = Image::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        image
+    }
+
+    #[test]
+    fn a_powerpc_b_with_the_entry_stack_to_a_frame_or_after_a_pop_is_a_tail_jump() {
+        const LIMITS: Limits = Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let holds = |graph: &FunctionGraph, address: u64| {
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|record| record.address == address)
+        };
+        let tail = |graph: &FunctionGraph| {
+            graph
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with(TAIL_JUMP_WARNING_PREFIX))
+        };
+        // Pops its frame, then `b` to a function that opens one.
+        let image = dol_with_text(&[
+            (0x8000_3100, 0x9421_fff0), // stwu r1, -16(r1)
+            (0x8000_3104, 0x3821_0010), // addi r1, r1, 16
+            (0x8000_3108, 0x4800_0018), // b 0x80003120
+            (0x8000_3120, 0x7c08_02a6), // mflr r0
+            (0x8000_3124, 0x7c08_03a6), // mtlr r0
+            (0x8000_3128, 0x4e80_0020), // blr
+        ]);
+        let graph = analyze_function(&image, 0x8000_3100, LIMITS).unwrap();
+        assert!(tail(&graph));
+        assert!(!holds(&graph, 0x8000_3120));
+        // With the frame still allocated, the `b` reaches this function's
+        // own epilogue: followed, not cut.
+        let image = dol_with_text(&[
+            (0x8000_3100, 0x9421_fff0), // stwu r1, -16(r1)
+            (0x8000_3104, 0x4800_001c), // b 0x80003120
+            (0x8000_3120, 0x3821_0010), // addi r1, r1, 16
+            (0x8000_3124, 0x4e80_0020), // blr
+        ]);
+        let graph = analyze_function(&image, 0x8000_3100, LIMITS).unwrap();
+        assert!(!tail(&graph));
+        assert!(holds(&graph, 0x8000_3124));
+        // A leaf's `b` to a label that opens no frame is followed too.
+        let image = dol_with_text(&[
+            (0x8000_3100, 0x2c03_0000), // cmpwi r3, 0
+            (0x8000_3104, 0x4800_001c), // b 0x80003120
+            (0x8000_3120, 0x3860_0001), // li r3, 1
+            (0x8000_3124, 0x4e80_0020), // blr
+        ]);
+        let graph = analyze_function(&image, 0x8000_3100, LIMITS).unwrap();
+        assert!(!tail(&graph));
+        assert!(holds(&graph, 0x8000_3124));
+    }
 
     #[test]
     fn gekko_instruction_text_names_paired_single_instructions() {
