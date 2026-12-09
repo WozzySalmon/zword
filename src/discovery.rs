@@ -24,6 +24,9 @@ pub(crate) use macho_inline_data::MAX_MACHO_INLINE_DATA_ENTRIES;
 pub use macho_inline_data::{MachoInlineDataEntry, MachoInlineDataKind};
 
 const WINDOW_BYTES: usize = 16 * 1024;
+/// How far before a PS2 R5900 function start padding and dead GCC fragments
+/// may reach back to the previous function's end.
+const R5900_DEAD_BYTES: u64 = 256;
 /// Resource ceilings of one discovery. They bound memory and time on hostile
 /// input; reaching a requested limit below them is reported as a partial
 /// discovery with a named limit, never as a silent truncation.
@@ -175,7 +178,9 @@ pub enum CandidateEvidence {
     },
     /// The end of INT3 padding in a PE x86-64 executable gap: the first byte
     /// after padding that opens the gap, or a 16-byte boundary directly
-    /// after at least two padding bytes. Speculative.
+    /// after at least two padding bytes. In a GameCube or Wii DOL: the
+    /// first word after any zero or `nop` padding of a gap that follows a
+    /// `blr`, `rfi` or plain `b` (see `seed_power_gap_starts`). Speculative.
     PaddingAlignedStart,
     /// A row of the load configuration's control-flow guard function table
     /// (`GuardCFFunctionTable`): the linker lists every function whose
@@ -1205,10 +1210,26 @@ fn discover_core(
         && image.info.format == crate::dol::FORMAT
         && !overlaps
     {
-        state.scan_power_data_pointers();
+        let pointed = state.scan_power_data_pointers();
         state.traverse();
         state.scan_built_code_addresses();
         state.traverse();
+        // Each round seeds the functions right after those the last one
+        // decoded, so a run of unused library functions takes one round per
+        // function.
+        for _ in 0..4 {
+            for _ in 0..256 {
+                let gaps = unexplored(&ranges, &state.decoded);
+                if !state.seed_power_gap_starts(&gaps, &pointed) {
+                    break;
+                }
+                state.traverse();
+            }
+            if !state.seed_power_tail_branches(&ranges) {
+                break;
+            }
+            state.traverse();
+        }
     }
     if limits.max_scan_bytes > 0 && policy.r5900_frames && isa == InstructionSet::R5900 && !overlaps
     {
@@ -2740,7 +2761,10 @@ impl Traversal<'_> {
     /// follow a `blr`), so a word is taken only when it names an aligned
     /// code address that no decoded instruction covers and that opens like a
     /// function ([`Self::looks_like_power_function_start`]).
-    fn scan_power_data_pointers(&mut self) {
+    ///
+    /// Returns every aligned code address a data word names, seeded or not.
+    fn scan_power_data_pointers(&mut self) -> BTreeSet<u64> {
+        let mut pointed = BTreeSet::new();
         let mut scanned = 0_usize;
         for index in 0..self.image.info.segments.len() {
             let segment = &self.image.info.segments[index];
@@ -2752,7 +2776,7 @@ impl Traversal<'_> {
             while delta.checked_add(4).is_some_and(|end| end <= backed) {
                 if scanned >= self.limits.max_scan_bytes {
                     self.warnings.insert("data pointer scan limit reached");
-                    return;
+                    return pointed;
                 }
                 let wanted = (self.limits.max_scan_bytes - scanned).min(WINDOW_BYTES * 4);
                 let Ok(bytes) = self.image.read_data_chunk(index, delta, wanted.max(4)) else {
@@ -2767,12 +2791,11 @@ impl Traversal<'_> {
                 for (row, value) in bytes[..usable].chunks_exact(4).enumerate() {
                     let target =
                         u64::from(u32::from_be_bytes(value.try_into().expect("four bytes")));
-                    if target % 4 != 0
-                        || target < 4
-                        || !self.is_code_address(target)
-                        || self.decoded.is_start(target)
-                        || self.decoded.is_interior(target)
-                    {
+                    if target % 4 != 0 || target < 4 || !self.is_code_address(target) {
+                        continue;
+                    }
+                    pointed.insert(target);
+                    if self.decoded.is_start(target) || self.decoded.is_interior(target) {
                         continue;
                     }
                     if !self.looks_like_power_function_start(target) {
@@ -2782,7 +2805,7 @@ impl Traversal<'_> {
                         && !self.candidates.contains_key(&target)
                     {
                         self.warnings.insert("candidate limit reached");
-                        return;
+                        return pointed;
                     }
                     let Some(slot) = base.checked_add(delta + (row * 4) as u64) else {
                         continue;
@@ -2797,6 +2820,170 @@ impl Traversal<'_> {
                 scanned += usable;
             }
         }
+        pointed
+    }
+
+    /// Seed the targets of DOL tail calls: a plain `b` in decoded code
+    /// whose target opens a stack frame (`mflr r0` or `stwu r1,-N(r1)`),
+    /// which no label inside a function does, or a `b` that is all of a
+    /// known function (a thunk). Traversal follows such a `b` as a jump and
+    /// would otherwise print the callee inside its caller. Inferred.
+    fn seed_power_tail_branches(&mut self, ranges: &[ExecutableRange]) -> bool {
+        const MFLR_R0: u32 = 0x7c08_02a6;
+        let read_word = |address: u64| -> Option<u32> {
+            let bytes = self.image.read_code(address, 4).ok()?;
+            Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
+        };
+        let mut found = Vec::new();
+        for range in ranges {
+            let mut cursor = (range.start + 3) & !3;
+            while cursor < range.end {
+                let wanted = ((range.end - cursor) as usize).min(WINDOW_BYTES);
+                let Ok(bytes) = self.image.read_code(cursor, wanted.max(4)) else {
+                    break;
+                };
+                let usable = bytes.len() & !3;
+                if usable == 0 {
+                    break;
+                }
+                for (row, chunk) in bytes[..usable].chunks_exact(4).enumerate() {
+                    let pc = cursor + (row * 4) as u64;
+                    let word = u32::from_be_bytes(chunk.try_into().expect("four bytes"));
+                    if word >> 26 != 18 || word & 1 != 0 || !self.decoded.is_start(pc) {
+                        continue;
+                    }
+                    let offset = i64::from(((word & 0x03ff_fffc) << 6) as i32 >> 6);
+                    let target = if word & 2 == 0 {
+                        pc.wrapping_add_signed(offset) & 0xffff_ffff
+                    } else {
+                        offset as u64 & 0xffff_ffff
+                    };
+                    if target % 4 != 0
+                        || target == pc
+                        || !self.is_code_address(target)
+                        || self.candidates.contains_key(&target)
+                    {
+                        continue;
+                    }
+                    // A function whose first instruction is `b`, followed by nothing
+                    // of its own: undecoded code or the next function (stub
+                    // tables).
+                    let thunk = self.candidates.contains_key(&pc)
+                        && (!self.decoded.is_start(pc + 4)
+                            || self.candidates.contains_key(&(pc + 4)));
+                    let opens = read_word(target).is_some_and(|first| {
+                        first == MFLR_R0 || (first >> 16 == 0x9421 && first & 0x8000 != 0)
+                    });
+                    if opens || thunk {
+                        found.push((target, pc));
+                    }
+                }
+                cursor += usable as u64;
+            }
+        }
+        let seeded = !found.is_empty();
+        for (target, source) in found {
+            if self.candidates.contains_key(&target) {
+                continue;
+            }
+            if self.candidates.len() == self.limits.max_candidates {
+                self.warnings.insert("candidate limit reached");
+                return false;
+            }
+            self.candidate(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::TailJump { source },
+            );
+        }
+        seeded
+    }
+
+    /// Seed GameCube and Wii DOL functions that nothing calls, points at or
+    /// builds: library code linked in but unused, mostly. A gap of code no
+    /// traversal reached is taken as a function when the word before it is
+    /// a decoded `blr`, `rfi` or plain `b` (the previous function's end),
+    /// its first word after any zero or `nop` padding is one no data word
+    /// names (data-named words are left to
+    /// [`Self::scan_power_data_pointers`], which knows switch tables), and
+    /// it decodes, with every direct target in code, to an exit of its own
+    /// before the gap ends. Speculative.
+    fn seed_power_gap_starts(&mut self, gaps: &[ExecutableRange], pointed: &BTreeSet<u64>) -> bool {
+        const BLR: u32 = 0x4e80_0020;
+        const RFI: u32 = 0x4c00_0064;
+        const NOP: u32 = 0x6000_0000;
+        const MAX_RUN_BYTES: u64 = 4096;
+        let read_word = |address: u64| -> Option<u32> {
+            let bytes = self.image.read_code(address, 4).ok()?;
+            Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
+        };
+        let mut starts = Vec::new();
+        for gap in gaps {
+            let Some(before) = gap.start.checked_sub(4) else {
+                continue;
+            };
+            if gap.start % 4 != 0 || !self.decoded.is_start(before) {
+                continue;
+            }
+            let ends = read_word(before).is_some_and(|word| {
+                word == BLR || word == RFI || (word >> 26 == 18 && word & 1 == 0)
+            });
+            if !ends {
+                continue;
+            }
+            let mut start = gap.start;
+            while start < gap.end && matches!(read_word(start), Some(0 | NOP)) {
+                start += 4;
+            }
+            if start >= gap.end || pointed.contains(&start) || self.candidates.contains_key(&start)
+            {
+                continue;
+            }
+            let mut pc = start;
+            let mut exits = false;
+            while pc + 4 <= gap.end && pc - start < MAX_RUN_BYTES {
+                let Ok(bytes) = self.image.read_code(pc, 4) else {
+                    break;
+                };
+                let instruction = InstructionDecoder::new(self.isa, &bytes, pc).decode();
+                let Some(flow) = instruction.flow().filter(|_| instruction.len() == 4) else {
+                    break;
+                };
+                if instruction
+                    .direct_target(pc)
+                    .is_some_and(|target| !self.is_code_address(target))
+                {
+                    break;
+                }
+                pc += 4;
+                if !matches!(
+                    flow,
+                    FlowControl::Next
+                        | FlowControl::Call
+                        | FlowControl::IndirectCall
+                        | FlowControl::ConditionalBranch
+                ) {
+                    exits = true;
+                    break;
+                }
+            }
+            if exits {
+                starts.push(start);
+            }
+        }
+        let queued = !starts.is_empty();
+        for start in starts {
+            if self.candidates.len() == self.limits.max_candidates {
+                self.warnings.insert("candidate limit reached");
+                return false;
+            }
+            self.candidate(
+                start,
+                CandidateConfidence::Speculative,
+                CandidateEvidence::PaddingAlignedStart,
+            );
+        }
+        queued
     }
 
     /// Whether a DOL code address opens a function the way
@@ -2849,8 +3036,10 @@ impl Traversal<'_> {
     /// with a high-half load and a low-half add or or (`lui`+`addiu`/`ori` on
     /// R5900, `lis`+`addi`/`ori` on a GameCube or Wii DOL): callbacks,
     /// state handlers and methods whose address is passed or stored rather
-    /// than called. The pair must use the same register within 16
-    /// instructions, and the address must be aligned code that no decoded
+    /// than called. On a DOL the pair must use the same register within 16
+    /// instructions; on R5900 the high half lasts until the register is
+    /// written or a call or return ends it ([`r5900_ended_registers`]). The
+    /// address must be aligned code that no decoded
     /// instruction covers and that opens like a function
     /// ([`Self::looks_like_r5900_function_start`],
     /// [`Self::looks_like_power_function_start`]). Inferred.
@@ -2878,6 +3067,14 @@ impl Traversal<'_> {
         for range in ranges {
             // The high half each register last received, and where.
             let mut high: [Option<(u64, u64)>; 32] = [None; 32];
+            // R5900 registers a call or return ends, applied once its delay
+            // slot has run: `armed` at the jump, `due` at the slot.
+            let (mut armed, mut due) = (0_u32, 0_u32);
+            // A forward R5900 branch or `j` whose delay slot is a `lui`
+            // carries that high half to its target: (target, register,
+            // value, `lui` address).
+            let mut branch_target: Option<u64> = None;
+            let mut carried: Vec<(u64, u32, u64, u64)> = Vec::new();
             let mut cursor = (range.start + 3) & !3;
             while cursor < range.end {
                 if scanned >= self.limits.max_scan_bytes {
@@ -2902,6 +3099,24 @@ impl Traversal<'_> {
                     } else {
                         u32::from_be_bytes(raw)
                     };
+                    for (register, slot) in high.iter_mut().enumerate() {
+                        if due & (1 << register) != 0 {
+                            *slot = None;
+                        }
+                    }
+                    due = std::mem::take(&mut armed);
+                    let slot_of = branch_target.take();
+                    if r5900 {
+                        armed = r5900_ended_registers(word);
+                        carried.retain(|&(target, register, value, at)| {
+                            if target != pc {
+                                return target > pc;
+                            }
+                            high[register as usize] = Some((value, at));
+                            false
+                        });
+                        branch_target = r5900_forward_target(pc, word);
+                    }
                     let opcode = word >> 26;
                     let (a, b) = ((word >> 21) & 31, (word >> 16) & 31);
                     let immediate = word & 0xffff;
@@ -2914,12 +3129,18 @@ impl Traversal<'_> {
                     };
                     if let Some((register, value)) = load_high {
                         high[register as usize] = Some((value, pc));
+                        if let Some(target) = slot_of {
+                            carried.push((target, register, value, pc));
+                        }
                         continue;
                     }
                     // (source, combined) of `addiu`/`ori` or `addi`/`ori`.
+                    // An R5900 high half lasts until the register is written,
+                    // or a call or return ends it, so GCC may hoist the `lui`
+                    // into a saved register far from the add.
                     let combine = |source: u32| {
                         high[source as usize]
-                            .filter(|&(_, at)| pc.saturating_sub(at) <= WINDOW * 4)
+                            .filter(|&(_, at)| r5900 || pc.saturating_sub(at) <= WINDOW * 4)
                             .map(|(value, _)| value)
                     };
                     let address = match (r5900, opcode) {
@@ -2981,6 +3202,106 @@ impl Traversal<'_> {
             .is_some_and(|raw| (u32::from_le_bytes(raw) >> 26) == 2)
     }
 
+    /// The data words of R5900 switch jump tables: GCC dispatches a switch
+    /// with `lui rT, %hi(table)` (and possibly `addiu rT, rT, %lo(table)`),
+    /// an `addu rB, rI, rT` of the scaled index (or `rB` = `rT`),
+    /// `lw rX, %lo(table)(rB)` and `jr rX` within a few instructions. From
+    /// each `jr rX` (`rX` not `$ra`) the last 16 instructions are read back
+    /// for the `lw` that loads `rX` and the `lui` (and `addiu`) that set its
+    /// base; the table's rows run from there while they name code.
+    fn r5900_case_table_rows(&self, code_ranges: &[ExecutableRange]) -> BTreeSet<u64> {
+        const LOOKBACK: usize = 16;
+        const MAX_ROWS: usize = 4096;
+        let mut rows = BTreeSet::new();
+        for range in code_ranges {
+            let mut cursor = range.start;
+            while cursor < range.end {
+                let wanted = ((range.end - cursor) as usize).min(WINDOW_BYTES);
+                let Ok(bytes) = self.image.read_code(cursor, wanted.max(4)) else {
+                    break;
+                };
+                let words: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes")))
+                    .collect();
+                if words.is_empty() {
+                    break;
+                }
+                for (index, &word) in words.iter().enumerate() {
+                    let target_register = (word >> 21) & 31;
+                    // jr rX, rX != $ra.
+                    if word & 0xfc1f_ffff != 0x0000_0008 || target_register == 31 {
+                        continue;
+                    }
+                    let window = &words[index.saturating_sub(LOOKBACK)..index];
+                    let Some(load) = window
+                        .iter()
+                        .rposition(|&w| w >> 26 == 35 && (w >> 16) & 31 == target_register)
+                    else {
+                        continue;
+                    };
+                    let load_word = window[load];
+                    let base_register = (load_word >> 21) & 31;
+                    let offset = i64::from((load_word & 0xffff) as u16 as i16);
+                    // The base: the last `lui` before the load of the base
+                    // register, or of a register an `addu`/`daddu` added
+                    // to it, plus any `addiu` of that register to itself.
+                    let mut table_registers = vec![base_register];
+                    for &w in &window[..load] {
+                        let (rs, rt, rd) = ((w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31);
+                        if w >> 26 == 0 && matches!(w & 63, 0x21 | 0x2d) && rd == base_register {
+                            table_registers.extend([rs, rt]);
+                        }
+                    }
+                    let Some(high) = window[..load].iter().rposition(|&w| {
+                        w >> 26 == 15
+                            && (w >> 21) & 31 == 0
+                            && table_registers.contains(&((w >> 16) & 31))
+                    }) else {
+                        continue;
+                    };
+                    let high_register = (window[high] >> 16) & 31;
+                    let mut base = u64::from(window[high] & 0xffff) << 16;
+                    for &w in &window[high + 1..load] {
+                        if w >> 26 == 9
+                            && (w >> 21) & 31 == high_register
+                            && (w >> 16) & 31 == high_register
+                        {
+                            base = base.wrapping_add_signed(i64::from((w & 0xffff) as u16 as i16));
+                        }
+                    }
+                    let mut slot = base.wrapping_add_signed(offset) & 0xffff_ffff;
+                    for _ in 0..MAX_ROWS {
+                        let Ok(mapped) = self.image.read_mapped_bytes(slot, 4) else {
+                            break;
+                        };
+                        let Ok(raw) = <[u8; 4]>::try_from(mapped.bytes.as_slice()) else {
+                            break;
+                        };
+                        let row = u64::from(u32::from_le_bytes(raw));
+                        if !self.is_code_address(row) {
+                            break;
+                        }
+                        rows.insert(slot);
+                        slot += 4;
+                    }
+                }
+                cursor += (words.len() * 4) as u64;
+            }
+        }
+        rows
+    }
+
+    /// Whether the R5900 instruction at `target` opens a stack frame
+    /// (`addiu`/`daddiu $sp, $sp, -N`).
+    fn r5900_opens_frame(&self, target: u64) -> bool {
+        self.image
+            .read_code(target, 4)
+            .ok()
+            .and_then(|bytes| Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?)))
+            .is_some_and(|first| matches!(first >> 16, 0x27bd | 0x67bd) && first & 0x8000 != 0)
+    }
+
     fn looks_like_r5900_function_start(&self, target: u64) -> bool {
         const JR_RA: u32 = 0x03e0_0008;
         if target % 4 != 0 || !self.is_code_address(target) {
@@ -3007,29 +3328,51 @@ impl Traversal<'_> {
             let b = self.image.read_code(addr, 4).ok()?;
             Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
         };
-        let mut after_ret = false;
-        for back in [8_u64, 12, 16] {
-            let Some(ret_pc) = target.checked_sub(back) else {
-                continue;
-            };
-            if read_word(ret_pc) != Some(JR_RA) {
-                continue;
+        // Walk back over what lies between the previous function's end and
+        // `target`: zero padding words, and the dead `<instruction>; nop`
+        // pairs GCC leaves behind (`addiu $sp, $sp, N; nop`, copies of
+        // delay slots). `clear` is the lowest address from which every
+        // word up to `target` is padding or such a pair.
+        let mut clear = vec![target];
+        let mut after_end = false;
+        let mut pc = target;
+        while let Some(below) = pc.checked_sub(4) {
+            if target - below > R5900_DEAD_BYTES {
+                break;
             }
-            let mut pad = ret_pc + 8;
-            let mut all_zero = true;
-            while pad < target {
-                if read_word(pad) != Some(0) {
-                    all_zero = false;
-                    break;
-                }
-                pad += 4;
-            }
-            if all_zero {
-                after_ret = true;
+            pc = below;
+            let padding = read_word(pc) == Some(0) && clear.contains(&(pc + 4));
+            let dead_pair = read_word(pc + 4) == Some(0)
+                && clear.contains(&(pc + 8))
+                && read_word(pc).is_some_and(|word| {
+                    word != 0
+                        && !r5900_transfers_control(word)
+                        && crate::r5900::decode(pc, &word.to_le_bytes()).is_some()
+                });
+            if padding || dead_pair {
+                clear.push(pc);
+            } else if !clear.contains(&(pc + 4)) {
                 break;
             }
         }
-        if !after_ret {
+        for &end in &clear {
+            let (Some(last), Some(slot)) = (
+                end.checked_sub(8).and_then(read_word),
+                end.checked_sub(4).and_then(read_word),
+            ) else {
+                continue;
+            };
+            // A return, a direct jump that ends a function by tail call, or a
+            // kernel call that never returns.
+            if last == JR_RA
+                || last >> 26 == 2
+                || crate::mips::r5900_exit_syscall(last, slot).is_some()
+            {
+                after_end = true;
+                break;
+            }
+        }
+        if !after_end {
             return false;
         }
         // Reject switch-table case labels that follow `jr $rX` (`rX != 31`).
@@ -3058,6 +3401,7 @@ impl Traversal<'_> {
     fn scan_r5900_data_pointers(&mut self) {
         let mut scanned = 0_usize;
         let code_ranges = self.code_ranges.clone().unwrap_or_default();
+        let case_rows = self.r5900_case_table_rows(code_ranges);
         for index in 0..self.image.info.segments.len() {
             let segment = &self.image.info.segments[index];
             if !segment.readable {
@@ -3128,6 +3472,13 @@ impl Traversal<'_> {
                         {
                             continue;
                         }
+                        let Some(slot) = cursor.checked_add((row * 4) as u64) else {
+                            continue;
+                        };
+                        // A row of a switch's jump table names a case label.
+                        if case_rows.contains(&slot) {
+                            continue;
+                        }
                         if !self.looks_like_r5900_function_start(target) {
                             continue;
                         }
@@ -3135,9 +3486,6 @@ impl Traversal<'_> {
                             self.warnings.insert("candidate limit reached");
                             return;
                         }
-                        let Some(slot) = cursor.checked_add((row * 4) as u64) else {
-                            continue;
-                        };
                         self.candidate(
                             target,
                             CandidateConfidence::Inferred,
@@ -3322,6 +3670,30 @@ impl Traversal<'_> {
                                 CandidateConfidence::Speculative,
                                 CandidateEvidence::ProloguePattern,
                             );
+                        }
+                        // A `j` in code no traversal reached is a tail call
+                        // when its target opens a stack frame, which no
+                        // label inside a function does.
+                        if self.isa.is_aligned(address)
+                            && let Some(word) = suffix.get(..4)
+                            && let Ok(raw) = <[u8; 4]>::try_from(word)
+                            && u32::from_le_bytes(raw) >> 26 == 2
+                            && let Some(target) =
+                                r5900_jump_target(address, u32::from_le_bytes(raw))
+                            && !self.candidates.contains_key(&target)
+                            && !self.decoded.is_start(target)
+                            && !self.decoded.is_interior(target)
+                            && self.r5900_opens_frame(target)
+                        {
+                            if self.candidates.len() == self.limits.max_candidates {
+                                self.warnings.insert("candidate limit reached");
+                            } else {
+                                self.candidate(
+                                    target,
+                                    CandidateConfidence::Speculative,
+                                    CandidateEvidence::TailJump { source: address },
+                                );
+                            }
                         }
                         // A `jal` in code no traversal reached (a switch case
                         // behind `jr $rX`, say) names a function when its
@@ -3871,6 +4243,13 @@ impl CodeChunks {
 #[path = "discovery/padding_tests.rs"]
 mod padding_tests;
 
+/// The target of an R5900 `j` or `jal` at `address`.
+fn r5900_jump_target(address: u64, word: u32) -> Option<u64> {
+    matches!(word >> 26, 2 | 3).then(|| {
+        (address.wrapping_add(4) & 0xffff_ffff_f000_0000) | u64::from((word & 0x03ff_ffff) << 2)
+    })
+}
+
 /// The target of an R5900 `jal` at `address`, from its four little-endian
 /// instruction bytes.
 fn r5900_jal_target(address: u64, word: &[u8]) -> Option<u64> {
@@ -3883,6 +4262,48 @@ fn r5900_jal_target(address: u64, word: &[u8]) -> Option<u64> {
 /// The general register an R5900 instruction writes, as far as a scan for
 /// built addresses needs it: `rd` of SPECIAL and MMI operations, `rt` of
 /// immediate arithmetic and of loads, and `$ra` of `jal`.
+/// Whether an R5900 word is a jump, branch, `jr`/`jalr`, `syscall` or
+/// `break`: something that could not be a dead fragment GCC left behind.
+fn r5900_transfers_control(word: u32) -> bool {
+    match word >> 26 {
+        0 => matches!(word & 63, 8 | 9 | 12 | 13),
+        1..=7 | 20..=23 => true,
+        // Coprocessor `bcNf`/`bcNt` and their likely forms.
+        16..=18 => (word >> 21) & 31 == 8,
+        _ => false,
+    }
+}
+
+/// The registers whose R5900 high halves stop meaning anything once `word`
+/// and its delay slot have run: after `jal`/`jalr` or `jr $ra`, every
+/// register but those a call keeps ($s0-$s7, $gp, $sp, $fp). Code after a
+/// return reads a saved register only after writing it, which ends the
+/// half anyway.
+/// The target of an R5900 conditional branch or `j` at `pc` that jumps
+/// forward, past its delay slot.
+fn r5900_forward_target(pc: u64, word: u32) -> Option<u64> {
+    let opcode = word >> 26;
+    let conditional = matches!(opcode, 1 | 4..=7 | 20..=23)
+        || (matches!(opcode, 16..=18) && (word >> 21) & 31 == 8);
+    let target = if conditional {
+        let offset = i64::from((word & 0xffff) as u16 as i16) << 2;
+        pc.wrapping_add(4).wrapping_add_signed(offset)
+    } else {
+        r5900_jump_target(pc, word).filter(|_| opcode == 2)?
+    };
+    (target > pc + 4).then_some(target)
+}
+
+fn r5900_ended_registers(word: u32) -> u32 {
+    const SAVED: u32 = 0xff << 16 | 1 << 28 | 1 << 29 | 1 << 30;
+    let call = word >> 26 == 3 || (word >> 26 == 0 && word & 63 == 9);
+    if call || word == 0x03e0_0008 {
+        !SAVED
+    } else {
+        0
+    }
+}
+
 fn r5900_written_register(word: u32) -> Option<u32> {
     let rt = (word >> 16) & 31;
     match word >> 26 {
@@ -4384,6 +4805,140 @@ mod tests {
             evidence(0x0010_0140),
             Some(vec![CandidateEvidence::CodeReference {
                 source: 0x0010_0154
+            }])
+        );
+    }
+
+    #[test]
+    fn r5900_starts_cross_dead_fragments_exit_syscalls_and_hoisted_halves() {
+        const JR_RA: u32 = 0x03e0_0008;
+        let mut text = vec![
+            // The entry: a leaf.
+            (0x0010_0100, JR_RA),
+            // A dead GCC fragment: `addiu $sp, $sp, 48; nop`.
+            (0x0010_0108, 0x27bd_0030),
+            // A, after the fragment.
+            (0x0010_0110, 0x2402_0001), // addiu $v0, $zero, 1
+            (0x0010_0114, JR_RA),
+            // `ExitThread`, which never returns.
+            (0x0010_011c, 0x2403_0023), // addiu $v1, $zero, 35
+            (0x0010_0120, 0x0000_000c), // syscall
+            // B, after the syscall.
+            (0x0010_0124, 0x2402_0002), // addiu $v0, $zero, 2
+            (0x0010_0128, JR_RA),
+            // C builds D's address in $s5 across a call and 20 more words.
+            (0x0010_0130, 0x3c15_0010), // lui $s5, 0x10
+            (0x0010_0134, 0x0c04_0040), // jal 0x100100
+            (0x0010_018c, 0x26a5_01a0), // addiu $a1, $s5, 0x1a0
+            (0x0010_0190, JR_RA),
+            // D.
+            (0x0010_01a0, 0x2402_0003), // addiu $v0, $zero, 3
+            (0x0010_01a4, JR_RA),
+            // E: the high half reaches the add only along the branch.
+            (0x0010_01b0, 0x1080_0003), // beq $a0, $zero, 0x1001c0
+            (0x0010_01b4, 0x3c06_0010), // lui $a2, 0x10 (delay slot)
+            (0x0010_01b8, 0x2406_0005), // addiu $a2, $zero, 5
+            (0x0010_01c0, 0x24c6_01f0), // addiu $a2, $a2, 0x1f0
+            (0x0010_01c4, JR_RA),
+            // F.
+            (0x0010_01f0, 0x2402_0004), // addiu $v0, $zero, 4
+            (0x0010_01f4, JR_RA),
+        ];
+        text.sort_unstable();
+        let image = r5900_rwx_image(
+            &text,
+            &[
+                (0x0010_0200, 0x0010_0110),
+                (0x0010_0204, 0x0010_0124),
+                (0x0010_0208, 0x0010_0130),
+                (0x0010_020c, 0x0010_01b0),
+            ],
+        );
+        let discovery = discover(&image, DiscoveryLimits::default());
+        let evidence = |address: u64| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.address == address)
+                .map(|candidate| candidate.evidence.clone())
+        };
+        assert_eq!(
+            evidence(0x0010_0110),
+            Some(vec![CandidateEvidence::DataPointer { slot: 0x0010_0200 }])
+        );
+        assert_eq!(
+            evidence(0x0010_0124),
+            Some(vec![CandidateEvidence::DataPointer { slot: 0x0010_0204 }])
+        );
+        assert_eq!(
+            evidence(0x0010_01a0),
+            Some(vec![CandidateEvidence::CodeReference {
+                source: 0x0010_018c
+            }])
+        );
+        assert_eq!(
+            evidence(0x0010_01f0),
+            Some(vec![CandidateEvidence::CodeReference {
+                source: 0x0010_01c0
+            }])
+        );
+    }
+
+    #[test]
+    fn dol_seeds_unused_functions_after_an_exit_and_tail_called_frames() {
+        let mut file = vec![0_u8; 0x300];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        for (offset, word) in [
+            (0x00, 0x100),
+            (0x48, 0x8000_3100),
+            (0x90, 0x100),
+            (0x1c, 0x200),
+            (0x64, 0x8000_4000),
+            (0xac, 0x100),
+            (0xe0, 0x8000_3100),
+        ] {
+            put(&mut file, offset, word);
+        }
+        for (address, word) in [
+            // The entry tail-calls G.
+            (0x8000_3100_u32, 0x4800_0020), // b 0x80003120
+            // H: nothing calls, points at or builds it.
+            (0x8000_3104, 0x3860_0001), // li r3, 1
+            (0x8000_3108, 0x4e80_0020), // blr
+            // G opens a frame.
+            (0x8000_3120, 0x7c08_02a6), // mflr r0
+            (0x8000_3124, 0x7c08_03a6), // mtlr r0
+            (0x8000_3128, 0x4e80_0020), // blr
+        ] {
+            put(&mut file, 0x100 + (address - 0x8000_3100) as usize, word);
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "zword-discovery-dol-gaps-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, file).unwrap();
+        let image = Image::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let discovery = discover(&image, DiscoveryLimits::default());
+        let evidence = |address: u64| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.address == address)
+                .map(|candidate| candidate.evidence.clone())
+        };
+        assert_eq!(
+            evidence(0x8000_3104),
+            Some(vec![CandidateEvidence::PaddingAlignedStart])
+        );
+        assert_eq!(
+            evidence(0x8000_3120),
+            Some(vec![CandidateEvidence::TailJump {
+                source: 0x8000_3100
             }])
         );
     }
