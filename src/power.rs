@@ -207,7 +207,13 @@ impl Compact {
             return None;
         }
         let next = (self.len == 8).then_some(self.words[1]);
-        decode::decode(self.words[0], next, self.address, self.variant.wide())
+        decode::decode_with_gekko(
+            self.words[0],
+            next,
+            self.address,
+            self.variant.wide(),
+            self.variant.is_gekko(),
+        )
     }
 
     pub(crate) fn text(&self) -> String {
@@ -345,6 +351,34 @@ mod tests {
         let compact = Compact::decode(Variant::Ppc64Le, 0x1000, &bytes);
         assert_eq!(compact.len, 8);
         assert_eq!(compact.text(), "pli r6, 2863311530");
+    }
+
+    #[test]
+    fn gekko_refuses_64_bit_and_later_isa_instructions() {
+        for (word, mnemonic) in [
+            (0xe864_0000_u32, "ld"), // ld r3, 0(r4)
+            (0x7c64_281e, "isel"),   // isel r3, r4, r5, 0
+            (0xf864_0000, "std"),    // std r3, 0(r4)
+            (0x7c64_0074, "cntlzd"), // cntlzd r4, r3
+        ] {
+            let bytes = word.to_be_bytes();
+            let (plain, _) = decode(Variant::Ppc64, 0x1000, &bytes);
+            assert!(
+                plain.is_some_and(|i| i.mnemonic.starts_with(mnemonic)),
+                "0x{word:08x} on 64-bit PowerPC"
+            );
+            assert!(
+                decode(Variant::Ppc32Gekko, 0x8000_1000, &bytes).0.is_none(),
+                "{mnemonic} must not decode on Gekko"
+            );
+        }
+        // The 32-bit base set still decodes.
+        let (lwz, _) = decode(
+            Variant::Ppc32Gekko,
+            0x8000_1000,
+            &0x8064_0008_u32.to_be_bytes(),
+        );
+        assert_eq!(lwz.unwrap().to_string(), "lwz r3, 8(r4)");
     }
 
     #[test]

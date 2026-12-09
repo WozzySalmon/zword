@@ -121,6 +121,13 @@ pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
+/// PowerPC scalar floating point (`Effect::PowerFloat`: arithmetic,
+/// conversions, compares and single-precision loads and stores), `stmw` as
+/// one `Effect::StoreWords32`, and Gekko/Broadway quantized paired-single
+/// loads and stores with GQR0 (`I = 0`) as memory accesses: semantic row 85
+/// (`POWER_FLOAT_PROFILE`) and sweep profile v129. Earlier schemas keep the
+/// v0.2.0 PowerPC lift, so the artifacts of frozen profiles reproduce.
+pub(crate) const POWER_FLOAT_IR_SCHEMA_VERSION: u32 = 61;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -171,6 +178,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_PACKED_CONVERT_IR_SCHEMA_VERSION
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+            | POWER_FLOAT_IR_SCHEMA_VERSION
     )
 }
 
@@ -1552,15 +1560,19 @@ impl CallConvention {
                 })
             }
             // System V PowerPC: r1, r2 (thread pointer), r13 (small data),
-            // r14-r31 and f14-f31 are nonvolatile.
+            // r14-r31 and f14-f31 are nonvolatile (on Gekko/Broadway both
+            // paired-single slots of f14-f31).
             Self::Ppc32Sysv => {
                 root.strip_prefix("ppc32_r").is_some_and(|number| {
                     number
                         .parse::<u8>()
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
-                }) || root.strip_prefix("ppc_f").is_some_and(|number| {
-                    number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || root
+                    .strip_prefix("ppc_f")
+                    .or_else(|| root.strip_prefix("ppc_ps1_f"))
+                    .is_some_and(|number| {
+                        number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
+                    })
             }
             // SPARC: the window keeps the ins and locals; %sp and the
             // application and system globals are not changed by a callee.
@@ -2150,6 +2162,39 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// The 64-bit double an FPR holds after `lfs` loads the single `word`: the
+/// Power ISA widens without rounding and keeps a signalling NaN signalling.
+pub(crate) fn power_widen_single(word: u32) -> u64 {
+    let exponent = (word >> 23) & 0xff;
+    let fraction = word & 0x7f_ffff;
+    if exponent == 0xff {
+        (u64::from(word & 0x8000_0000) << 32) | (0x7ff_u64 << 52) | (u64::from(fraction) << 29)
+    } else {
+        f64::from(f32::from_bits(word)).to_bits()
+    }
+}
+
+/// The single `stfs` stores for the FPR double `bits`: the Power ISA copies
+/// bits (no rounding, signalling NaN payloads kept) when the exponent is
+/// above 896 (or the value is zero), denormalizes for exponents 874 to 896,
+/// and leaves a signed zero below.
+pub(crate) fn power_narrow_single(bits: u64) -> u32 {
+    let sign = ((bits >> 32) as u32) & 0x8000_0000;
+    let exponent = ((bits >> 52) & 0x7ff) as u32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    if exponent > 896 || (bits & 0x7fff_ffff_ffff_ffff) == 0 {
+        let bit62 = ((exponent >> 10) & 1) << 30;
+        let low_exponent = (exponent & 0x7f) << 23;
+        sign | bit62 | low_exponent | (fraction >> 29) as u32
+    } else if exponent >= 874 {
+        let shift = 897 - exponent;
+        let significand = 0x0080_0000_u32 | ((fraction >> 29) as u32);
+        sign | (significand >> shift)
+    } else {
+        sign
+    }
+}
+
 /// A PowerPC scalar floating-point operation ([`Effect::PowerFloat`]), from
 /// the Power ISA Book I. Every FPR holds a 64-bit IEEE-754 double; when
 /// `single` is set, the operation rounds to single precision and widens back
@@ -2187,6 +2232,13 @@ pub enum PowerFloatOp {
     NarrowSingleStore {
         big_endian: bool,
     },
+    /// Gekko/Broadway `psq_st` with GQR0 (`I = 0`, no quantization) and
+    /// `W = 0`: both paired-single halves (`operands[0]` = ps0, the FPR, and
+    /// `operands[1]` = ps1) narrowed like `stfs` to two consecutive 32-bit
+    /// words (`Location::Memory` of 64 bits).
+    PairedSingleStore {
+        big_endian: bool,
+    },
     RoundNearest,
     RoundZero,
     RoundPlusInf,
@@ -2219,6 +2271,7 @@ impl PowerFloatOp {
             | Self::Multiply
             | Self::Divide
             | Self::CopySign
+            | Self::PairedSingleStore { .. }
             | Self::CompareUnordered
             | Self::CompareOrdered => 2,
             Self::SquareRoot
@@ -2245,7 +2298,19 @@ impl PowerFloatOp {
     }
 
     pub(crate) fn is_store(self) -> bool {
-        matches!(self, Self::NarrowSingleStore { .. })
+        matches!(
+            self,
+            Self::NarrowSingleStore { .. } | Self::PairedSingleStore { .. }
+        )
+    }
+
+    /// The bits of the store's memory destination.
+    pub(crate) fn store_bits(self) -> Option<u16> {
+        match self {
+            Self::NarrowSingleStore { .. } => Some(32),
+            Self::PairedSingleStore { .. } => Some(64),
+            _ => None,
+        }
     }
 
     pub(crate) fn mnemonic(self, single: bool) -> &'static str {
@@ -2280,6 +2345,7 @@ impl PowerFloatOp {
             (Self::RoundSingle, _) => "frsp",
             (Self::WidenSingle, _) => "lfs",
             (Self::NarrowSingleStore { .. }, _) => "stfs",
+            (Self::PairedSingleStore { .. }, _) => "psq_st",
             (Self::RoundNearest, _) => "frin",
             (Self::RoundZero, _) => "friz",
             (Self::RoundPlusInf, _) => "frip",
@@ -3659,6 +3725,43 @@ pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
     }
 }
 
+/// A Gekko/Broadway quantized load or store under GQR0 (IR schema 61,
+/// `power_ir`'s `paired_memory`): `partial` only for the assumption that
+/// GQR0 holds 0 (single-precision floats, no scaling). Its effects are the
+/// exact accesses and conversions of that case, so a consumer may use them.
+pub(crate) fn power_paired_memory_partial(instruction: &InstructionIr) -> bool {
+    instruction.status == LiftStatus::Partial
+        && instruction.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::PowerFloat {
+                    op: PowerFloatOp::WidenSingle
+                        | PowerFloatOp::NarrowSingleStore { .. }
+                        | PowerFloatOp::PairedSingleStore { .. },
+                    ..
+                }
+            )
+        })
+        && instruction.effects.iter().all(|effect| match effect {
+            Effect::PowerFloat {
+                op:
+                    PowerFloatOp::WidenSingle
+                    | PowerFloatOp::NarrowSingleStore { .. }
+                    | PowerFloatOp::PairedSingleStore { .. },
+                ..
+            } => true,
+            // The slot-1 constant of `W = 1` and the update of `rA`.
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } => {
+                crate::power_ir::PS1_FPRS.contains(&slice.root.as_str())
+                    || slice.root.starts_with("ppc32_r")
+            }
+            _ => false,
+        })
+}
+
 /// A division models both destinations on the qualified arithmetic domain.
 /// A partial lift here does not imply other registers become unknown.
 /// A PowerPC instruction whose single register result is exact on the
@@ -3966,7 +4069,8 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                     }
                 })
                 .map(|variant| {
-                    crate::power_ir::lift_block(block, variant, graph.entry).into_iter()
+                    crate::power_ir::lift_block(block, variant, graph.entry, schema_version)
+                        .into_iter()
                 });
             let mut sparc = crate::sparc::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")

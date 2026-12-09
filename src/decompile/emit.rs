@@ -493,6 +493,80 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
     returned_at(function, values).map(|(_, value)| value)
 }
 
+/// Whether `target` is an operand of a value, or of a terminator other
+/// than a return.
+fn has_non_return_reader(function: &Function, target: ValueId) -> bool {
+    function.values.iter().any(|value| {
+        let mut read = false;
+        value
+            .op
+            .for_each_operand(|operand| read |= operand == target);
+        read
+    }) || function.blocks.iter().any(|block| {
+        let mut read = false;
+        if !matches!(block.term, Terminator::Return { .. }) {
+            block
+                .term
+                .for_each_operand(|operand| read |= operand == target);
+        }
+        read
+    })
+}
+
+/// Whether `id` is the register result of a PowerPC floating-point
+/// operation (`Effect::PowerFloat` other than a store or a compare).
+fn power_float_result(function: &Function, id: ValueId) -> bool {
+    let Op::Result { of, .. } = function.value(id).op else {
+        return false;
+    };
+    let Op::Intrinsic { name, .. } = function.value(of).op else {
+        return false;
+    };
+    matches!(
+        function.intrinsics.get(name as usize),
+        Some(IntrinsicDef::Effect { effect, .. })
+            if matches!(effect.as_ref(), Effect::PowerFloat { op, .. }
+                if !op.is_store() && !op.is_comparison())
+    )
+}
+
+/// Whether the value F1 holds at a PowerPC return is the function's
+/// floating-point result (semantic row 85). The PowerPC ABIs return `float`
+/// and `double` alike in F1, in double format (a `float` result is a double
+/// rounded to single precision), so the value is always shown as the
+/// 64-bit `double` lane.
+///
+/// On every path into the return F1 must hold a value the function put
+/// there: the result of a floating-point operation, a constant, another
+/// register moved in (`fmr`), or a value loaded from memory. What a call
+/// left in F1 (or an unknown) is no result. A computed result is returned
+/// even when the function also stores or compares it. A value that was only
+/// loaded is returned only when nothing else reads it: a copy helper
+/// (`lfs f1, 0(r3); stfs f1, 0(r4)`) loads F1 to store it, not to return it.
+fn power_f1_returned(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![(value, 0_u8)];
+    let mut loaded = false;
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            Op::Phi { .. } | Op::CallResult { .. } | Op::Unknown { .. } => return false,
+            Op::LiveIn(_) | Op::Const(_) => {}
+            _ if power_float_result(function, id) => {}
+            _ => loaded = true,
+        }
+    }
+    !loaded
+        || (!super::calls::leftover(function, value, true)
+            && !has_non_return_reader(function, value))
+}
+
 /// [`returned`] with the register that holds the value.
 ///
 /// A return observes a floating-point return register only where a value
@@ -513,33 +587,6 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// (`returned_value`): whether that path returns the function's first
 /// floating-point parameter or nothing is not known, and the function
 /// keeps its issue.
-fn has_non_return_reader(function: &Function, target: ValueId) -> bool {
-    let mut read = false;
-    for value in &function.values {
-        value.op.for_each_operand(|op| {
-            if op == target {
-                read = true;
-            }
-        });
-        if read {
-            return true;
-        }
-    }
-    for block in &function.blocks {
-        if !matches!(block.term, Terminator::Return { .. }) {
-            block.term.for_each_operand(|op| {
-                if op == target {
-                    read = true;
-                }
-            });
-            if read {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
     let integer = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Integer(var) if returned_value(function, var, value) => Some((loc, value)),
@@ -553,9 +600,7 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                     // nothing where it holds a vector.
                     super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
                 }
-                "ppc_f1" => (!super::calls::leftover(function, value, true)
-                    && !has_non_return_reader(function, value))
-                .then_some((loc, value)),
+                "ppc_f1" => power_f1_returned(function, value).then_some((loc, value)),
                 "r5900_f0" => (!super::calls::leftover(function, value, true)
                     && !has_non_return_reader(function, value))
                 .then_some((loc, value)),
@@ -1046,16 +1091,6 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
     )
 }
 
-/// Mark the stores that only save a preserved register, or AArch64's link
-/// register (x30, the return address).
-///
-/// Such a store writes the entry value of a register the convention
-/// preserves (or of x30) to a slot of the function's own frame, and nothing printed
-/// loads from that slot or takes its address: the only reader is the
-/// restore before a return, which is not printed either. Leaving the pair
-/// out rests on two assumptions that the caller counts: no access through
-/// another pointer reaches the slot, and a caller does not read below its
-/// own frame after the return.
 /// Whether a tail call of the function passes the entry value of `var` on
 /// as an argument.
 fn passes_on_entry_value(function: &Function, var: VarId) -> bool {
@@ -1068,6 +1103,44 @@ fn passes_on_entry_value(function: &Function, var: VarId) -> bool {
     })
 }
 
+/// Whether the PowerPC rules of semantic row 85 apply: the function was
+/// lifted with IR schema 61 (`POWER_FLOAT_IR_SCHEMA_VERSION`) or later.
+pub(crate) fn power_float_rules(function: &Function) -> bool {
+    function.source_schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+}
+
+/// The operand of a PowerPC single-precision conversion (`widen`: `lfs`'s
+/// single to double; otherwise `stfs`'s double to single).
+pub(crate) fn power_single_operand(
+    function: &Function,
+    id: ValueId,
+    widen: bool,
+) -> Option<ValueId> {
+    let Op::Intrinsic { name, ref args } = function.value(id).op else {
+        return None;
+    };
+    match (function.intrinsics.get(name as usize), args.as_ref()) {
+        (
+            Some(IntrinsicDef::Value {
+                op: super::hir::ValueOp::PowerSingle { widen: found },
+            }),
+            [operand],
+        ) if *found == widen => Some(*operand),
+        _ => None,
+    }
+}
+
+/// Mark the stores that only save a preserved register, or AArch64's link
+/// register (x30, the return address).
+///
+/// Such a store writes the entry value of a register the convention
+/// preserves (or of x30) to a slot of the function's own frame, and nothing printed
+/// loads from that slot or takes its address: the only reader is the
+/// restore before a return, which is not printed either. Leaving the pair
+/// out rests on two assumptions that the caller counts: no access through
+/// another pointer reaches the slot, and a caller does not read below its
+/// own frame after the return.
+///
 /// `home_spills` is the use-types layer: under Microsoft x64 a spill of a
 /// register's entry value to the function's own home space (entry offsets
 /// 8 to 0x28, which the convention gives the callee and no caller reads)
@@ -1130,6 +1203,16 @@ fn hide_saves(
                 },
                 None => (v, None),
             };
+            // A Gekko/Broadway `psq_st` save (IR schema 61 on) stores each
+            // paired-single slot narrowed to a single: the narrowing is
+            // part of the save.
+            let (v, narrow) = match power_float_rules(function)
+                .then(|| power_single_operand(function, v, false))
+                .flatten()
+            {
+                Some(inner) => (inner, Some(v)),
+                None => (v, None),
+            };
             let Op::LiveIn(var) = function.value(v).op else {
                 continue;
             };
@@ -1147,7 +1230,17 @@ fn hide_saves(
             );
             let mips = crate::mips64_ir::convention_variant(convention);
             let stored_bits = function.value(stored).bits;
-            let width: u16 = if power && root.starts_with("ppc_f") {
+            let power_fpr =
+                power && power_float_rules(function) && crate::power_ir::is_float_root(root);
+            // A narrowed store is a save only of a floating-point register
+            // (a `psq_st` slot, next to the `stfd` that saves the double),
+            // and like every save only where nothing reads the slot back.
+            if narrow.is_some() && !power_fpr {
+                continue;
+            }
+            let width: u16 = if narrow.is_some() {
+                32
+            } else if power_fpr {
                 64
             } else if r5900 {
                 if root.starts_with("r5900_f") {
@@ -1198,8 +1291,13 @@ fn hide_saves(
                 && spill_end <= 0
                 && passes_on_entry_value(function, var);
             let end = if frame_spill { spill_end } else { end };
+            let compared_bits = if narrow.is_some() || r5900 {
+                stored_bits
+            } else {
+                bits
+            };
             if (var == sp && !back_chain)
-                || ((if r5900 { stored_bits } else { bits }) != width && !frame_spill)
+                || (compared_bits != width && !frame_spill)
                 || !(convention.preserves_register(root) || link || home_spill || frame_spill)
                 || frame.escapes(offset)
                 || read
@@ -1211,17 +1309,17 @@ fn hide_saves(
             kind[id as usize] = Kind::HiddenSave;
             // The swap a big-endian save stores is printed nowhere else
             // when the save is its only reader.
-            if let Some(swap) = swap {
+            for part in [swap, narrow].into_iter().flatten() {
                 let mut readers = 0_usize;
                 for value in &function.values {
                     value.op.for_each_operand(|operand| {
-                        if operand == swap {
+                        if operand == part {
                             readers += 1;
                         }
                     });
                 }
                 if readers == 1 {
-                    kind[swap as usize] = Kind::Skip;
+                    kind[part as usize] = Kind::Skip;
                 }
             }
             if !hidden.contains(root) {

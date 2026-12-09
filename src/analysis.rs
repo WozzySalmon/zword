@@ -1380,8 +1380,9 @@ pub(crate) enum AnalysisProfile {
     PrePeFh4Rethrows,
     /// `Current` as sweep profiles v112 to v123 (and v121 for ARM64X x64
     /// ranges) saved it: PE x64 unwind records are read only from read-only
-    /// data, never from read-only code. Identical to `Current` for every
-    /// other format and architecture.
+    /// data, never from read-only code. Also `Current` as sweep profile v104
+    /// saved PowerPC ELF graphs: no PowerPC switch tables. Identical to
+    /// `Current` for every other format and architecture.
     PrePeUnwindInCode,
     /// From sweep v124 for PE32+ x64, and one-function commands: PE x64
     /// unwind records are also read from read-only code where no loader
@@ -2057,6 +2058,10 @@ fn analyze_function_as(
                 MAX_NORETURN_DEPTH,
                 defer_x86_text,
                 early_stack_failure,
+                // Only `Current` recovers PowerPC ELF switch tables: sweep
+                // v104 arrives as `PrePeUnwindInCode` (`unwind_in_code` is
+                // false) and keeps its graphs. DOL graphs always do.
+                unwind_in_code || image.info.format == crate::dol::FORMAT,
             )
         };
         // The Intel Mach-O sweep can discard most of the preliminary
@@ -2925,6 +2930,7 @@ fn refine(
     depth: u32,
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    power_switches: bool,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
     let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
@@ -2967,7 +2973,13 @@ fn refine(
         let inferred = if foreign {
             Vec::new()
         } else {
-            infer_dispatches(image, &graph, analysis_profile, go.is_some())
+            infer_dispatches(
+                image,
+                &graph,
+                analysis_profile,
+                go.is_some(),
+                power_switches,
+            )
         };
         for dispatch in inferred {
             if tables.len() == MAX_FUNCTION_TABLES
@@ -3017,7 +3029,13 @@ fn refine(
         if settled {
             break;
         }
-        let current = infer_dispatches(image, &graph, analysis_profile, go.is_some());
+        let current = infer_dispatches(
+            image,
+            &graph,
+            analysis_profile,
+            go.is_some(),
+            power_switches,
+        );
         let mut changed = false;
         tables.retain_mut(
             |table| match current.iter().find(|again| same_dispatch(again, table)) {
@@ -3426,6 +3444,7 @@ fn infer_dispatches(
     graph: &FunctionGraph,
     profile: AnalysisProfile,
     has_go_table: bool,
+    power_switches: bool,
 ) -> Vec<crate::jump_table::Dispatch> {
     let extended = matches!(
         profile,
@@ -3460,6 +3479,12 @@ fn infer_dispatches(
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
+        }
+        ("elf", crate::power::PPC32_ARCHITECTURE) if power_switches => {
+            crate::power_jump_table::infer_all(image, graph)
+        }
+        (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => {
+            crate::power_jump_table::infer_all(image, graph)
         }
         _ => Vec::new(),
     }
@@ -5372,6 +5397,38 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gekko_instruction_text_names_paired_single_instructions() {
+        // The text an `InstructionRecord` stores comes from the stream
+        // decoder; on Gekko the paired-single words are not other opcodes.
+        let words = [
+            (0xe023_0008_u32, "psq_l"),
+            (0x1022_182a, "ps_add"),
+            (0xf023_0008, "psq_st"),
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|(w, _)| w.to_be_bytes()).collect();
+        let mut decoder = InstructionDecoder::new(
+            InstructionSet::Power(crate::power::Variant::Ppc32Gekko),
+            &bytes,
+            0x8000_3100,
+        );
+        let mut formatter = None;
+        for (word, mnemonic) in words {
+            let text = decoder.decode().text(&mut formatter);
+            assert!(
+                text.starts_with(&format!("{mnemonic} ")),
+                "0x{word:08x} printed as {text:?}"
+            );
+        }
+        // Plain 32-bit PowerPC does not know them.
+        let mut decoder = InstructionDecoder::new(
+            InstructionSet::Power(crate::power::Variant::Ppc32),
+            &bytes,
+            0x8000_3100,
+        );
+        assert!(!decoder.decode().text(&mut formatter).starts_with("psq_l"));
+    }
 
     #[test]
     fn x86_callee_registers_match_the_text_names() {

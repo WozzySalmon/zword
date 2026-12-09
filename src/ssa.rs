@@ -1252,7 +1252,8 @@ fn effect_access(
                     destination.is_none() && cr_field.is_some_and(|field| field < 8)
                 } else if op.is_store() {
                     cr_field.is_none()
-                        && matches!(destination, Some(Location::Memory { bits: 32, .. }))
+                        && matches!(destination, Some(Location::Memory { bits, .. })
+                            if Some(*bits) == op.store_bits())
                 } else {
                     cr_field.is_none()
                         && matches!(
@@ -1260,7 +1261,7 @@ fn effect_access(
                             Some(Location::Register { slice })
                                 if slice.low_bit == 0
                                     && slice.bits == 64
-                                    && crate::power_ir::FPRS.contains(&slice.root.as_str())
+                                    && crate::power_ir::is_float_root(&slice.root)
                         )
                 };
             if !valid {

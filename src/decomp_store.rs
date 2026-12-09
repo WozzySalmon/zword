@@ -2320,12 +2320,7 @@ impl std::error::Error for StaleArtifact {}
 /// `error` as `StaleArtifact` when the artifact's profile is not frozen,
 /// otherwise unchanged: for a frozen profile a mismatch is a defect.
 fn stale_unless_frozen(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
-    if UNFROZEN_PROFILES.contains(&semantic_profile)
-        || matches!(
-            profile::base_profile_id(semantic_profile),
-            profile::R5900_QUADWORD_MEMORY_PROFILE | profile::MIPS_HI_LO_PROFILE
-        )
-    {
+    if UNFROZEN_PROFILES.contains(&semantic_profile) {
         StaleArtifact {
             semantic_profile,
             reason: format!("{error:#}"),
@@ -3251,6 +3246,11 @@ mod callee_log {
         /// empty, only when present, so logs without `$gp` keep their exact
         /// byte encoding.
         mips_gp: Option<u64>,
+        /// `CalleeSource::power_small_data` answer (GameCube/Wii DOL `r13`
+        /// and `r2` small-data bases, semantic row 85). Encoded last, after
+        /// `mips_gp` when there is one, under tag 2 with a presence byte
+        /// (bit 0: `r13`, bit 1: `r2`), only when either base is known.
+        power_small_data: (Option<u64>, Option<u64>),
     }
 
     impl Extension {
@@ -3268,6 +3268,7 @@ mod callee_log {
                 && self.pe32_thunks.is_empty()
                 && self.msvc_x64_helpers.is_empty()
                 && self.mips_gp.is_none()
+                && self.power_small_data == (None, None)
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3291,7 +3292,8 @@ mod callee_log {
                 previous = row;
             }
             let has_gp = self.mips_gp.is_some();
-            let helpers = !self.msvc_x64_helpers.is_empty() || has_gp;
+            let has_small_data = self.power_small_data != (None, None);
+            let helpers = !self.msvc_x64_helpers.is_empty() || has_gp || has_small_data;
             let thunks = !self.pe32_thunks.is_empty() || helpers;
             let later = !self.unread_results.is_empty() || thunks;
             if !self.objc_arc_registers.is_empty()
@@ -3366,6 +3368,14 @@ mod callee_log {
             if let Some(gp) = self.mips_gp {
                 out.push(1);
                 push_varint(out, gp);
+            }
+            if has_small_data {
+                let (r13, r2) = self.power_small_data;
+                out.push(2);
+                out.push(u8::from(r13.is_some()) | (u8::from(r2.is_some()) << 1));
+                for base in [r13, r2].into_iter().flatten() {
+                    push_varint(out, base);
+                }
             }
         }
 
@@ -3504,13 +3514,41 @@ mod callee_log {
                 );
                 answers
             };
-            let mips_gp = if input.0.is_empty() {
-                None
-            } else {
+            // Tagged answers, in tag order: 1 = `mips_gp`, 2 = the PowerPC
+            // small-data bases.
+            let mut mips_gp = None;
+            let mut power_small_data = (None, None);
+            let mut last_tag = 0;
+            while !input.0.is_empty() {
                 let tag = input.byte()?;
-                ensure!(tag == 1, "callee answer has an invalid mips_gp tag");
-                Some(input.varint()?)
-            };
+                ensure!(
+                    tag > last_tag,
+                    "callee answer has an invalid or repeated tag"
+                );
+                last_tag = tag;
+                match tag {
+                    1 => mips_gp = Some(input.varint()?),
+                    2 => {
+                        let present = input.byte()?;
+                        ensure!(
+                            matches!(present, 1..=3),
+                            "callee answer has invalid small-data bases"
+                        );
+                        let r13 = if present & 1 != 0 {
+                            Some(input.varint()?)
+                        } else {
+                            None
+                        };
+                        let r2 = if present & 2 != 0 {
+                            Some(input.varint()?)
+                        } else {
+                            None
+                        };
+                        power_small_data = (r13, r2);
+                    }
+                    _ => anyhow::bail!("callee answer has an unknown tag {tag}"),
+                }
+            }
             let extension = Self {
                 defined_names,
                 name_evidence,
@@ -3525,6 +3563,7 @@ mod callee_log {
                 pe32_thunks,
                 msvc_x64_helpers,
                 mips_gp,
+                power_small_data,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3957,6 +3996,10 @@ mod callee_log {
         fn mips_gp(&self) -> Option<u64> {
             self.extension.mips_gp
         }
+
+        fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+            self.extension.power_small_data
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4001,6 +4044,14 @@ mod callee_log {
             let answer = self.inner.mips_gp();
             if let Some(gp) = answer {
                 self.log.borrow_mut().extension.mips_gp = Some(gp);
+            }
+            answer
+        }
+
+        fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+            let answer = self.inner.power_small_data();
+            if answer != (None, None) {
+                self.log.borrow_mut().extension.power_small_data = answer;
             }
             answer
         }
@@ -5014,6 +5065,119 @@ mod callee_log_tests {
             serde_json::to_vec(live_out.ssa.hir().expect("pruned HIR")).unwrap(),
             serde_json::to_vec(replay_out.ssa.hir().expect("pruned HIR")).unwrap(),
             "SSA derived on replay must match recorded run byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn callee_log_round_trips_power_small_data_and_replays_a_dol_function() {
+        struct SdaSource(Option<u64>, Option<u64>, Option<u64>);
+        impl CalleeSource for SdaSource {
+            fn mips_gp(&self) -> Option<u64> {
+                self.2
+            }
+            fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+                (self.0, self.1)
+            }
+        }
+        // Each base alone, both, and after a `mips_gp` answer.
+        for source in [
+            SdaSource(Some(0x8000_8000), None, None),
+            SdaSource(None, Some(0x8000_6000), None),
+            SdaSource(Some(0x8000_8000), Some(0x8000_6000), None),
+            SdaSource(Some(0x8000_8000), Some(0x8000_6000), Some(0x41_8000)),
+        ] {
+            let recording = Recording::new(&source);
+            assert_eq!(recording.power_small_data(), (source.0, source.1));
+            assert_eq!(recording.mips_gp(), source.2);
+            let bytes = recording.into_log().encode(0x1000).unwrap();
+            let decoded = CalleeLog::decode(&bytes, 0x1000).unwrap();
+            assert_eq!(decoded.power_small_data(), (source.0, source.1));
+            assert_eq!(decoded.mips_gp(), source.2);
+            let mut bad = bytes.clone();
+            bad.push(0);
+            assert!(CalleeLog::decode(&bad, 0x1000).is_err());
+        }
+        // A log without the answer still decodes as before: no bases.
+        let empty = Recording::new(&SdaSource(None, None, Some(0x41_8000)));
+        assert_eq!(empty.power_small_data(), (None, None));
+        let bytes = empty.into_log().encode(0x1000).unwrap();
+        assert_eq!(
+            CalleeLog::decode(&bytes, 0x1000)
+                .unwrap()
+                .power_small_data(),
+            (None, None)
+        );
+
+        // `lwz r3, -0x4000(r13); blr` in a DOL: r13 folds to its base.
+        let record =
+            |address: u64, word: u32, text: &str, flow: &str| crate::analysis::InstructionRecord {
+                address,
+                size: 4,
+                bytes: format!("{word:08x}"),
+                text: text.to_owned(),
+                flow: flow.to_owned(),
+                successors: if flow == "return" {
+                    Vec::new()
+                } else {
+                    vec![address + 4]
+                },
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            entry: 0x8000_3140,
+            format: crate::dol::FORMAT.to_owned(),
+            architecture: crate::power::PPC32_ARCHITECTURE.to_owned(),
+            arm_mode: None,
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            instruction_count: 2,
+            warnings: Vec::new(),
+            call_targets: Vec::new(),
+            exception_cleanup: None,
+            blocks: vec![crate::analysis::Block {
+                start: 0x8000_3140,
+                successors: Vec::new(),
+                instructions: vec![
+                    record(0x8000_3140, 0x806d_c000, "lwz r3, -16384(r13)", "next"),
+                    record(0x8000_3144, 0x4e80_0020, "blr", "return"),
+                ],
+            }],
+        };
+        let source = SdaSource(Some(0x8000_8000), Some(0x8000_6000), None);
+        let live = Recording::new(&source);
+        let ctx = crate::decompile::pipeline::Context::current();
+        let live_out = crate::decompile::pipeline::run_with(&graph, &ctx, &live);
+        let text = live_out.decompilation.text();
+        assert!(
+            text.contains("80004000") && !text.contains("r13"),
+            "expected r13-0x4000 folded to 0x80004000:\n{text}"
+        );
+        let log =
+            CalleeLog::decode(&live.into_log().encode(graph.entry).unwrap(), graph.entry).unwrap();
+        let replay_out = crate::decompile::pipeline::run_with(&graph, &ctx, &log);
+        assert_eq!(
+            serde_json::to_vec(live_out.ssa.hir().expect("pruned HIR")).unwrap(),
+            serde_json::to_vec(replay_out.ssa.hir().expect("pruned HIR")).unwrap(),
+            "replay must match the recorded run"
+        );
+        // Without the answer (an ELF, or an earlier profile) r13 stays a
+        // register.
+        let plain =
+            crate::decompile::pipeline::run_with(&graph, &ctx, &crate::decompile::calls::NoCallees);
+        assert!(
+            plain.decompilation.text().contains("r13"),
+            "{}",
+            plain.decompilation.text()
         );
     }
 }

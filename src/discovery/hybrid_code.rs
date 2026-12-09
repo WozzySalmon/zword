@@ -139,6 +139,7 @@ pub(super) fn discover_x64(
         objc_tail_stubs: None,
         // The x64 ranges of ARM64X images keep the padding rule of v121.
         strict_padding: false,
+        power_frames: false,
     };
     if remaining > 0 && !x64_ranges.is_empty() {
         seed(&mut state, image, hybrid, limits.max_candidates);

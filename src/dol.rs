@@ -240,8 +240,127 @@ pub(crate) fn parse(header: &[u8], file_size: u64) -> Result<Header, ParseError>
 }
 
 /// Structural probe for `.dol` executables, which have no magic bytes.
+///
+/// This is the only way a file is recognized as a DOL: a header that fails
+/// [`parse`] is some other file, so its [`ParseError`] is not reported as an
+/// image error (a near miss is indistinguishable from raw data). The error
+/// names the failed rule for tests and diagnostics.
 pub(crate) fn probe(header: &[u8], file_size: u64) -> Option<Header> {
     parse(header, file_size).ok()
+}
+
+/// How far [`small_data_bases`] follows `__start` and the helpers it calls.
+const SDA_SCAN_INSTRUCTIONS: usize = 96;
+
+/// The small-data bases a GameCube/Wii program sets up before `main`:
+/// `r13` (`_SDA_BASE_`, for `.sdata`/`.sbss`) and `r2` (`_SDA2_BASE_`, for
+/// `.sdata2`/`.sbss2`). CodeWarrior's `__start` (the DOL entry) loads them
+/// with `lis`/`ori` (or `lis`/`addi`) pairs, directly or in a helper it
+/// calls first (`__init_registers`). `read_word` reads one big-endian
+/// instruction word.
+///
+/// The entry is decoded straight through, following each `bl` one level
+/// deep, until a return, a branch or an instruction this reader does not
+/// follow. Every other register is cleared when an instruction may write
+/// it. A base is kept only when `in_memory` accepts it (some mapped byte
+/// within the signed 16-bit reach of the base).
+pub(crate) fn small_data_bases(
+    entry: u64,
+    read_word: impl Fn(u64) -> Option<u32>,
+    in_memory: impl Fn(u64) -> bool,
+) -> (Option<u64>, Option<u64>) {
+    let mut registers: [Option<u64>; 32] = [None; 32];
+    let mut budget = SDA_SCAN_INSTRUCTIONS;
+    scan_small_data(entry, 0, &read_word, &mut registers, &mut budget);
+    let keep = |value: Option<u64>| value.filter(|&base| in_memory(base));
+    (keep(registers[13]), keep(registers[2]))
+}
+
+fn scan_small_data(
+    start: u64,
+    depth: u32,
+    read_word: &impl Fn(u64) -> Option<u32>,
+    registers: &mut [Option<u64>; 32],
+    budget: &mut usize,
+) {
+    let mut pc = start;
+    while *budget > 0 {
+        *budget -= 1;
+        let Some(word) = read_word(pc) else {
+            return;
+        };
+        let rt = ((word >> 21) & 31) as usize;
+        let ra = ((word >> 16) & 31) as usize;
+        let simm = i64::from(word as u16 as i16);
+        let ui = u64::from(word & 0xffff);
+        let wrap = |value: u64| value & 0xffff_ffff;
+        match word >> 26 {
+            // addi / addis (li / lis with rA = 0)
+            14 | 15 => {
+                let shift = if word >> 26 == 15 { 16 } else { 0 };
+                let base = if ra == 0 { Some(0) } else { registers[ra] };
+                registers[rt] = base.map(|base| wrap(base.wrapping_add_signed(simm << shift)));
+            }
+            // ori / oris rA, rS, UI
+            24 | 25 => {
+                let shift = if word >> 26 == 25 { 16 } else { 0 };
+                registers[ra] = registers[rt].map(|value| value | (ui << shift));
+            }
+            // b / bl
+            18 => {
+                let link = word & 1 != 0;
+                if !link || word & 2 != 0 || depth > 0 {
+                    return;
+                }
+                let offset = i64::from(((word & 0x03ff_fffc) << 6) as i32 >> 6);
+                let target = wrap(pc.wrapping_add_signed(offset));
+                scan_small_data(target, depth + 1, read_word, registers, budget);
+                // A call may change every volatile register; r2 and r13
+                // are dedicated by the EABI.
+                for register in [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+                    registers[register] = None;
+                }
+            }
+            // Loads: the destination (and the base of an update form).
+            32..=35 | 40..=43 | 46 | 48..=51 => {
+                if !matches!(word >> 26, 48..=51) {
+                    registers[rt] = None;
+                }
+                if word >> 26 & 1 == 1 && word >> 26 != 46 {
+                    registers[ra] = None;
+                }
+                if word >> 26 == 46 {
+                    for register in rt..32 {
+                        registers[register] = None;
+                    }
+                }
+            }
+            // Stores: the base of an update form.
+            36..=39 | 44 | 45 | 47 | 52..=55 => {
+                if word >> 26 & 1 == 1 && word >> 26 != 47 {
+                    registers[ra] = None;
+                }
+            }
+            31 => match (word >> 1) & 0x3ff {
+                // mfspr (mflr etc.): the destination.
+                339 => registers[rt] = None,
+                // mtspr, sync, isync-like barriers: nothing.
+                467 | 598 => {}
+                // or rA, rS, rB (mr when rS = rB)
+                444 => {
+                    let rb = ((word >> 11) & 31) as usize;
+                    registers[ra] = if rt == rb { registers[rt] } else { None };
+                }
+                _ => return,
+            },
+            // blr returns from a helper; anything else ends the scan.
+            19 if word == 0x4e80_0020 => return,
+            // isync
+            19 if word == 0x4c00_012c => {}
+            _ => return,
+        }
+        pc = wrap(pc.wrapping_add(4));
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +387,46 @@ mod tests {
         // Entry at 0x80003100
         put(&mut header, ENTRY_AT, 0x8000_3100);
         header
+    }
+
+    #[test]
+    fn small_data_bases_follow_init_registers() {
+        // __start: bl __init_registers; li r3, 0; bl other; blr
+        // __init_registers: lis r13,0x8001; addi r13,r13,-0x8000;
+        //   lis r2,0x8000; ori r2,r2,0x6000; blr
+        // other: li r13, 0; blr (a call changes only volatile registers,
+        //   but the scan follows it and sees the write)
+        let words: &[(u64, u32)] = &[
+            (0x8000_3100, 0x4800_0021),
+            (0x8000_3104, 0x3860_0000),
+            (0x8000_3108, 0x4800_0039),
+            (0x8000_310c, 0x4e80_0020),
+            (0x8000_3120, 0x3da0_8001),
+            (0x8000_3124, 0x39ad_8000),
+            (0x8000_3128, 0x3c40_8000),
+            (0x8000_312c, 0x6042_6000),
+            (0x8000_3130, 0x4e80_0020),
+            (0x8000_3140, 0x3860_0001),
+            (0x8000_3144, 0x4e80_0020),
+        ];
+        let read = |address: u64| {
+            words
+                .iter()
+                .find(|(at, _)| *at == address)
+                .map(|(_, word)| *word)
+        };
+        let near = |base: u64| (0x8000_0000..0x8001_0000).contains(&base);
+        assert_eq!(
+            small_data_bases(0x8000_3100, read, near),
+            (Some(0x8000_8000), Some(0x8000_6000))
+        );
+        // A base outside every section is dropped.
+        assert_eq!(
+            small_data_bases(0x8000_3100, read, |base| base == 0x8000_6000),
+            (None, Some(0x8000_6000))
+        );
+        // Without the helper (an unknown first word) nothing is known.
+        assert_eq!(small_data_bases(0x8000_3000, read, near), (None, None));
     }
 
     #[test]

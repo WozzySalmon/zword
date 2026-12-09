@@ -269,6 +269,7 @@ pub mod debugger;
 // More processors: PowerPC (batch 10b, procs track).
 mod power;
 mod power_ir;
+mod power_jump_table;
 
 // Patching a binary (batch 10b, patch track).
 // Uses FFI the standard library does not cover (SUP-A1).

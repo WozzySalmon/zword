@@ -286,6 +286,13 @@ pub trait CalleeSource {
         None
     }
 
+    /// GameCube/Wii DOL small-data bases `(r13, r2)` (`_SDA_BASE_`,
+    /// `_SDA2_BASE_`) the entry code sets up, used to resolve small-data
+    /// globals and constants (semantic row 85).
+    fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+        (None, None)
+    }
+
     /// A Control Flow Guard dispatch the load configuration does not name
     /// starts at `address`: a routine that is `jmp rax`, or a `jmp [slot]`
     /// thunk through a [`guard_dispatch_slot`](Self::guard_dispatch_slot).

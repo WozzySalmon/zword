@@ -412,6 +412,12 @@ pub enum ValueOp {
     Aarch64Intrinsic { op: Aarch64IntrinsicOp },
     /// `Value::ReadMemoryLanes`: arguments are the memory state and address.
     LoadLanes { lane_bits: u16 },
+    /// A PowerPC single-precision conversion of raw bits, exact as the
+    /// Power ISA defines it: `widen` turns the 32-bit single a load reads
+    /// into the 64-bit double an FPR holds (`lfs`, signalling NaNs kept);
+    /// otherwise the FPR's double is narrowed to the 32-bit single a store
+    /// writes (`stfs`, without rounding). The argument is the operand.
+    PowerSingle { widen: bool },
 }
 
 /// An exact operation without a first-class `Op`.

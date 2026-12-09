@@ -16,14 +16,14 @@ use crate::ir::{
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_SYSTEM_IR_SCHEMA_VERSION,
     AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, I386_ABI_IR_SCHEMA_VERSION, IR_SCHEMA_VERSION,
     LEGACY_IR_SCHEMA_VERSION, MIPS_HI_LO_IR_SCHEMA_VERSION, MIPS_I_IR_SCHEMA_VERSION,
-    MIPS_O32_IR_SCHEMA_VERSION, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
-    R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
-    R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
-    X86_PACKED_CONVERT_IR_SCHEMA_VERSION, X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into,
-    graph_has_aarch64_aes, graph_has_aarch64_pe_gaps, graph_has_aarch64_system,
-    graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo, graph_has_modeled_dit,
-    graph_has_x86_packed_convert, graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write,
-    supports_schema,
+    MIPS_O32_IR_SCHEMA_VERSION, NATIVE_COVERAGE_IR_SCHEMA_VERSION, POWER_FLOAT_IR_SCHEMA_VERSION,
+    PPU_CONDITION_IR_SCHEMA_VERSION, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
+    R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+    SPU_LOCAL_STORE_IR_SCHEMA_VERSION, X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
+    X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes,
+    graph_has_aarch64_pe_gaps, graph_has_aarch64_system, graph_has_aarch64_vector_compare_add,
+    graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_packed_convert,
+    graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write, supports_schema,
 };
 use crate::ssa::SSA_SCHEMA_VERSION;
 
@@ -621,6 +621,16 @@ pub const SYSTEM_FLOAT_VALUES_PROFILE: ProfileId = 83;
 /// slot of the image's 4-byte import address table, under the import's name
 /// and with its declared prototype (`pe32_thunks`, tester report H6).
 pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
+/// The dispatcher of `current()` after row 84, and the profile it selects
+/// for a PowerPC graph (32-bit and 64-bit ELF, GameCube/Wii DOL): the
+/// selection of row 84 otherwise. It lifts with IR schema 61
+/// (`POWER_FLOAT_IR_SCHEMA_VERSION`: scalar floating point, `stmw` as one
+/// store, quantized paired-single memory) and turns on the PowerPC
+/// decompiler rules that came with it: `f14`-`f31` callee-saved saves
+/// hidden (`stfd`, `psq_st`), the `f1` floating-point return value, the
+/// small-data bases `r13` and `r2` of a DOL, and switch tables. Sweep
+/// profile v129.
+pub const POWER_FLOAT_PROFILE: ProfileId = 85;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -748,7 +758,7 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = PE_I386_IMPORT_THUNKS_PROFILE;
+const LAST_TWIN_ROW: ProfileId = POWER_FLOAT_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -934,12 +944,18 @@ static PE_I386_IMPORT_THUNKS: SemanticProfile = native_row(
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
 );
 
+static POWER_FLOAT: SemanticProfile =
+    native_row(POWER_FLOAT_PROFILE, POWER_FLOAT_IR_SCHEMA_VERSION);
+
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
 
 /// The native row of an id below 0x1000 with twins: 36 to `LAST_TWIN_ROW`.
 /// The slots of the unassigned ids hold row 75 and are never served.
 const fn twin_base(index: usize) -> SemanticProfile {
+    if index == (POWER_FLOAT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return POWER_FLOAT;
+    }
     if index == (PE_I386_IMPORT_THUNKS_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return PE_I386_IMPORT_THUNKS;
     }
@@ -1496,6 +1512,7 @@ fn signed_add_dispatch_base(
             | PE_RESOURCE_CALLS_PROFILE
             | SYSTEM_FLOAT_VALUES_PROFILE
             | PE_I386_IMPORT_THUNKS_PROFILE
+            | POWER_FLOAT_PROFILE
     )
     .then(|| with_offsets(requested, 0, AARCH64_SIGNED_ADD_PROFILE_OFFSET))
 }
@@ -1621,6 +1638,38 @@ pub(crate) fn system_float_values() -> &'static SemanticProfile {
 /// readability (IR schema 60, PE32 i386 import thunks named).
 pub(crate) fn pe_i386_import_thunks() -> &'static SemanticProfile {
     &TWINS[0][(PE_I386_IMPORT_THUNKS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 84, without call-site evidence or
+/// readability (IR schema 61, PowerPC floating point and the PowerPC rules
+/// that came with it).
+pub(crate) fn power_float() -> &'static SemanticProfile {
+    &TWINS[0][(POWER_FLOAT_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// Whether row 85 decides a graph: a PowerPC graph (ELF or DOL).
+pub(crate) fn graph_is_power(graph: &crate::analysis::FunctionGraph) -> bool {
+    crate::power::Variant::for_architecture(&graph.architecture).is_some()
+        && (graph.format == "elf" || graph.format == crate::dol::FORMAT)
+}
+
+/// Row 85 for a PowerPC graph; otherwise the profile itself, so any other
+/// function keeps the bytes of its earlier profile.
+pub(crate) fn with_power_float(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if graph_is_power(graph) {
+        power_float()
+    } else {
+        base
+    }
+}
+
+/// Whether a profile has the PowerPC rules of row 85 (its own row and its
+/// twins).
+pub(crate) const fn has_power_float(id: ProfileId) -> bool {
+    base_profile_id(id) == POWER_FLOAT_PROFILE
 }
 
 /// Row 84 for a PE32 i386 graph with a direct call whose earlier selection
@@ -1973,7 +2022,7 @@ pub fn before_constant_literals() -> &'static SemanticProfile {
 pub(crate) fn before_objc_messages() -> &'static SemanticProfile {
     with_qualified_abi_header(with_terminal_noreturn_abi(with_objc_arc_contracts(
         with_precise_noreturn(with_aarch64_signed_add(with_explicit_call_arguments(
-            with_readable(with_call_site_evidence(pe_i386_import_thunks())),
+            with_readable(with_call_site_evidence(power_float())),
         ))),
     )))
 }
@@ -2166,6 +2215,7 @@ pub(crate) const fn uses_darwin_stack_check_sources(id: ProfileId) -> bool {
                 | PE_RESOURCE_CALLS_PROFILE
                 | SYSTEM_FLOAT_VALUES_PROFILE
                 | PE_I386_IMPORT_THUNKS_PROFILE
+                | POWER_FLOAT_PROFILE
         )
 }
 
@@ -2430,6 +2480,10 @@ pub(crate) fn for_graph_with_callees(
             return with_call_site_evidence(for_graph_with_callees(base, graph, callees));
         }
         return requested;
+    }
+    if requested == power_float() {
+        let base = for_graph_with_callees(pe_i386_import_thunks(), graph, callees);
+        return with_power_float(base, graph);
     }
     if requested == pe_i386_import_thunks() {
         let base = for_graph_with_callees(system_float_values(), graph, callees);
@@ -2749,6 +2803,10 @@ pub(crate) fn for_graph(
         return requested;
     }
     match requested.id {
+        POWER_FLOAT_PROFILE => {
+            let base = for_graph(pe_i386_import_thunks(), graph);
+            with_power_float(base, graph)
+        }
         PE_I386_IMPORT_THUNKS_PROFILE => {
             let base = for_graph(system_float_values(), graph);
             with_pe_i386_import_thunks(base, graph)
@@ -2907,7 +2965,7 @@ mod tests {
         );
         assert_eq!(
             base_profile_id(before_callee_types().id),
-            PE_I386_IMPORT_THUNKS_PROFILE
+            POWER_FLOAT_PROFILE
         );
         let mut ids: Vec<ProfileId> = LEGACY.iter().map(|row| row.id).collect();
         let lazy_bits: Vec<ProfileId> = (21..32).map(|bit| 1 << bit).collect();
@@ -3015,8 +3073,8 @@ mod tests {
             with_mba_add(with_use_types(with_return_types(now)))
         );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x7_ffff_b054);
-        assert_eq!(now.id, 0xf_ffff_b054);
+        assert_eq!(before.id, 0x7_ffff_b055);
+        assert_eq!(now.id, 0xf_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::NAMES));
         assert!(now.has_names() && !before.has_names());
         assert!(now.has_cast_types() && now.has_array_types() && now.has_callee_types());
@@ -3035,14 +3093,14 @@ mod tests {
         );
         assert!(without_array_types(now).has_names());
         assert!(!without_array_types(now).has_array_types());
-        assert_eq!(with_array_types(before_array_types()).id, 0x3_ffff_b054);
+        assert_eq!(with_array_types(before_array_types()).id, 0x3_ffff_b055);
         // The names twin over array types alone keeps its id.
         let names_over_arrays = with_names(before_cast_types());
-        assert_eq!(names_over_arrays.id, 0xb_ffff_b054);
-        assert_eq!(profile(0xb_ffff_b054), Some(names_over_arrays));
+        assert_eq!(names_over_arrays.id, 0xb_ffff_b055);
+        assert_eq!(profile(0xb_ffff_b055), Some(names_over_arrays));
         assert!(names_over_arrays.has_names() && !names_over_arrays.has_cast_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "68719456340");
+        assert_eq!(text, "68719456341");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -3054,8 +3112,8 @@ mod tests {
         assert_eq!(before_mba_add(), with_use_types(now));
         assert_eq!(current(), with_mba_add(with_use_types(now)));
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0xf_ffff_b054);
-        assert_eq!(now.id, 0x1f_ffff_b054);
+        assert_eq!(before.id, 0xf_ffff_b055);
+        assert_eq!(now.id, 0x1f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::RETURN_TYPES));
         assert!(now.has_return_types() && !before.has_return_types());
         assert!(now.has_names() && now.has_cast_types() && now.has_array_types());
@@ -3070,11 +3128,11 @@ mod tests {
         assert!(!without_names(now).has_names());
         // The return-types twin over array types alone keeps its id.
         let returns_over_arrays = with_return_types(before_cast_types());
-        assert_eq!(returns_over_arrays.id, 0x13_ffff_b054);
-        assert_eq!(profile(0x13_ffff_b054), Some(returns_over_arrays));
+        assert_eq!(returns_over_arrays.id, 0x13_ffff_b055);
+        assert_eq!(profile(0x13_ffff_b055), Some(returns_over_arrays));
         assert!(!returns_over_arrays.has_names() && !returns_over_arrays.has_cast_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "137438933076");
+        assert_eq!(text, "137438933077");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -3084,7 +3142,7 @@ mod tests {
         let now = with_array_types(before);
         assert_eq!(now, before_cast_types());
         assert_eq!(now.id, before.id | ARRAY_TYPES_PROFILE_OFFSET);
-        assert_eq!(now.id, 0x3_ffff_b054);
+        assert_eq!(now.id, 0x3_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::ARRAY_TYPES));
         assert!(now.has_array_types() && !before.has_array_types());
         assert!(now.has_callee_types());
@@ -3111,14 +3169,14 @@ mod tests {
             with_mba_add(with_use_types(with_return_types(with_names(now))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
-        assert_eq!(now.id, 0x7_ffff_b054);
+        assert_eq!(now.id, 0x7_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::CAST_TYPES));
         assert!(now.has_cast_types() && !before.has_cast_types());
         assert!(now.has_array_types() && now.has_callee_types());
         assert_eq!(profile(now.id), Some(now));
         assert_eq!(without_cast_types(now), before);
         // The ids below it keep their numbers and their passes.
-        assert_eq!(before.id, 0x3_ffff_b054);
+        assert_eq!(before.id, 0x3_ffff_b055);
         assert!(!before_array_types().has_cast_types());
         // It composes with the array-types layer below it.
         assert_eq!(
@@ -3190,7 +3248,7 @@ mod tests {
             base_profile_id(before_readable().id),
             X86_VEX_EXTRACT_PROFILE
         );
-        assert_eq!(base_profile_id(current().id), PE_I386_IMPORT_THUNKS_PROFILE);
+        assert_eq!(base_profile_id(current().id), POWER_FLOAT_PROFILE);
         assert!(current().is_readable() && current().has_call_site_evidence());
         assert_eq!(profile(74), Some(x86_float_values()));
         let arc = arc_variant(native).unwrap();
@@ -3224,7 +3282,7 @@ mod tests {
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
         assert_eq!(before_readable().ir_schema, 46);
-        assert_eq!(current().ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+        assert_eq!(current().ir_schema, POWER_FLOAT_IR_SCHEMA_VERSION);
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
         assert_eq!(before_readable().ssa_schema, native.ssa_schema);
         assert_eq!(
@@ -3248,11 +3306,12 @@ mod tests {
             .chain(std::iter::once(pe_resource_calls()))
             .chain(std::iter::once(system_float_values()))
             .chain(std::iter::once(pe_i386_import_thunks()))
+            .chain(std::iter::once(power_float()))
             .map(|p| p.id)
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), LEGACY_COUNT + NATIVE.len() + 13);
+        assert_eq!(ids.len(), LEGACY_COUNT + NATIVE.len() + 14);
     }
 
     #[test]
@@ -3273,9 +3332,9 @@ mod tests {
             without_terminal_noreturn_abi(without_qualified_abi_header(before_objc_messages())),
         ));
         let prior = signed_add_dispatch_base(previous).unwrap();
-        assert_eq!(without_explicit_call_arguments(prior).id, 0x3054);
-        assert_eq!(prior.id, 0xb054);
-        assert_eq!(previous.id, 0x1b054);
+        assert_eq!(without_explicit_call_arguments(prior).id, 0x3055);
+        assert_eq!(prior.id, 0xb055);
+        assert_eq!(previous.id, 0x1b055);
         // The twins of row 70, the dispatcher before IR schema 48, keep
         // their published ids, and so do those of row 72, the dispatcher
         // before sweep profile v114, and of row 73, the dispatcher of v114.
@@ -3306,7 +3365,7 @@ mod tests {
             assert!(!row.carries_registers_through_loads());
         }
         // The published dispatcher before the lazy twins keeps its id.
-        assert_eq!(before_objc_messages().id, 0x1f_b054);
+        assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
             MBA_ADD_PROFILE_OFFSET
@@ -3914,20 +3973,20 @@ mod tests {
             ))),
             current()
         );
-        assert_eq!(before_objc_messages().id, 0x1f_b054);
-        assert_eq!(before_readable_text().id, 0xff_b054);
-        assert_eq!(before_inferred_types().id, 0x1ff_b054);
-        assert_eq!(before_readable_structure().id, 0x3ff_b054);
-        assert_eq!(before_readable_declarations().id, 0x7ff_b054);
-        assert_eq!(before_named_types().id, 0xfff_b054);
-        assert_eq!(before_exact_casts().id, 0x1fff_b054);
-        assert_eq!(before_struct_types().id, 0x3fff_b054);
-        assert_eq!(before_propagated_types().id, 0x7fff_b054);
-        assert_eq!(before_callee_types().id, 0xffff_b054);
-        assert_eq!(before_array_types().id, 0x1_ffff_b054);
-        assert_eq!(before_cast_types().id, 0x3_ffff_b054);
-        assert_eq!(before_names().id, 0x7_ffff_b054);
-        assert_eq!(before_return_types().id, 0xf_ffff_b054);
+        assert_eq!(before_objc_messages().id, 0x1f_b055);
+        assert_eq!(before_readable_text().id, 0xff_b055);
+        assert_eq!(before_inferred_types().id, 0x1ff_b055);
+        assert_eq!(before_readable_structure().id, 0x3ff_b055);
+        assert_eq!(before_readable_declarations().id, 0x7ff_b055);
+        assert_eq!(before_named_types().id, 0xfff_b055);
+        assert_eq!(before_exact_casts().id, 0x1fff_b055);
+        assert_eq!(before_struct_types().id, 0x3fff_b055);
+        assert_eq!(before_propagated_types().id, 0x7fff_b055);
+        assert_eq!(before_callee_types().id, 0xffff_b055);
+        assert_eq!(before_array_types().id, 0x1_ffff_b055);
+        assert_eq!(before_cast_types().id, 0x3_ffff_b055);
+        assert_eq!(before_names().id, 0x7_ffff_b055);
+        assert_eq!(before_return_types().id, 0xf_ffff_b055);
         // The use-types layer (bit 37) over return types, derived so a new
         // dispatcher row below it changes no assertion here.
         assert_eq!(
@@ -3938,11 +3997,11 @@ mod tests {
             before_mba_add().id,
             before_use_types().id | USE_TYPES_PROFILE_OFFSET
         );
-        assert_eq!(before_use_types().id, 0x1f_ffff_b054);
-        assert_eq!(before_mba_add().id, 0x3f_ffff_b054);
+        assert_eq!(before_use_types().id, 0x1f_ffff_b055);
+        assert_eq!(before_mba_add().id, 0x3f_ffff_b055);
         // The mixed Boolean-arithmetic layer (bit 38) over use types.
         assert_eq!(current().id, before_mba_add().id | MBA_ADD_PROFILE_OFFSET);
-        assert_eq!(current().id, 0x7f_ffff_b054);
+        assert_eq!(current().id, 0x7f_ffff_b055);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,
@@ -4037,6 +4096,36 @@ mod tests {
         assert_eq!(for_graph(row, &graph), for_graph(aarch64_pe_gaps(), &graph));
     }
 
+    /// Row 85 is selected only for a 32-bit PowerPC graph (ELF or DOL);
+    /// every other graph keeps row 84's selection.
+    #[test]
+    fn row_85_selects_powerpc_graphs() {
+        use crate::x86_32_abi::tests::{block, graph};
+        let row = power_float();
+        assert_eq!(row.id, POWER_FLOAT_PROFILE);
+        assert_eq!(row.ir_schema, crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION);
+        assert_eq!(profile(POWER_FLOAT_PROFILE), Some(row));
+        assert!(has_power_float(current().id));
+        assert!(has_power_float(with_readable(row).id));
+        assert!(!has_power_float(pe_i386_import_thunks().id));
+        let mut power = graph(vec![block(0x1000, &[0x4e, 0x80, 0x00, 0x20], &[])]);
+        power.architecture = crate::power::PPC32_ARCHITECTURE.to_owned();
+        for format in ["elf", crate::dol::FORMAT] {
+            power.format = format.to_owned();
+            let selected = for_graph(current(), &power);
+            assert!(has_power_float(selected.id), "{format}");
+            assert!(!has_power_float(
+                for_graph(pe_i386_import_thunks(), &power).id
+            ));
+        }
+        // call 0x401010; ret in PE i386: row 84, as before.
+        let calls = graph(vec![block(0x401000, &[0xe8, 0x0b, 0, 0, 0, 0xc3], &[])]);
+        assert_eq!(
+            base_profile_id(for_graph(current(), &calls).id),
+            PE_I386_IMPORT_THUNKS_PROFILE
+        );
+    }
+
     /// Row 84 is selected only for a PE32 i386 graph with a direct call
     /// whose selection is row 79; every other graph keeps row 83's
     /// selection, and row 83 and earlier never name a PE32 import thunk.
@@ -4049,7 +4138,8 @@ mod tests {
         assert_eq!(profile(PE_I386_IMPORT_THUNKS_PROFILE), Some(row));
         assert!(row.names_pe32_import_thunks());
         assert!(with_readable(with_call_site_evidence(row)).names_pe32_import_thunks());
-        assert!(current().names_pe32_import_thunks());
+        // Row 85 (current) selects row 84 for these graphs (below).
+        assert!(!current().names_pe32_import_thunks());
         for earlier in [
             system_float_values(),
             pe_resource_calls(),

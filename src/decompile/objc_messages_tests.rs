@@ -509,14 +509,15 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
         )))
     );
     // Every published profile keeps its id and passes: the dispatcher id
-    // published before semantic rows 83 and 84 still resolves, and the
+    // published before semantic rows 83, 84 and 85 still resolves, and the
     // dispatcher now names the next row.
     assert_eq!(profile::profile(0x1fb052).map(|row| row.id), Some(0x1fb052));
     assert_eq!(profile::profile(0x1fb053).map(|row| row.id), Some(0x1fb053));
-    assert_eq!(profile::before_objc_messages().id, 0x1fb054);
+    assert_eq!(profile::profile(0x1fb054).map(|row| row.id), Some(0x1fb054));
+    assert_eq!(profile::before_objc_messages().id, 0x1fb055);
     assert_eq!(
         profile::with_objc_messages(profile::before_objc_messages()).id,
-        0x3fb054
+        0x3fb055
     );
     for id in [
         0x3046, 0xb046, 0x1b046, 0x1fb048, 0x1fb049, 0x1fb04b, 0x1fb050,

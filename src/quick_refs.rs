@@ -1614,13 +1614,15 @@ fn scan_riscv(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, xlen: crate::ris
 /// `bc`), and data addresses formed by `lis` (or `addis` from the TOC
 /// pointer r2) with a later `addi`, load or store of the same register
 /// within [`POWER_PAIR_WINDOW`] instructions, by r2-relative `addi`, loads
-/// and stores when the image's TOC is known, and by PC-relative prefixed
-/// instructions. Every transfer ends the pairs.
+/// and stores when the image's TOC (or a DOL's `_SDA2_BASE_`) is known, by
+/// r13-relative ones when a DOL's `_SDA_BASE_` is, and by PC-relative
+/// prefixed instructions. Every transfer ends the pairs.
 fn scan_power(
     scan: &mut Scan<'_>,
     window: &mut CodeWindow<'_>,
     variant: crate::power::Variant,
     toc: Option<u64>,
+    small_data: Option<u64>,
     call_target: &dyn Fn(u64) -> u64,
 ) -> bool {
     use crate::power::Op;
@@ -1674,8 +1676,13 @@ fn scan_power(
             }
             let ops = instruction.operands();
             let live = |register: u8| {
+                // r2: the 64-bit TOC pointer, or a DOL's `_SDA2_BASE_`;
+                // r13: a DOL's `_SDA_BASE_` (`Image::power_small_data_bases`).
                 if register == 2 && toc.is_some() {
                     return toc;
+                }
+                if register == 13 && small_data.is_some() {
+                    return small_data;
                 }
                 upper[usize::from(register & 31)]
                     .filter(|&(_, at)| register != 0 && count - at <= POWER_PAIR_WINDOW)
@@ -2836,7 +2843,8 @@ pub fn build(
                     &mut scan,
                     &mut window,
                     variant,
-                    image.power_toc(),
+                    image.power_toc().or(image.power_small_data_bases().1),
+                    image.power_small_data_bases().0,
                     &|target| crate::power::call_target(image, variant, target),
                 ),
                 Some(InstructionSet::Sparc(variant)) => scan_sparc(&mut scan, &mut window, variant),

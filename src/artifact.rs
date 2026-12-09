@@ -1001,18 +1001,12 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                         Some(psx::ParseError::Unsupported(_)) => {
                             ImageUnavailable::unsupported(error.to_string())
                         }
-                        None => match error.downcast_ref::<dol::ParseError>() {
-                            Some(dol::ParseError::Malformed(_)) => ImageUnavailable {
-                                status: "malformed",
-                                reason: error.to_string(),
-                            },
-                            Some(dol::ParseError::Unsupported(_)) => {
-                                ImageUnavailable::unsupported(error.to_string())
-                            }
-                            None => ImageUnavailable::unsupported(format!(
-                                "native image headers could not be parsed: {error:#}"
-                            )),
-                        },
+                        // A DOL has no magic bytes: a header that fails its
+                        // structural probe is not a DOL (`dol::probe`), so no
+                        // DOL parse error reaches here.
+                        None => ImageUnavailable::unsupported(format!(
+                            "native image headers could not be parsed: {error:#}"
+                        )),
                     });
                     None
                 }

@@ -95,6 +95,10 @@ pub struct GraphSideInfo {
     /// `ri_gp_value`), when the image provides one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mips_gp: Option<u64>,
+    /// GameCube/Wii DOL small-data bases `(r13, r2)` the entry sets up
+    /// (`CalleeSource::power_small_data`), under semantic row 85.
+    #[serde(default, skip_serializing_if = "power_small_data_unknown")]
+    pub power_small_data: (Option<u64>, Option<u64>),
     /// Where the function needs a floating-point value its text would not
     /// show (semantic row 74). Derived from the IR by `xmm_results::sites`
     /// for the build at hand, and not stored.
@@ -142,6 +146,10 @@ fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
             }))
 }
 
+fn power_small_data_unknown(bases: &(Option<u64>, Option<u64>)) -> bool {
+    *bases == (None, None)
+}
+
 impl GraphSideInfo {
     pub fn from_graph(graph: &FunctionGraph) -> Self {
         Self {
@@ -186,6 +194,7 @@ impl GraphSideInfo {
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
             mips_gp: None,
+            power_small_data: (None, None),
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -231,6 +240,9 @@ impl GraphSideInfo {
             let mut side = Self::from_graph(graph);
             if graph.architecture == crate::mips::R5900_ARCHITECTURE {
                 side.mips_gp = callees.mips_gp();
+            }
+            if profile::has_power_float(profile.id) && graph.format == crate::dol::FORMAT {
+                side.power_small_data = callees.power_small_data();
             }
             if profile::has_darwin_stack_check(profile.id) {
                 side.darwin_stack_checks =
@@ -923,6 +935,9 @@ fn run_lifted(
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         mips_gp: side.as_ref().and_then(|s| s.mips_gp),
+        power_small_data: side
+            .as_ref()
+            .map_or((None, None), |side| side.power_small_data),
         ..BuildOptions::default()
     };
     let mut output = native(ir, side, profile, &options, callees);

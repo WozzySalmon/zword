@@ -258,12 +258,60 @@ pub(crate) fn decode_with_gekko(
 ) -> Option<Insn> {
     let w = W(word);
     if gekko {
-        match w.op() {
-            4 => return gekko_ps(w),
-            56 | 57 | 60 | 61 => return gekko_psq_d(w),
-            _ => {}
-        }
+        return match w.op() {
+            4 => gekko_ps(w),
+            56 | 57 | 60 | 61 => gekko_psq_d(w),
+            // Prefixed (Power10) instructions do not exist on the 750.
+            1 => None,
+            _ => decode_power(word, next, address, wide).filter(on_gekko),
+        };
     }
+    decode_power(word, next, address, wide)
+}
+
+/// Whether a Power ISA instruction is one a Gekko/Broadway (PowerPC 750CL
+/// with paired singles) executes: the 32-bit PowerPC 1.x user and
+/// supervisor instructions. Everything 64-bit, from ISA 2.x and later
+/// (`isel`, `cmpb`, `popcnt*`, the newer floating-point rounding and
+/// conversions, `fsqrt`, `fre`), VMX, VSX and prefixed forms is refused,
+/// so data in a DOL's text does not decode as a plausible instruction.
+fn on_gekko(instruction: &Insn) -> bool {
+    const REFUSED: &[&str] = &[
+        // 64-bit loads, stores, rotates, shifts and arithmetic.
+        "ld", "ldu", "ldx", "ldux", "lwa", "lwax", "lwaux", "std", "stdu", "stdx", "stdux", "ldarx",
+        "stdcx.", "ldbrx", "stdbrx", "lq", "stq", "lqarx", "stqcx.", "rldcl", "rldcr", "rldic",
+        "rldicl", "rldicr", "rldimi", "rotld", "rotldi", "sldi", "clrldi", "sld", "srd", "srad",
+        "sradi", "cntlzd", "cnttzd", "extsw", "extswsli", "mulld", "mulhd", "mulhdu", "divd",
+        "divdu", "divde", "divdeu", "cmpd", "cmpdi", "cmpld", "cmpldi", "popcntd", "prtyd",
+        "maddhd", "maddhdu", "maddld", "modsd", "modud", "mtmsrd", "rfid", "hrfid",
+        // ISA 2.x and later.
+        "cmpb", "popcntb", "popcntw", "prtyw", "lbarx", "lharx", "stbcx.", "sthcx.", "cnttzw",
+        "modsw", "moduw", "divwe", "divweu", "addpcis", "darn", "setb", "setbc", "setbcr",
+        "setnbc", "setnbcr", "brd", "brh", "brw", "mcrxrx", "addex", "hashst", "hashstp",
+        "hashchk", "hashchkp", "lnia", "mfocrf", "mtocrf", "wait", "lwsync", "ptesync", "dcbfl",
+        "dcbflp", "attn", "scv", "rfscv", "bctar", "bctarl", "btar", "btarl", "lxsd", "lxssp",
+        "stxsd", "stxssp", "lxv", "stxv", "lfdp", "stfdp",
+        // Floating point the 750 does not have.
+        "fsqrt", "fsqrts", "fre", "frsqrtes", "fcfid", "fcfids", "fcfidu", "fcfidus", "fctid",
+        "fctidz", "fctidu", "fctiduz", "fctiwu", "fctiwuz", "frin", "friz", "frip", "frim",
+        "fcpsgn", "ftdiv", "ftsqrt", "lfiwax", "lfiwzx", "mffsce", "mffscrn", "mffsl", "mffscdrn",
+        "mfvscr", "mtvscr",
+    ];
+    let m = instruction.mnemonic;
+    instruction.len == 4
+        && !REFUSED.contains(&m)
+        // 64-bit traps (`td`, `tdi` and their extended forms) and `isel`
+        // with its extended forms.
+        && !(m.starts_with("td") || m.starts_with("isel"))
+        // VMX, VSX and their moves.
+        && !["v", "lv", "stv", "xs", "xv", "xx", "lx", "stx", "mfvsr", "mtvsr", "mffpr", "mtfpr"]
+            .iter()
+            .any(|prefix| m.starts_with(prefix))
+}
+
+/// [`decode_with_gekko`] for every PowerPC but the Gekko/Broadway.
+fn decode_power(word: u32, next: Option<u32>, address: u64, wide: bool) -> Option<Insn> {
+    let w = W(word);
     let wrap = |target: u64| if wide { target } else { target & 0xffff_ffff };
     let rt = w.t();
     let ra = w.a();

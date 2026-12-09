@@ -536,9 +536,9 @@ fn open_local_preview(
         preview.status = DecompilationStatus::Unsupported;
         preview.message = Some(
             if preview.requested_address.is_some() {
-                "Native function preview requires a supported standalone ELF, PE, thin Mach-O, PS-X EXE, or Xbox XBE."
+                "Native function preview requires a supported standalone ELF, PE, thin Mach-O, PS-X EXE, Xbox XBE, or GameCube/Wii DOL."
             } else {
-                "Native entry preview requires a supported standalone ELF, PE, thin Mach-O, PS-X EXE, or Xbox XBE."
+                "Native entry preview requires a supported standalone ELF, PE, thin Mach-O, PS-X EXE, Xbox XBE, or GameCube/Wii DOL."
             }
             .to_owned(),
         );

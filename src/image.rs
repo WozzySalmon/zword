@@ -180,6 +180,8 @@ struct ImageTables {
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
+    /// See [`Image::power_small_data_bases`].
+    power_small_data: OnceLock<(Option<u64>, Option<u64>)>,
     /// The Go function table and the PE import index, parsed by the first
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
@@ -2444,6 +2446,41 @@ impl Image {
         })
     }
 
+    /// GameCube/Wii DOL: the small-data bases `(r13, r2)` (`_SDA_BASE_` and
+    /// `_SDA2_BASE_`) the entry sets up (`dol::small_data_bases`). Inferred
+    /// from the entry code; `(None, None)` for other images.
+    pub(crate) fn power_small_data_bases(&self) -> (Option<u64>, Option<u64>) {
+        if self.info.format != crate::dol::FORMAT
+            || self.info.architecture != crate::power::PPC32_ARCHITECTURE
+        {
+            return (None, None);
+        }
+        *self
+            .function_evidence
+            .tables
+            .power_small_data
+            .get_or_init(|| {
+                let Some(entry) = self.info.entry else {
+                    return (None, None);
+                };
+                let read_word = |address: u64| {
+                    let bytes = self.read_code(address, 4).ok()?;
+                    Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
+                };
+                // A base addresses `base - 0x8000 .. base + 0x8000`.
+                let in_memory = |base: u64| {
+                    let low = base.saturating_sub(0x8000);
+                    let high = base.saturating_add(0x8000);
+                    self.info.segments.iter().any(|segment| {
+                        segment.memory_size != 0
+                            && segment.address < high
+                            && low < segment.address.saturating_add(segment.memory_size)
+                    })
+                };
+                crate::dol::small_data_bases(entry, read_word, in_memory)
+            })
+    }
+
     /// MIPS32/MIPS64/R5900: the value non-PIC code finds in `$gp` (and PIC code
     /// computes): the `_gp` symbol, else the `.reginfo` `ri_gp_value` word, else
     /// the `.got` address plus 0x7ff0 (the SYSV MIPS ABI's convention). Inferred
@@ -4310,6 +4347,44 @@ impl Image {
         len: usize,
         use_fixups: bool,
     ) -> Result<(u64, Vec<u8>)> {
+        if self.info.format == crate::dol::FORMAT {
+            // A DOL is loaded as stored: no relocation or fixup changes a
+            // file-backed byte.
+            if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+                bail!("invalid static DOL table size");
+            }
+            let mapped = self.read_mapped_bytes(address, len)?;
+            return Ok((mapped.file_offset, mapped.bytes));
+        }
+        if self.info.format == "elf" && self.info.architecture == crate::power::PPC32_ARCHITECTURE {
+            // A linked 32-bit PowerPC image without an interpreter or
+            // dynamic relocation regions: its read-only rows hold their
+            // final values.
+            if !self.elf_metadata.linked_sections
+                || !self.elf_metadata.dynamic_regions.is_empty()
+                || self.elf_metadata.has_interpreter
+            {
+                bail!("static PowerPC table reads require a linked image without a loader");
+            }
+            if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+                bail!("invalid static ELF data size");
+            }
+            let end = address
+                .checked_add(len as u64)
+                .context("ELF data address overflow")?;
+            let mut overlapping = self.info.segments.iter().filter(|segment| {
+                address.max(segment.address)
+                    < end.min(segment.address.saturating_add(segment.memory_size))
+            });
+            let segment = overlapping
+                .next()
+                .context("ELF data lacks a LOAD mapping")?;
+            if !segment.readable || segment.writable || overlapping.next().is_some() {
+                bail!("ELF data lacks a unique read-only LOAD mapping");
+            }
+            let mapped = self.read_mapped_bytes(address, len)?;
+            return Ok((mapped.file_offset, mapped.bytes));
+        }
         if self.info.format == "elf" {
             return self.read_static_elf_data(address, len);
         }
@@ -8149,10 +8224,6 @@ pub fn unsupported_native_layout(error: &anyhow::Error) -> bool {
         || matches!(
             error.downcast_ref::<xbe::ParseError>(),
             Some(xbe::ParseError::Unsupported(_))
-        )
-        || matches!(
-            error.downcast_ref::<dol::ParseError>(),
-            Some(dol::ParseError::Unsupported(_))
         )
 }
 

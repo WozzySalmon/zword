@@ -463,6 +463,11 @@ struct Printer<'a> {
     use_types: bool,
     /// True when the function uses R5900 128-bit GPRs.
     r5900_has_gpr: bool,
+    /// PowerPC rules of semantic row 85: a 32-bit addend from 0x8000_0000
+    /// to 0xf000_0000 is an address (GameCube/Wii MEM1 is 0x8000_0000 on)
+    /// and prints as itself, `x + 0x80004000`, not as `x - 0x7fffc000`.
+    /// A larger one still prints as a subtraction (`r1 - 0x18`).
+    positive_addresses: bool,
     /// Per-value flag: whether bits 64..128 of this 128-bit R5900 value are
     /// ever observed (e.g. by a 128-bit store, high-half extract, or 128-bit
     /// bitwise op). Values with `false` print 64-into-128 low inserts as their
@@ -1944,7 +1949,11 @@ impl Printer<'_> {
         // `x + 0xff..f8` reads better as `x - 8`, and is the same value.
         let half = 1u128 << (bits - 1);
         match (op, count) {
-            (BinaryOp::Add, Some(constant)) if bits >= 8 && constant >= half => {
+            (BinaryOp::Add, Some(constant))
+                if bits >= 8
+                    && constant >= half
+                    && !(self.positive_addresses && bits == 32 && constant <= 0xf000_0000) =>
+            {
                 let value = self.function.value(id);
                 let negated = (mask(bits) - constant + 1) & mask(bits);
                 if low {
@@ -2427,6 +2436,14 @@ impl Printer<'_> {
                         Some(IntrinsicDef::Value {
                             op: super::hir::ValueOp::Aarch64Intrinsic { op },
                         }) => format!("__aarch64_{}", op.name()),
+                        Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::PowerSingle { widen },
+                        }) => if *widen {
+                            "__ppc_single_to_double"
+                        } else {
+                            "__ppc_double_to_single"
+                        }
+                        .to_owned(),
                         Some(IntrinsicDef::Value { op }) => format!("__{}_{bits}", label(op)),
                         _ => "__invalid_intrinsic".to_owned(),
                     };
@@ -6770,6 +6787,7 @@ fn emit_with(
                 && profile.has_use_types(),
             r5900_has_gpr,
             r5900_upper_observed: &r5900_upper_observed,
+            positive_addresses: super::profile::has_power_float(profile.id),
         };
         printer.number_all(&tree.nodes);
         printer.header();

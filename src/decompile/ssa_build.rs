@@ -23,9 +23,9 @@ use crate::analysis::AnalysisStatus;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode, Aarch64VectorFloatOp,
     Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule,
-    FunctionIr, InstructionIr, IrBlock, LiftStatus, Location, RegisterSlice, SelectCondition,
-    Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index,
-    r5900_gpr_slice, supports_schema,
+    FunctionIr, InstructionIr, IrBlock, LiftStatus, Location, PowerFloatOp, RegisterSlice,
+    SelectCondition, Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp,
+    aarch64_vector_index, r5900_gpr_slice, supports_schema,
 };
 use crate::ssa::Variable;
 
@@ -69,6 +69,10 @@ pub struct BuildOptions {
     /// `ri_gp_value`), substituted for `LiveIn(r5900_r28)` so `$gp`-relative
     /// small-data loads and stores fold into direct global addresses.
     pub mips_gp: Option<u64>,
+    /// GameCube/Wii DOL small-data bases `(r13, r2)` (semantic row 85),
+    /// substituted for the entry values of `ppc32_r13` and `ppc32_r2` so
+    /// small-data loads and stores fold into direct global addresses.
+    pub power_small_data: (Option<u64>, Option<u64>),
 }
 
 impl Default for BuildOptions {
@@ -80,6 +84,7 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             mips_gp: None,
+            power_small_data: (None, None),
         }
     }
 }
@@ -355,6 +360,7 @@ fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
         && !crate::ir::r5900_float_memory_partial(instruction)
         && !crate::ir::r5900_scalar_memory_partial(instruction)
         && !crate::ir::power_defined_domain_partial(instruction)
+        && !crate::ir::power_paired_memory_partial(instruction)
         && !crate::mips64_ir::defined_domain_partial(instruction)
     {
         return Unknowns::All;
@@ -2452,6 +2458,67 @@ impl<S: Sink> Lower<'_, S> {
                 Ok(())
             }
             Effect::DiscardLoad { address, bits } => self.load(address, *bits).map(|_| ()),
+            // PowerPC single-precision loads and stores (IR schema 61): an
+            // ordinary memory access and a pure conversion of its bits, so
+            // the address is the access's own and no intrinsic reads the
+            // stack pointer that forms it.
+            Effect::PowerFloat {
+                op: PowerFloatOp::WidenSingle,
+                operands,
+                destination: Some(Location::Register { slice }),
+                cr_field: None,
+                ..
+            } if schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION => {
+                let [operand] = operands.as_slice() else {
+                    return Err(Stop::Malformed);
+                };
+                if slice.low_bit != 0
+                    || slice.bits != 64
+                    || !crate::power_ir::is_float_root(&slice.root)
+                {
+                    return Err(Stop::Malformed);
+                }
+                let raw = self.value(operand, 0)?;
+                let raw = self.fit(raw, 32)?;
+                let widened = self.value_op(ValueOp::PowerSingle { widen: true }, &[raw], 64)?;
+                self.write_slice(slice, widened, false)
+            }
+            Effect::PowerFloat {
+                op:
+                    op @ (PowerFloatOp::NarrowSingleStore { big_endian }
+                    | PowerFloatOp::PairedSingleStore { big_endian }),
+                operands,
+                destination: Some(Location::Memory { address, bits }),
+                cr_field: None,
+                ..
+            } if schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION => {
+                if operands.len() != op.operand_count() || Some(*bits) != op.store_bits() {
+                    return Err(Stop::Malformed);
+                }
+                let mut words = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let value = self.value(operand, 0)?;
+                    let value = self.fit(value, 64)?;
+                    let narrowed =
+                        self.value_op(ValueOp::PowerSingle { widen: false }, &[value], 32)?;
+                    words.push(if *big_endian {
+                        self.value_op(ValueOp::ByteSwap { lane_bits: 32 }, &[narrowed], 32)?
+                    } else {
+                        narrowed
+                    });
+                }
+                let base = self.address(address)?;
+                for (index, word) in words.into_iter().enumerate() {
+                    let at = if index == 0 {
+                        base
+                    } else {
+                        let offset = self.sink.constant(4 * index as u128, base.bits)?;
+                        self.binary(BinaryOp::Add, base, offset)?
+                    };
+                    self.store(at, word)?;
+                }
+                Ok(())
+            }
             Effect::Flags {
                 op,
                 rule,
@@ -3145,7 +3212,8 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     destination.is_none() && cr_field.is_some_and(|field| field < 8)
                 } else if op.is_store() {
                     cr_field.is_none()
-                        && matches!(destination, Some(Location::Memory { bits: 32, .. }))
+                        && matches!(destination, Some(Location::Memory { bits, .. })
+                            if Some(*bits) == op.store_bits())
                 } else {
                     cr_field.is_none()
                         && matches!(
@@ -3153,7 +3221,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                             Some(Location::Register { slice })
                                 if slice.low_bit == 0
                                     && slice.bits == 64
-                                    && crate::power_ir::FPRS.contains(&slice.root.as_str())
+                                    && crate::power_ir::is_float_root(&slice.root)
                         )
                 };
             if !valid {
@@ -3533,24 +3601,6 @@ const PRESERVED_CANDIDATES: &[&str] = &[
     "ppc32_r29",
     "ppc32_r30",
     "ppc32_r31",
-    "ppc_f14",
-    "ppc_f15",
-    "ppc_f16",
-    "ppc_f17",
-    "ppc_f18",
-    "ppc_f19",
-    "ppc_f20",
-    "ppc_f21",
-    "ppc_f22",
-    "ppc_f23",
-    "ppc_f24",
-    "ppc_f25",
-    "ppc_f26",
-    "ppc_f27",
-    "ppc_f28",
-    "ppc_f29",
-    "ppc_f30",
-    "ppc_f31",
     "sparc_sp",
     "sparc_l0",
     "sparc_l1",
@@ -3653,6 +3703,15 @@ const PRESERVED_CANDIDATES: &[&str] = &[
     "r5900_f29",
     "r5900_f30",
     "r5900_f31",
+];
+
+/// The PowerPC floating-point registers every PowerPC ABI preserves, from IR
+/// schema 61 (`POWER_FLOAT_IR_SCHEMA_VERSION`, semantic row 85): earlier
+/// schemas keep the v0.2.0 exits, which do not observe them.
+const POWER_FPR_PRESERVED: &[&str] = &[
+    "ppc_f14", "ppc_f15", "ppc_f16", "ppc_f17", "ppc_f18", "ppc_f19", "ppc_f20", "ppc_f21",
+    "ppc_f22", "ppc_f23", "ppc_f24", "ppc_f25", "ppc_f26", "ppc_f27", "ppc_f28", "ppc_f29",
+    "ppc_f30", "ppc_f31",
 ];
 
 const MIPS_PRESERVED: &[&str] = &[
@@ -3996,6 +4055,7 @@ struct Builder<'a> {
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
     mips_gp: Option<u64>,
+    power_small_data: (Option<u64>, Option<u64>),
     symbols: HashMap<String, Symbol>,
     assumptions: Vec<(CallConvention, AssumptionId)>,
     return_assumption: Option<AssumptionId>,
@@ -4072,6 +4132,7 @@ impl<'a> Builder<'a> {
             stacks: Vec::new(),
             live_in_values: Vec::new(),
             mips_gp: options.mips_gp,
+            power_small_data: options.power_small_data,
             symbols: HashMap::new(),
             assumptions: Vec::new(),
             return_assumption: None,
@@ -4503,7 +4564,13 @@ impl<'a> Builder<'a> {
                         result.push((loc, var));
                     }
                 }
-                if kind == ReturnKind::Register
+                // F1 at a PowerPC return (IR schema 61 on): whether it is a
+                // value the function returns is decided by the emitter
+                // (`emit::returned_at`).
+                let power_float =
+                    self.ir.schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION;
+                if power_float
+                    && kind == ReturnKind::Register
                     && let Some(var) = lookup("ppc_f1")
                     && !result.iter().any(|(_, seen)| *seen == var)
                 {
@@ -4535,7 +4602,12 @@ impl<'a> Builder<'a> {
                 } else {
                     &[]
                 };
-                for root in PRESERVED_CANDIDATES.iter().chain(mips) {
+                let power_fprs = if power_float {
+                    POWER_FPR_PRESERVED
+                } else {
+                    &[]
+                };
+                for root in PRESERVED_CANDIDATES.iter().chain(mips).chain(power_fprs) {
                     // A register some call in this function clobbers under
                     // its convention is not one this function preserves.
                     let preserved = STACK_POINTERS.contains(root)
@@ -4705,6 +4777,16 @@ impl<'a> Builder<'a> {
                     && matches!(&info.variable, Variable::Register { root } if root == "r5900_r28")
                 {
                     let id = self.constant(u128::from(gp), bits)?.id;
+                    self.live_in_values[index] = Some(id);
+                    return Ok(id);
+                }
+                let small_data = match &info.variable {
+                    Variable::Register { root } if root == "ppc32_r13" => self.power_small_data.0,
+                    Variable::Register { root } if root == "ppc32_r2" => self.power_small_data.1,
+                    _ => None,
+                };
+                if let Some(base) = small_data {
+                    let id = self.constant(u128::from(base), bits)?.id;
                     self.live_in_values[index] = Some(id);
                     return Ok(id);
                 }

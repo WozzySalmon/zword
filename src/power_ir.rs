@@ -148,6 +148,17 @@ pub(crate) const NAMES32: Names = Names {
 };
 
 pub(crate) const FPRS: [&str; 32] = gprs!("ppc_f");
+/// Gekko/Broadway paired-single slot 1 of each FPR (IR schema 61 on): the
+/// FPR root holds ps0. Only quantized loads and stores (`psq_l`, `psq_st`)
+/// name these roots; the paired-single arithmetic that writes them is a
+/// bounded opaque effect that lists them.
+pub(crate) const PS1_FPRS: [&str; 32] = gprs!("ppc_ps1_f");
+
+/// Whether `root` is a floating-point register root (an FPR, or its
+/// paired-single slot 1).
+pub(crate) fn is_float_root(root: &str) -> bool {
+    FPRS.contains(&root) || PS1_FPRS.contains(&root)
+}
 
 pub(crate) fn names(variant: Variant) -> &'static Names {
     if variant.wide() { &NAMES64 } else { &NAMES32 }
@@ -180,17 +191,32 @@ struct Lifter {
     fields: [Option<Compared>; 8],
     /// The function's entry address.
     entry: u64,
+    /// IR schema `POWER_FLOAT_IR_SCHEMA_VERSION` or later: scalar
+    /// floating-point arithmetic, single-precision memory, `stmw` as one
+    /// `StoreWords32`, and paired-single quantized memory. Earlier schemas
+    /// keep the v0.2.0 lift (floating-point arithmetic opaque, `stmw` as
+    /// separate word stores) so artifacts of frozen profiles reproduce.
+    float: bool,
 }
 
 /// Lift every record of a block in order. `entry` is the function's entry
 /// address: on 64-bit ELFv2 code, r12 holds it there by the ABI.
-pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<InstructionIr> {
+///
+/// `schema_version` is the IR schema lifted to: below
+/// `POWER_FLOAT_IR_SCHEMA_VERSION` the earlier (v0.2.0) lift is kept.
+pub(crate) fn lift_block(
+    block: &Block,
+    variant: Variant,
+    entry: u64,
+    schema_version: u32,
+) -> Vec<InstructionIr> {
     let mut lifter = Lifter {
         variant,
         names: names(variant),
         bits: u16::from(names(variant).bits),
         fields: Default::default(),
         entry,
+        float: schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION,
     };
     let mut previous_end = None;
     block
@@ -346,6 +372,28 @@ fn mem(instruction: &Insn) -> Option<(i64, u8)> {
     instruction.operands().iter().find_map(|op| match op {
         Op::Mem(d, b) => Some((*d, *b)),
         _ => None,
+    })
+}
+
+/// `address` moved by `delta` bytes.
+fn offset_address(address: &EffectiveAddress, delta: i64) -> EffectiveAddress {
+    EffectiveAddress::from(EffectiveAddressParts {
+        segment: address.segment.clone(),
+        linear_bits: address.linear_bits,
+        base: address.base.clone(),
+        index: address.index.clone(),
+        index_signed: address.index_signed,
+        scale: address.scale,
+        displacement: address.displacement.wrapping_add(delta),
+        address_bits: address.address_bits,
+        absolute: address.absolute.map(|absolute| {
+            let end = absolute.wrapping_add_signed(delta);
+            if address.address_bits == 32 {
+                end & 0xffff_ffff
+            } else {
+                end
+            }
+        }),
     })
 }
 
@@ -720,8 +768,9 @@ impl Lifter {
             31 => return self.op31(word, instruction, compared),
             32..=45 | 58 | 62 => return self.memory_d(word, instruction),
             46 | 47 => return self.multiple(word),
-            48..=55 => return self.float_memory(word, instruction),
-            59 | 63 => return self.float_op(word, instruction),
+            48..=55 if self.float => return self.float_memory(word, instruction),
+            50 | 51 | 54 | 55 => return self.float_memory(word, instruction),
+            59 | 63 if self.float => return self.float_op(word, instruction),
             _ => {}
         }
         let _ = (r, m);
@@ -1240,7 +1289,7 @@ impl Lifter {
         let first = rt(word);
         let base = ra(word);
         let displacement = i64::from(word as u16 as i16);
-        if word >> 26 != 46 && self.bits == 32 && first < 31 {
+        if self.float && word >> 26 != 46 && self.bits == 32 && first < 31 {
             // Multiple `Effect::Write` to memory in one instruction triggers
             // the SSA builder's conflicting-writes downgrade; pack consecutive
             // 32-bit word stores into a single `Effect::StoreWords32` effect.
@@ -1306,6 +1355,106 @@ impl Lifter {
             ));
         }
         exact(effects)
+    }
+
+    /// Gekko/Broadway quantized loads and stores with GQR0 (`I = 0`), IR
+    /// schema 61 on: the FPR holds paired-single slot 0 and `PS1_FPRS` slot
+    /// 1. GQR0 is assumed to hold its conventional value 0 (single-precision
+    /// floats, no scaling), which the OS sets before `main` and compilers
+    /// rely on for spills and FPR saves; so the lift is `partial`
+    /// (`ir::power_paired_memory_partial`). `W = 1` moves slot 0 alone (a
+    /// load sets slot 1 to 1.0). Other GQRs stay bounded opaque effects.
+    fn paired_memory(&self, word: u32, mnemonic: &str) -> Lifted {
+        let primary = word >> 26;
+        let (w_bit, i_field, address, update) = match primary {
+            56..=61 => {
+                let displacement = i64::from(((word & 0xfff) << 20) as i32 >> 20);
+                (
+                    (word >> 15) & 1,
+                    (word >> 12) & 7,
+                    self.address(ra(word), displacement),
+                    matches!(primary, 57 | 61),
+                )
+            }
+            4 => (
+                (word >> 10) & 1,
+                (word >> 7) & 7,
+                self.indexed(ra(word), rb(word)),
+                matches!((word >> 1) & 0x3f, 38 | 39),
+            ),
+            _ => return None,
+        };
+        if i_field != 0 {
+            return None;
+        }
+        let store = match mnemonic {
+            "psq_l" | "psq_lu" | "psq_lx" | "psq_lux" => false,
+            "psq_st" | "psq_stu" | "psq_stx" | "psq_stux" => true,
+            _ => return None,
+        };
+        let frs = usize::from(rt(word));
+        let fpr = reg(FPRS[frs], 0, 64);
+        let ps1 = reg(PS1_FPRS[frs], 0, 64);
+        let big_endian = !self.variant.little_endian();
+        let mut effects = Vec::with_capacity(3);
+        if store {
+            effects.push(if w_bit == 0 {
+                Effect::PowerFloat {
+                    op: PowerFloatOp::PairedSingleStore { big_endian },
+                    single: true,
+                    operands: vec![read_loc(fpr), read_loc(ps1)],
+                    destination: Some(Location::Memory {
+                        address: address.clone(),
+                        bits: 64,
+                    }),
+                    cr_field: None,
+                }
+            } else {
+                Effect::PowerFloat {
+                    op: PowerFloatOp::NarrowSingleStore { big_endian },
+                    single: true,
+                    operands: vec![read_loc(fpr)],
+                    destination: Some(Location::Memory {
+                        address: address.clone(),
+                        bits: 32,
+                    }),
+                    cr_field: None,
+                }
+            });
+        } else {
+            effects.push(Effect::PowerFloat {
+                op: PowerFloatOp::WidenSingle,
+                single: true,
+                operands: vec![self.load(address.clone(), 32, false)],
+                destination: Some(fpr),
+                cr_field: None,
+            });
+            effects.push(if w_bit == 0 {
+                Effect::PowerFloat {
+                    op: PowerFloatOp::WidenSingle,
+                    single: true,
+                    operands: vec![self.load(offset_address(&address, 4), 32, false)],
+                    destination: Some(ps1),
+                    cr_field: None,
+                }
+            } else {
+                write_loc(ps1, self.c(1.0_f64.to_bits()))
+            });
+        }
+        if update {
+            let base = ra(word);
+            let value = if primary == 4 {
+                self.bin(BinaryOp::Add, self.read(base), self.read(rb(word)))
+            } else {
+                self.bin(
+                    BinaryOp::Add,
+                    self.read(base),
+                    self.c(address.displacement as u64),
+                )
+            };
+            effects.push(self.write(base, value));
+        }
+        Some((LiftStatus::Partial, effects))
     }
 
     /// Scalar floating-point register arithmetic, moves, conversions and
@@ -1471,14 +1620,25 @@ impl Lifter {
     /// GPRs and stack frames stay intact instead of terminating the block.
     fn gekko_ps(&self, word: u32, instruction: &Insn) -> Lifted {
         let m = instruction.mnemonic;
+        if self.float
+            && let Some(lifted) = self.paired_memory(word, m)
+        {
+            return Some(lifted);
+        }
         let mut registers = Vec::new();
         let mut memory = false;
         match m {
             "psq_l" | "psq_lx" => {
                 registers.push(FPRS[usize::from(rt(word))].to_owned());
+                if self.float {
+                    registers.push(PS1_FPRS[usize::from(rt(word))].to_owned());
+                }
             }
             "psq_lu" | "psq_lux" => {
                 registers.push(FPRS[usize::from(rt(word))].to_owned());
+                if self.float {
+                    registers.push(PS1_FPRS[usize::from(rt(word))].to_owned());
+                }
                 registers.push(self.gpr_root(ra(word)).to_owned());
             }
             "psq_st" | "psq_stx" | "dcbz_l" => {
@@ -1496,6 +1656,9 @@ impl Lifter {
             }
             _ => {
                 registers.push(FPRS[usize::from(rt(word))].to_owned());
+                if self.float {
+                    registers.push(PS1_FPRS[usize::from(rt(word))].to_owned());
+                }
                 if instruction.rc {
                     for bit in 4..8 {
                         registers.push(CR_BITS[bit].to_owned());
@@ -1927,6 +2090,7 @@ impl Lifter {
             | "stdbrx" | "lwarx" | "ldarx" | "lbarx" | "lharx" => {
                 return self.memory_x(word, instruction);
             }
+            "lfsx" | "lfsux" | "stfsx" | "stfsux" if !self.float => return None,
             "lfsx" | "lfsux" | "stfsx" | "stfsux" | "lfdx" | "stfdx" | "lfdux" | "stfdux" => {
                 let fpr = reg(FPRS[usize::from(t)], 0, 64);
                 let address = self.indexed(a, b);
@@ -1955,6 +2119,7 @@ impl Lifter {
                 }
                 exact(effects)
             }
+            "stfiwx" | "lfiwax" | "lfiwzx" if !self.float => return None,
             "stfiwx" => {
                 let address = self.indexed(a, b);
                 exact(vec![self.store(
@@ -2254,7 +2419,228 @@ mod tests {
                 .collect(),
             successors: Vec::new(),
         };
-        lift_block(&block, variant, 0x1000)
+        lift_block(
+            &block,
+            variant,
+            0x1000,
+            crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION,
+        )
+    }
+
+    /// A one-block function graph of `words` at 0x1000.
+    fn graph_of(
+        variant: Variant,
+        format: &str,
+        words: &[(u32, &str)],
+    ) -> crate::analysis::FunctionGraph {
+        let instructions: Vec<InstructionRecord> = words
+            .iter()
+            .enumerate()
+            .map(|(index, &(word, flow))| {
+                let pc = 0x1000 + 4 * index as u64;
+                let mut rec = record(pc, word, variant, flow);
+                if flow != "return" {
+                    rec.successors.push(pc + 4);
+                }
+                rec
+            })
+            .collect();
+        crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".into(),
+            format: format.into(),
+            architecture: crate::power::PPC32_ARCHITECTURE.into(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            instruction_count: instructions.len(),
+            blocks: vec![Block {
+                start: 0x1000,
+                instructions,
+                successors: Vec::new(),
+            }],
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The text `words` decompile to with the current profile.
+    fn decompiled(variant: Variant, format: &str, words: &[(u32, &str)]) -> String {
+        crate::decompile::pipeline::run(
+            &graph_of(variant, format, words),
+            &crate::decompile::pipeline::Context::current(),
+        )
+        .decompilation
+        .text()
+    }
+
+    const BLR: (u32, &str) = (0x4e80_0020, "return");
+    // lfs fD, d(rA) and stfs fS, d(rA).
+    const fn lfs(d: u32, a: u32, offset: u32) -> u32 {
+        (48 << 26) | (d << 21) | (a << 16) | offset
+    }
+    const fn stfs(s: u32, a: u32, offset: u32) -> u32 {
+        (52 << 26) | (s << 21) | (a << 16) | offset
+    }
+
+    /// f1 is the return value when the function computed it, even if it
+    /// also stores it; a copy (`lfs`+`stfs`) and a callee's leftover f1
+    /// are not returns. The value is always printed as the double lane.
+    #[test]
+    fn ppc_f1_is_returned_only_when_computed() {
+        let elf = |words: &[(u32, &str)]| decompiled(Variant::Ppc32, "elf", words);
+        // fadds f1, f1, f2; stfs f1, 0(r3); blr
+        let text = elf(&[(0xec21_102a, "next"), (stfs(1, 3, 0), "next"), BLR]);
+        assert!(
+            text.contains("/*double*/ uint64_t sub_1000") && text.contains("return /*double*/"),
+            "a computed, stored f1 is returned:\n{text}"
+        );
+        // lfs f1, 0(r3); stfs f1, 4(r3); blr
+        let text = elf(&[(lfs(1, 3, 0), "next"), (stfs(1, 3, 4), "next"), BLR]);
+        assert!(text.contains("void sub_1000"), "a copy is void:\n{text}");
+        // bl 0x1100; blr: f1 is whatever the callee left.
+        let text = elf(&[(0x4800_0101, "call"), BLR]);
+        assert!(
+            !text.contains("double") && !text.contains("ppc_f1"),
+            "a callee's f1 is not returned:\n{text}"
+        );
+        // fadd f1, f1, f2; blr (double) and fadds (single): both the
+        // 64-bit lane.
+        for word in [0xfc21_102a_u32, 0xec21_102a] {
+            let text = elf(&[(word, "next"), BLR]);
+            assert!(
+                text.contains("/*double*/ uint64_t sub_1000") && text.contains("return"),
+                "{word:08x}:\n{text}"
+            );
+        }
+        // lfs f1, 0(r3); blr: a loaded value nothing else reads.
+        let text = elf(&[(lfs(1, 3, 0), "next"), BLR]);
+        assert!(
+            text.contains("return /*double*/ __ppc_single_to_double"),
+            "{text}"
+        );
+    }
+
+    /// `lfs`/`stfs` are ordinary 32-bit memory accesses with a pure
+    /// conversion: in a frame, the `stwu` back-chain store does not leak
+    /// and nothing is opaque.
+    #[test]
+    fn single_loads_and_stores_lower_to_memory_and_a_conversion() {
+        let text = decompiled(
+            Variant::Ppc32,
+            "elf",
+            &[
+                (0x9421_ffe0, "next"),   // stwu r1, -0x20(r1)
+                (stfs(1, 1, 8), "next"), // stfs f1, 8(r1)
+                (lfs(2, 1, 8), "next"),  // lfs f2, 8(r1)
+                (stfs(2, 3, 0), "next"), // stfs f2, 0(r3)
+                (0x3821_0020, "next"),   // addi r1, r1, 0x20
+                BLR,
+            ],
+        );
+        assert!(!text.contains("__opaque"), "{text}");
+        assert!(
+            text.contains("__ppc_double_to_single(ppc_f1)")
+                && text.contains("__ppc_single_to_double(*(uint32_t*)"),
+            "{text}"
+        );
+        // The back chain (the old r1 stored at the new r1) is not shown.
+        assert!(!text.contains("= ppc32_r1;"), "{text}");
+        let lifted = lift_words(Variant::Ppc32, &[(lfs(2, 1, 8), "next")]);
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            lifted[0].effects.as_slice(),
+            [Effect::PowerFloat {
+                op: PowerFloatOp::WidenSingle,
+                ..
+            }]
+        ));
+    }
+
+    /// MWCC saves a callee-saved FPR's two halves with `stfd` and
+    /// `psq_st`; both saves and their restores are hidden.
+    #[test]
+    fn mwcc_paired_single_saves_are_hidden() {
+        let text = decompiled(
+            Variant::Ppc32Gekko,
+            crate::dol::FORMAT,
+            &[
+                (0x9421_ffe0, "next"), // stwu r1, -0x20(r1)
+                (0xdbe1_0018, "next"), // stfd f31, 0x18(r1)
+                (0xf3e1_0010, "next"), // psq_st f31, 0x10(r1), 0, 0
+                (0xfc21_102a, "next"), // fadd f1, f1, f2
+                (0xe3e1_0010, "next"), // psq_l f31, 0x10(r1), 0, 0
+                (0xcbe1_0018, "next"), // lfd f31, 0x18(r1)
+                (0x3821_0020, "next"), // addi r1, r1, 0x20
+                BLR,
+            ],
+        );
+        let body = text.split_once('{').map_or(text.as_str(), |(_, rest)| rest);
+        assert!(
+            !body.contains("ppc_f31")
+                && !body.contains("ppc_ps1_f31")
+                && !body.contains("__opaque"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ppc_f31") && text.contains("ppc_ps1_f31"),
+            "the hidden saves are noted:\n{text}"
+        );
+        // psq_l with W = 0 loads both halves from consecutive words.
+        let lifted = lift_words(Variant::Ppc32Gekko, &[(0xe3e1_0010, "next")]);
+        assert_eq!(
+            lifted[0]
+                .effects
+                .iter()
+                .filter(|effect| matches!(
+                    effect,
+                    Effect::PowerFloat {
+                        op: PowerFloatOp::WidenSingle,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+    }
+
+    /// Schema 60 and the semantic rows before 85 keep their output: no
+    /// single-precision lifts, no f1 return, no FPR save hiding.
+    #[test]
+    fn earlier_schemas_and_profiles_keep_their_power_output() {
+        let block = Block {
+            start: 0x1000,
+            instructions: vec![record(0x1000, lfs(1, 3, 0), Variant::Ppc32, "next")],
+            successors: Vec::new(),
+        };
+        let lifted = lift_block(&block, Variant::Ppc32, 0x1000, 60);
+        assert!(
+            !lifted[0]
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::PowerFloat { .. }))
+        );
+        let graph = graph_of(
+            Variant::Ppc32,
+            "elf",
+            &[(0xfc21_102a, "next"), (stfs(1, 3, 0), "next"), BLR],
+        );
+        let context = crate::decompile::pipeline::Context::for_profile(
+            crate::decompile::profile::pe_i386_import_thunks(),
+        );
+        let text = crate::decompile::pipeline::run(&graph, &context)
+            .decompilation
+            .text();
+        assert!(
+            !text.contains("/*double*/") && !text.contains("__ppc_double_to_single"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2559,10 +2945,16 @@ mod tests {
             assert_eq!(insn.mnemonic, expected_mnemonic, "0x{word:08x}");
             let lifted = lift_words(Variant::Ppc32Gekko, &[(word, "next")]);
             assert_eq!(lifted[0].status, LiftStatus::Partial);
-            assert!(matches!(
-                lifted[0].effects.as_slice(),
-                [Effect::BoundedOpaque { .. }]
-            ));
+            if expected_mnemonic.starts_with("psq_") {
+                // Quantized loads and stores (GQR0, unscaled floats) are
+                // memory accesses under schema 61.
+                assert!(crate::ir::power_paired_memory_partial(&lifted[0]));
+            } else {
+                assert!(matches!(
+                    lifted[0].effects.as_slice(),
+                    [Effect::BoundedOpaque { .. }]
+                ));
+            }
         }
 
         // fctiwz / fres / frsqrte lift Partial and pass power_defined_domain_partial.

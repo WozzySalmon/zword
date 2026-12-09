@@ -2585,6 +2585,13 @@ fn value_op(
             Some(value) => Some(packed_shift_left(value, bits, *lane_bits, *amount)?),
             None => None,
         },
+        ValueOp::PowerSingle { widen } => one()?.map(|value| {
+            if *widen {
+                u128::from(crate::ir::power_widen_single(value as u32))
+            } else {
+                u128::from(crate::ir::power_narrow_single(value as u64))
+            }
+        }),
         ValueOp::Aarch64Aes { op } => aarch64_aes(*op, operands, bits)?,
         ValueOp::Aarch64Intrinsic { op } => aarch64_intrinsic(*op, operands)?,
         ValueOp::PackedBinary {

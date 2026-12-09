@@ -204,7 +204,9 @@ pub enum CandidateEvidence {
     /// A pointer-sized value stored at `slot` in a data segment of a PE
     /// image names this address, and no exception-directory range has the
     /// address in its interior. Typical of leaf functions and thunks that
-    /// are reached only through tables.
+    /// are reached only through tables. In a GameCube or Wii DOL, a
+    /// big-endian 32-bit word at `slot` names an address that starts a
+    /// function (see `scan_power_data_pointers`).
     DataPointer {
         slot: u64,
     },
@@ -535,6 +537,10 @@ pub(crate) struct DiscoveryPolicy {
     /// jumps through a relocated GOT slot as a named import stub, and keep
     /// alignment padding from starting a PE x86-64 function (sweep v125 on).
     pub stub_sections_and_padding: bool,
+    /// Scan 32-bit PowerPC code gaps for non-leaf prologues, and seed a DOL
+    /// image's functions from the big-endian words of its data sections
+    /// that point into its text sections (sweep v129 on).
+    pub power_seeds: bool,
 }
 
 impl DiscoveryPolicy {
@@ -545,6 +551,7 @@ impl DiscoveryPolicy {
         objc_tail_stubs: true,
         pe_hybrid_code_map: true,
         stub_sections_and_padding: true,
+        power_seeds: true,
     };
 }
 
@@ -813,6 +820,7 @@ fn discover_core(
         jump_references: BTreeMap::new(),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
+        power_frames: policy.power_seeds,
     };
     let entry = image
         .native_entry()
@@ -1192,6 +1200,14 @@ fn discover_core(
             state.traverse();
         }
     }
+    if limits.max_scan_bytes > 0
+        && policy.power_seeds
+        && image.info.format == crate::dol::FORMAT
+        && !overlaps
+    {
+        state.scan_power_data_pointers();
+        state.traverse();
+    }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
         if overlaps {
             state
@@ -1540,6 +1556,9 @@ struct Traversal<'a> {
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
     strict_padding: bool,
+    /// Scan 32-bit PowerPC gaps for prologues
+    /// ([`DiscoveryPolicy::power_seeds`]).
+    power_frames: bool,
 }
 
 impl Traversal<'_> {
@@ -2691,6 +2710,82 @@ impl Traversal<'_> {
         }
     }
 
+    /// Seed functions from code pointers stored in the data of a GameCube or
+    /// Wii DOL (sweep v129 on, [`DiscoveryPolicy::power_seeds`]): virtual
+    /// tables, callback tables and constructor lists hold big-endian 32-bit
+    /// addresses of functions. A DOL has no symbols or unwind ranges, and a
+    /// switch table also holds code addresses (its case labels, which often
+    /// follow a `blr`), so a word is taken only when it names an aligned
+    /// code address that no decoded instruction covers and that opens a
+    /// stack frame (`stwu r1,-N(r1)` or `mflr r0`) or follows zero padding.
+    /// A leaf function reached only through data is not seeded.
+    fn scan_power_data_pointers(&mut self) {
+        const MFLR_R0: u32 = 0x7c08_02a6;
+        let mut scanned = 0_usize;
+        for index in 0..self.image.info.segments.len() {
+            let segment = &self.image.info.segments[index];
+            if segment.executable || !segment.readable {
+                continue;
+            }
+            let (base, backed) = (segment.address, segment.file_size.min(segment.memory_size));
+            let mut delta = base.wrapping_neg() & 3;
+            while delta.checked_add(4).is_some_and(|end| end <= backed) {
+                if scanned >= self.limits.max_scan_bytes {
+                    self.warnings.insert("data pointer scan limit reached");
+                    return;
+                }
+                let wanted = (self.limits.max_scan_bytes - scanned).min(WINDOW_BYTES * 4);
+                let Ok(bytes) = self.image.read_data_chunk(index, delta, wanted.max(4)) else {
+                    self.warnings
+                        .insert("could not read data bytes for the pointer scan");
+                    break;
+                };
+                let usable = bytes.len() & !3;
+                if usable == 0 {
+                    break;
+                }
+                for (row, value) in bytes[..usable].chunks_exact(4).enumerate() {
+                    let target =
+                        u64::from(u32::from_be_bytes(value.try_into().expect("four bytes")));
+                    if target % 4 != 0
+                        || target < 4
+                        || !self.is_code_address(target)
+                        || self.decoded.is_start(target)
+                        || self.decoded.is_interior(target)
+                    {
+                        continue;
+                    }
+                    let Ok(words) = self.image.read_code(target - 4, 8) else {
+                        continue;
+                    };
+                    let previous = u32::from_be_bytes(words[..4].try_into().expect("four bytes"));
+                    let first = u32::from_be_bytes(words[4..].try_into().expect("four bytes"));
+                    // stwu r1,-N(r1) with a negative displacement.
+                    let frame = first >> 16 == 0x9421 && first & 0x8000 != 0;
+                    if !(frame || first == MFLR_R0 || previous == 0) {
+                        continue;
+                    }
+                    if self.candidates.len() == self.limits.max_candidates
+                        && !self.candidates.contains_key(&target)
+                    {
+                        self.warnings.insert("candidate limit reached");
+                        return;
+                    }
+                    let Some(slot) = base.checked_add(delta + (row * 4) as u64) else {
+                        continue;
+                    };
+                    self.candidate(
+                        target,
+                        CandidateConfidence::Inferred,
+                        CandidateEvidence::DataPointer { slot },
+                    );
+                }
+                delta += usable as u64;
+                scanned += usable;
+            }
+        }
+    }
+
     /// Whether the decoded x86-64 instruction that ends at `end` is a return,
     /// a direct unconditional jump, or a jump through a RIP-relative memory
     /// slot (a thunk or tail call through a constant pointer): the last
@@ -2763,10 +2858,10 @@ impl Traversal<'_> {
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
             InstructionSet::X86 | InstructionSet::X86_32 => 3,
-            InstructionSet::Aarch64
-            | InstructionSet::Power(
+            InstructionSet::Aarch64 => 15,
+            InstructionSet::Power(
                 crate::power::Variant::Ppc32 | crate::power::Variant::Ppc32Gekko,
-            ) => 15,
+            ) if self.power_frames => 15,
             InstructionSet::R5900 => 23,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI

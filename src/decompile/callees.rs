@@ -506,6 +506,7 @@ pub struct CalleeNames {
     /// the use-types layer reads it.
     constant_data: ConstantData,
     mips_gp: Option<u64>,
+    power_small_data: (Option<u64>, Option<u64>),
 }
 
 /// Bytes of constant data kept per image.
@@ -1771,6 +1772,10 @@ impl CalleeSource for CalleeNames {
 
     fn mips_gp(&self) -> Option<u64> {
         self.mips_gp
+    }
+
+    fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+        self.power_small_data
     }
 
     fn address_name(&self, address: u64) -> Option<super::names::AddressName> {
@@ -3923,6 +3928,7 @@ impl Builder {
             import_pointers: HashMap::new(),
             constant_data: ConstantData::default(),
             mips_gp: image.mips_gp(),
+            power_small_data: image.power_small_data_bases(),
         }
     }
 }
