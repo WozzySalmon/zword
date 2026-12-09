@@ -197,6 +197,12 @@ const R5900_FRAME_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-swe
 const R5900_CONDITIONAL_MOVE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v79");
 const R5900_FLOAT_MEMORY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v80");
 const R5900_QUADWORD_MEMORY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v81");
+/// From v130: new sweeps of little-endian ELF32 R5900 executables, after
+/// tail calls, EABI float arguments and returns, dead-unknown pruning and
+/// the extra R5900 discovery seeds changed their candidates and
+/// pseudocode. The graph, schema and semantic row are those of v81; v81
+/// sweeps keep their plans, keys and pseudocode.
+const R5900_TAIL_CALL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v130");
 const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v82");
 const MACHO_ARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v83");
 const AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
@@ -363,6 +369,13 @@ const POWER_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v10
 /// bases and switch tables). v104 sweeps keep their plans, keys and
 /// pseudocode.
 const POWER_FLOAT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v129");
+/// From v131: new sweeps of PowerPC ELF images and GameCube/Wii DOL
+/// executables, after byte-swapped switch tables, `r0` selectors, leaf
+/// functions seeded from data after a `blr`, and console float parameters
+/// changed their candidates and pseudocode. The graph, schema and semantic
+/// row are those of v129; v129 sweeps keep their plans, keys and
+/// pseudocode.
+const POWER_SWITCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v131");
 /// MIPS32/MIPS64 ELF images (`mips32`, `mips32le`, `mipsn32`, `mipsn32le`,
 /// `mips64`, `mips64le`; not the PlayStation MIPS-I or R5900 profiles),
 /// whose sweeps under earlier profiles were sealed `unsupported`
@@ -428,11 +441,13 @@ fn is_sealed_profile(name: &str) -> bool {
             | R5900_CONDITIONAL_MOVE_SWEEP_PROFILE
             | R5900_FLOAT_MEMORY_SWEEP_PROFILE
             | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
+            | R5900_TAIL_CALL_SWEEP_PROFILE
             | ORBIS_SWEEP_PROFILE
             | CELL_SWEEP_PROFILE
             | RISCV_SWEEP_PROFILE
             | POWER_SWEEP_PROFILE
             | POWER_FLOAT_SWEEP_PROFILE
+            | POWER_SWITCH_SWEEP_PROFILE
             | MIPS_SWEEP_PROFILE
             | SPARC_SWEEP_PROFILE
             | AVR_SWEEP_PROFILE
@@ -704,11 +719,13 @@ impl Manifest {
                     | R5900_CONDITIONAL_MOVE_SWEEP_PROFILE
                     | R5900_FLOAT_MEMORY_SWEEP_PROFILE
                     | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
+                    | R5900_TAIL_CALL_SWEEP_PROFILE
                     | ORBIS_SWEEP_PROFILE
                     | CELL_SWEEP_PROFILE
                     | RISCV_SWEEP_PROFILE
                     | POWER_SWEEP_PROFILE
                     | POWER_FLOAT_SWEEP_PROFILE
+                    | POWER_SWITCH_SWEEP_PROFILE
                     | MIPS_SWEEP_PROFILE
                     | SPARC_SWEEP_PROFILE
                     | AVR_SWEEP_PROFILE
@@ -1447,7 +1464,9 @@ fn profile(name: &str) -> ProfileKey {
         SPU_SWEEP_PROFILE => crate::ir::SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
         R5900_CONDITIONAL_MOVE_SWEEP_PROFILE => crate::ir::R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
         R5900_FLOAT_MEMORY_SWEEP_PROFILE => crate::ir::R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
-        R5900_QUADWORD_MEMORY_SWEEP_PROFILE => crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        R5900_QUADWORD_MEMORY_SWEEP_PROFILE | R5900_TAIL_CALL_SWEEP_PROFILE => {
+            crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+        }
         MACHO_ARC_SWEEP_PROFILE => crate::ir::AARCH64_DIT_IR_SCHEMA_VERSION,
         AARCH64_AES_SWEEP_PROFILE
         | MACHO_AARCH64_AES_SWEEP_PROFILE
@@ -1473,7 +1492,9 @@ fn profile(name: &str) -> ProfileKey {
         | AVR_SWEEP_PROFILE
         | XTENSA_SWEEP_PROFILE
         | LEGACY_V71_SWEEP_PROFILE => crate::ir::NATIVE_IR_SCHEMA_VERSION,
-        POWER_FLOAT_SWEEP_PROFILE => crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION,
+        POWER_FLOAT_SWEEP_PROFILE | POWER_SWITCH_SWEEP_PROFILE => {
+            crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+        }
         LEGACY_V69_SWEEP_PROFILE
         | LEGACY_V68_SWEEP_PROFILE
         | LEGACY_V67_SWEEP_PROFILE
@@ -1584,7 +1605,9 @@ fn profile(name: &str) -> ProfileKey {
         SPU_SWEEP_PROFILE => semantic_profiles::spu_local_store(),
         R5900_CONDITIONAL_MOVE_SWEEP_PROFILE => semantic_profiles::r5900_conditional_move(),
         R5900_FLOAT_MEMORY_SWEEP_PROFILE => semantic_profiles::r5900_float_memory(),
-        R5900_QUADWORD_MEMORY_SWEEP_PROFILE => semantic_profiles::r5900_quadword_memory(),
+        R5900_QUADWORD_MEMORY_SWEEP_PROFILE | R5900_TAIL_CALL_SWEEP_PROFILE => {
+            semantic_profiles::r5900_quadword_memory()
+        }
         MACHO_ARC_SWEEP_PROFILE => semantic_profiles::macho_arc(),
         AARCH64_AES_SWEEP_PROFILE
         | MACHO_AARCH64_AES_SWEEP_PROFILE
@@ -1611,7 +1634,7 @@ fn profile(name: &str) -> ProfileKey {
         | AVR_SWEEP_PROFILE
         | XTENSA_SWEEP_PROFILE
         | LEGACY_V71_SWEEP_PROFILE => semantic_profiles::pre_ppu_condition(),
-        POWER_FLOAT_SWEEP_PROFILE => {
+        POWER_FLOAT_SWEEP_PROFILE | POWER_SWITCH_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::power_float())
         }
         LEGACY_V69_SWEEP_PROFILE | LEGACY_V68_SWEEP_PROFILE => {
@@ -2139,6 +2162,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PPU_SWEEP_PROFILE),
         profile(CELL_SWEEP_PROFILE),
         profile(RISCV_SWEEP_PROFILE),
+        profile(POWER_SWITCH_SWEEP_PROFILE),
         profile(POWER_FLOAT_SWEEP_PROFILE),
         profile(POWER_SWEEP_PROFILE),
         profile(MIPS_SWEEP_PROFILE),
@@ -2147,6 +2171,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(XTENSA_SWEEP_PROFILE),
         profile(ORBIS_SWEEP_PROFILE),
         profile(XBE_SWEEP_PROFILE),
+        profile(R5900_TAIL_CALL_SWEEP_PROFILE),
         profile(R5900_QUADWORD_MEMORY_SWEEP_PROFILE),
         profile(R5900_FLOAT_MEMORY_SWEEP_PROFILE),
         profile(R5900_CONDITIONAL_MOVE_SWEEP_PROFILE),
@@ -2410,13 +2435,13 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (profile, false);
         }
         if crate::mips::is_r5900_elf_header(&header) {
-            return (R5900_QUADWORD_MEMORY_SWEEP_PROFILE, false);
+            return (R5900_TAIL_CALL_SWEEP_PROFILE, false);
         }
         if header[5] == 1 && header[18..20] == crate::riscv::EM_RISCV.to_le_bytes() {
             return (RISCV_SWEEP_PROFILE, false);
         }
         if crate::power::Variant::for_elf_header(&header).is_some() {
-            return (POWER_FLOAT_SWEEP_PROFILE, false);
+            return (POWER_SWITCH_SWEEP_PROFILE, false);
         }
         if crate::mips64::Variant::for_elf_file(path).is_some() {
             return (MIPS_SWEEP_PROFILE, false);
@@ -2460,7 +2485,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             && file.read_exact(&mut dol_header).is_ok()
             && crate::dol::probe(&dol_header, meta.len()).is_some()
         {
-            return (POWER_FLOAT_SWEEP_PROFILE, false);
+            return (POWER_SWITCH_SWEEP_PROFILE, false);
         }
     }
     (SWEEP_PROFILE, thin_intel_executable)
@@ -2595,13 +2620,17 @@ fn prepare_sweep_plan<'a, T>(
                             | THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
                             | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
                     ),
-                    power_seeds: profile.name == POWER_FLOAT_SWEEP_PROFILE,
+                    power_seeds: matches!(
+                        profile.name.as_str(),
+                        POWER_FLOAT_SWEEP_PROFILE | POWER_SWITCH_SWEEP_PROFILE
+                    ),
                     r5900_frames: matches!(
                         profile.name.as_str(),
                         R5900_FRAME_SWEEP_PROFILE
                             | R5900_CONDITIONAL_MOVE_SWEEP_PROFILE
                             | R5900_FLOAT_MEMORY_SWEEP_PROFILE
                             | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
+                            | R5900_TAIL_CALL_SWEEP_PROFILE
                     ),
                 },
             ),
@@ -3597,11 +3626,13 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(R5900_CONDITIONAL_MOVE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(R5900_FLOAT_MEMORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(R5900_QUADWORD_MEMORY_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(R5900_TAIL_CALL_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ORBIS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(CELL_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(RISCV_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(POWER_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(POWER_FLOAT_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(POWER_SWITCH_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(MIPS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(SPARC_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(AVR_SWEEP_PROFILE))
@@ -3731,9 +3762,11 @@ impl SweepRunner {
                 | R5900_CONDITIONAL_MOVE_SWEEP_PROFILE
                 | R5900_FLOAT_MEMORY_SWEEP_PROFILE
                 | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
+                | R5900_TAIL_CALL_SWEEP_PROFILE
                 | CELL_SWEEP_PROFILE
                 | RISCV_SWEEP_PROFILE
                 | POWER_FLOAT_SWEEP_PROFILE
+                | POWER_SWITCH_SWEEP_PROFILE
                 | MIPS_SWEEP_PROFILE
                 | SPARC_SWEEP_PROFILE
                 | AVR_SWEEP_PROFILE
@@ -7565,9 +7598,9 @@ mod tests {
         let picked = snapshot_sweep_profile(&path);
         let image = crate::image::Image::open(&path);
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, (POWER_FLOAT_SWEEP_PROFILE, false));
-        assert!(POWER_FLOAT_SWEEP_PROFILE.ends_with("+image-sweep-v129"));
-        let v129 = profile(POWER_FLOAT_SWEEP_PROFILE);
+        assert_eq!(picked, (POWER_SWITCH_SWEEP_PROFILE, false));
+        assert!(POWER_SWITCH_SWEEP_PROFILE.ends_with("+image-sweep-v131"));
+        let v129 = profile(POWER_SWITCH_SWEEP_PROFILE);
         assert_eq!(
             v129.ir_schema_version,
             crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
@@ -7818,6 +7851,53 @@ mod tests {
                 && float_text.contains("/*double*/"),
             "expected ppc_f1/ppc_f2 params and float call arg:\n{float_text}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v130_and_v131_are_v81_and_v129_under_new_names() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "zword-sweep-v130-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root)?;
+        let path = root.join("r5900.elf");
+        let mut bytes = vec![0_u8; 0x200];
+        bytes[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        bytes[16..20].copy_from_slice(&[2, 0, 8, 0]);
+        // ISA III, machine 5900, EABI64.
+        bytes[36..40].copy_from_slice(&0x2092_4000_u32.to_le_bytes());
+        fs::write(&path, &bytes)?;
+        let picked = snapshot_sweep_profile(&path);
+        let _ = fs::remove_dir_all(&root);
+        // New R5900 plans select v130. Tail calls, float arguments and
+        // discovery changed the candidates and pseudocode of v81's analysis,
+        // so the new plans need their own sweep ids; v81 keeps its key.
+        assert_eq!(picked, (R5900_TAIL_CALL_SWEEP_PROFILE, false));
+        for (new, old, version) in [
+            (
+                R5900_TAIL_CALL_SWEEP_PROFILE,
+                R5900_QUADWORD_MEMORY_SWEEP_PROFILE,
+                "+image-sweep-v130",
+            ),
+            (
+                POWER_SWITCH_SWEEP_PROFILE,
+                POWER_FLOAT_SWEEP_PROFILE,
+                "+image-sweep-v131",
+            ),
+        ] {
+            assert!(new.ends_with(version));
+            assert!(is_sealed_profile(new) && is_sealed_profile(old));
+            let new_key = profile(new);
+            let mut renamed = profile(old);
+            renamed.name = new_key.name.clone();
+            assert_eq!(new_key, renamed);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &new_key)?,
+                profile_id_for(DiscoveryLimits::default(), &profile(old))?
+            );
+        }
         Ok(())
     }
 
