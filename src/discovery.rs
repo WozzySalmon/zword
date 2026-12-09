@@ -1207,10 +1207,14 @@ fn discover_core(
     {
         state.scan_power_data_pointers();
         state.traverse();
+        state.scan_built_code_addresses();
+        state.traverse();
     }
     if limits.max_scan_bytes > 0 && policy.r5900_frames && isa == InstructionSet::R5900 && !overlaps
     {
         state.scan_r5900_data_pointers();
+        state.traverse();
+        state.scan_built_code_addresses();
         state.traverse();
     }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
@@ -2734,13 +2738,9 @@ impl Traversal<'_> {
     /// addresses of functions. A DOL has no symbols or unwind ranges, and a
     /// switch table also holds code addresses (its case labels, which often
     /// follow a `blr`), so a word is taken only when it names an aligned
-    /// code address that no decoded instruction covers and that opens a
-    /// stack frame (`stwu r1,-N(r1)` or `mflr r0`) or follows zero padding.
-    /// A leaf function reached only through data is not seeded.
+    /// code address that no decoded instruction covers and that opens like a
+    /// function ([`Self::looks_like_power_function_start`]).
     fn scan_power_data_pointers(&mut self) {
-        const MFLR_R0: u32 = 0x7c08_02a6;
-        const BLR: u32 = 0x4e80_0020;
-        const BCTR: u32 = 0x4e80_0420;
         let mut scanned = 0_usize;
         for index in 0..self.image.info.segments.len() {
             let segment = &self.image.info.segments[index];
@@ -2775,40 +2775,7 @@ impl Traversal<'_> {
                     {
                         continue;
                     }
-                    let Ok(words) = self.image.read_code(target - 4, 8) else {
-                        continue;
-                    };
-                    let previous = u32::from_be_bytes(words[..4].try_into().expect("four bytes"));
-                    let first = u32::from_be_bytes(words[4..].try_into().expect("four bytes"));
-                    // stwu r1,-N(r1) with a negative displacement.
-                    let frame = first >> 16 == 0x9421 && first & 0x8000 != 0;
-                    // Leaf vtable methods on GameCube/Wii typically follow `blr`
-                    // directly; accept `previous == BLR` unless a `bctr` sits
-                    // right before `target` with no frame prologue in between
-                    // (which marks a switch-table case block).
-                    let after_blr_not_switch = previous == BLR && {
-                        let back = target.min(64);
-                        let start = target - back;
-                        self.image
-                            .read_code(start, back as usize)
-                            .ok()
-                            .is_none_or(|window| {
-                                let mut saw_bctr = false;
-                                for chunk in window.chunks_exact(4).rev() {
-                                    let w =
-                                        u32::from_be_bytes(chunk.try_into().expect("four bytes"));
-                                    if w == BCTR {
-                                        saw_bctr = true;
-                                        break;
-                                    }
-                                    if (w >> 16 == 0x9421 && w & 0x8000 != 0) || w == MFLR_R0 {
-                                        break;
-                                    }
-                                }
-                                !saw_bctr
-                            })
-                    };
-                    if !(frame || first == MFLR_R0 || previous == 0 || after_blr_not_switch) {
+                    if !self.looks_like_power_function_start(target) {
                         continue;
                     }
                     if self.candidates.len() == self.limits.max_candidates
@@ -2829,6 +2796,180 @@ impl Traversal<'_> {
                 delta += usable as u64;
                 scanned += usable;
             }
+        }
+    }
+
+    /// Whether a DOL code address opens a function the way
+    /// [`Self::scan_power_data_pointers`] requires: a stack frame
+    /// (`stwu r1,-N(r1)` or `mflr r0`), zero padding before it, or a `blr`
+    /// before it that does not end a switch dispatch.
+    fn looks_like_power_function_start(&self, target: u64) -> bool {
+        const MFLR_R0: u32 = 0x7c08_02a6;
+        const BLR: u32 = 0x4e80_0020;
+        const BCTR: u32 = 0x4e80_0420;
+        let Some(before) = target.checked_sub(4) else {
+            return false;
+        };
+        let Ok(words) = self.image.read_code(before, 8) else {
+            return false;
+        };
+        let previous = u32::from_be_bytes(words[..4].try_into().expect("four bytes"));
+        let first = u32::from_be_bytes(words[4..].try_into().expect("four bytes"));
+        // stwu r1,-N(r1) with a negative displacement.
+        let frame = first >> 16 == 0x9421 && first & 0x8000 != 0;
+        // Leaf vtable methods on GameCube/Wii typically follow `blr`
+        // directly; accept `previous == BLR` unless a `bctr` sits
+        // right before `target` with no frame prologue in between
+        // (which marks a switch-table case block).
+        let after_blr_not_switch = previous == BLR && {
+            let back = target.min(64);
+            let start = target - back;
+            self.image
+                .read_code(start, back as usize)
+                .ok()
+                .is_none_or(|window| {
+                    let mut saw_bctr = false;
+                    for chunk in window.chunks_exact(4).rev() {
+                        let w = u32::from_be_bytes(chunk.try_into().expect("four bytes"));
+                        if w == BCTR {
+                            saw_bctr = true;
+                            break;
+                        }
+                        if (w >> 16 == 0x9421 && w & 0x8000 != 0) || w == MFLR_R0 {
+                            break;
+                        }
+                    }
+                    !saw_bctr
+                })
+        };
+        frame || first == MFLR_R0 || previous == 0 || after_blr_not_switch
+    }
+
+    /// Seed functions from the code addresses that code builds in a register
+    /// with a high-half load and a low-half add or or (`lui`+`addiu`/`ori` on
+    /// R5900, `lis`+`addi`/`ori` on a GameCube or Wii DOL): callbacks,
+    /// state handlers and methods whose address is passed or stored rather
+    /// than called. The pair must use the same register within 16
+    /// instructions, and the address must be aligned code that no decoded
+    /// instruction covers and that opens like a function
+    /// ([`Self::looks_like_r5900_function_start`],
+    /// [`Self::looks_like_power_function_start`]). Inferred.
+    fn scan_built_code_addresses(&mut self) {
+        const WINDOW: u64 = 16;
+        let r5900 = self.isa == InstructionSet::R5900;
+        let ranges: Vec<std::ops::Range<u64>> = match &self.code_ranges {
+            Some(ranges) => ranges.iter().map(|range| range.start..range.end).collect(),
+            None => self
+                .image
+                .info
+                .segments
+                .iter()
+                .filter(|segment| segment.executable && segment.readable)
+                .map(|segment| {
+                    segment.address
+                        ..segment
+                            .address
+                            .saturating_add(segment.file_size.min(segment.memory_size))
+                })
+                .collect(),
+        };
+        let mut found: Vec<(u64, u64)> = Vec::new();
+        let mut scanned = 0_usize;
+        for range in ranges {
+            // The high half each register last received, and where.
+            let mut high: [Option<(u64, u64)>; 32] = [None; 32];
+            let mut cursor = (range.start + 3) & !3;
+            while cursor < range.end {
+                if scanned >= self.limits.max_scan_bytes {
+                    self.warnings.insert("code address scan limit reached");
+                    break;
+                }
+                let wanted = ((range.end - cursor) as usize)
+                    .min(WINDOW_BYTES)
+                    .min(self.limits.max_scan_bytes - scanned);
+                let Ok(bytes) = self.image.read_code(cursor, wanted.max(4)) else {
+                    break;
+                };
+                let usable = bytes.len() & !3;
+                if usable == 0 {
+                    break;
+                }
+                for (row, chunk) in bytes[..usable].chunks_exact(4).enumerate() {
+                    let pc = cursor + (row * 4) as u64;
+                    let raw: [u8; 4] = chunk.try_into().expect("four bytes");
+                    let word = if r5900 {
+                        u32::from_le_bytes(raw)
+                    } else {
+                        u32::from_be_bytes(raw)
+                    };
+                    let opcode = word >> 26;
+                    let (a, b) = ((word >> 21) & 31, (word >> 16) & 31);
+                    let immediate = word & 0xffff;
+                    let signed = i64::from(immediate as u16 as i16);
+                    // (destination, high half) of `lui rt` / `lis rD`.
+                    let load_high = match (r5900, opcode) {
+                        (true, 15) if a == 0 => Some((b, u64::from(immediate) << 16)),
+                        (false, 15) if b == 0 => Some((a, u64::from(immediate) << 16)),
+                        _ => None,
+                    };
+                    if let Some((register, value)) = load_high {
+                        high[register as usize] = Some((value, pc));
+                        continue;
+                    }
+                    // (source, combined) of `addiu`/`ori` or `addi`/`ori`.
+                    let combine = |source: u32| {
+                        high[source as usize]
+                            .filter(|&(_, at)| pc.saturating_sub(at) <= WINDOW * 4)
+                            .map(|(value, _)| value)
+                    };
+                    let address = match (r5900, opcode) {
+                        (true, 9) => combine(a).map(|value| value.wrapping_add_signed(signed)),
+                        (true, 13) => combine(a).map(|value| value | u64::from(immediate)),
+                        (false, 14) if b != 0 => {
+                            combine(b).map(|value| value.wrapping_add_signed(signed))
+                        }
+                        (false, 24) => combine(a).map(|value| value | u64::from(immediate)),
+                        _ => None,
+                    };
+                    if let Some(target) = address.map(|value| value & 0xffff_ffff) {
+                        found.push((target, pc));
+                    }
+                    // Any other R5900 write of a register ends its high half,
+                    // so a later add to the register is not paired with it.
+                    if r5900 && let Some(written) = r5900_written_register(word) {
+                        high[written as usize] = None;
+                    }
+                }
+                cursor += usable as u64;
+                scanned += usable;
+            }
+        }
+        for (target, source) in found {
+            if target % 4 != 0
+                || !self.is_code_address(target)
+                || self.candidates.contains_key(&target)
+                || self.decoded.is_start(target)
+                || self.decoded.is_interior(target)
+            {
+                continue;
+            }
+            let opens = if r5900 {
+                self.looks_like_r5900_function_start(target)
+            } else {
+                self.looks_like_power_function_start(target)
+            };
+            if !opens {
+                continue;
+            }
+            if self.candidates.len() == self.limits.max_candidates {
+                self.warnings.insert("candidate limit reached");
+                return;
+            }
+            self.candidate(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::CodeReference { source },
+            );
         }
     }
 
@@ -2954,8 +3095,16 @@ impl Traversal<'_> {
                     let wanted = (self.limits.max_scan_bytes - scanned)
                         .min(WINDOW_BYTES)
                         .min(remaining_span);
+                    // A span of an executable segment lies outside the
+                    // verified code ranges, which `read_code` refuses: it is
+                    // read as plain file-backed bytes.
                     let bytes = if executable {
-                        self.image.read_code(cursor, wanted.max(4))
+                        self.image
+                            .read_mapped_prefix(
+                                cursor,
+                                wanted.clamp(4, crate::image::MAX_MAPPED_BYTE_READ),
+                            )
+                            .map(|mapped| mapped.bytes)
                     } else {
                         self.image
                             .read_data_chunk(index, cursor - base, wanted.max(4))
@@ -3173,6 +3322,27 @@ impl Traversal<'_> {
                                 CandidateConfidence::Speculative,
                                 CandidateEvidence::ProloguePattern,
                             );
+                        }
+                        // A `jal` in code no traversal reached (a switch case
+                        // behind `jr $rX`, say) names a function when its
+                        // target opens like one.
+                        if self.isa.is_aligned(address)
+                            && let Some(word) = suffix.get(..4)
+                            && let Some(target) = r5900_jal_target(address, word)
+                            && !self.candidates.contains_key(&target)
+                            && !self.decoded.is_start(target)
+                            && !self.decoded.is_interior(target)
+                            && self.looks_like_r5900_function_start(target)
+                        {
+                            if self.candidates.len() == self.limits.max_candidates {
+                                self.warnings.insert("candidate limit reached");
+                            } else {
+                                self.candidate(
+                                    target,
+                                    CandidateConfidence::Speculative,
+                                    CandidateEvidence::DirectCall { source: address },
+                                );
+                            }
                         }
                         continue;
                     }
@@ -3701,6 +3871,28 @@ impl CodeChunks {
 #[path = "discovery/padding_tests.rs"]
 mod padding_tests;
 
+/// The target of an R5900 `jal` at `address`, from its four little-endian
+/// instruction bytes.
+fn r5900_jal_target(address: u64, word: &[u8]) -> Option<u64> {
+    let word = u32::from_le_bytes(word.try_into().ok()?);
+    (word >> 26 == 3).then(|| {
+        (address.wrapping_add(4) & 0xffff_ffff_f000_0000) | u64::from((word & 0x03ff_ffff) << 2)
+    })
+}
+
+/// The general register an R5900 instruction writes, as far as a scan for
+/// built addresses needs it: `rd` of SPECIAL and MMI operations, `rt` of
+/// immediate arithmetic and of loads, and `$ra` of `jal`.
+fn r5900_written_register(word: u32) -> Option<u32> {
+    let rt = (word >> 16) & 31;
+    match word >> 26 {
+        0 | 28 => Some((word >> 11) & 31),
+        3 => Some(31),
+        8..=15 | 24..=27 | 30 | 32..=39 | 55 => Some(rt),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -4036,6 +4228,164 @@ mod tests {
         let image = Image::open(&path).unwrap();
         fs::remove_file(path).unwrap();
         image
+    }
+
+    /// An R5900 ELF whose one readable, writable and executable LOAD maps
+    /// `.text` (0x100100) and `.data` (0x100200), as PS2 linkers often do.
+    fn r5900_rwx_image(text: &[(u64, u32)], data: &[(u64, u32)]) -> Image {
+        let mut elf = vec![0_u8; 0x400];
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        put16(&mut elf, 16, 2); // ET_EXEC
+        put16(&mut elf, 18, 8); // EM_MIPS
+        put32(&mut elf, 20, 1);
+        put32(&mut elf, 24, 0x0010_0100); // e_entry
+        put32(&mut elf, 28, 52); // e_phoff
+        put32(&mut elf, 32, 0x340); // e_shoff
+        put32(&mut elf, 36, 0x2092_4000); // ISA III, 5900, EABI64
+        put16(&mut elf, 40, 52);
+        put16(&mut elf, 42, 32);
+        put16(&mut elf, 44, 1);
+        put16(&mut elf, 46, 40);
+        put16(&mut elf, 48, 4);
+        put16(&mut elf, 50, 3);
+        // PT_LOAD: file 0x100, 0x100100, 0x200 bytes, PF_R | PF_W | PF_X.
+        for (at, value) in [(52, 1), (56, 0x100), (60, 0x0010_0100), (64, 0x0010_0100)] {
+            put32(&mut elf, at, value);
+        }
+        for (at, value) in [(68, 0x200), (72, 0x200), (76, 7), (80, 0x10)] {
+            put32(&mut elf, at, value);
+        }
+        // .shstrtab at file 0x300.
+        let names = b"\0.text\0.data\0.shstrtab\0";
+        elf[0x300..0x300 + names.len()].copy_from_slice(names);
+        // Section headers: null, .text, .data, .shstrtab.
+        let sections: [[u32; 10]; 3] = [
+            [1, 1, 6, 0x0010_0100, 0x100, 0x100, 0, 0, 4, 0],
+            [7, 1, 3, 0x0010_0200, 0x200, 0x100, 0, 0, 4, 0],
+            [13, 3, 0, 0, 0x300, names.len() as u32, 0, 0, 1, 0],
+        ];
+        for (row, fields) in sections.iter().enumerate() {
+            for (column, value) in fields.iter().enumerate() {
+                put32(&mut elf, 0x340 + 40 * (row + 1) + 4 * column, *value);
+            }
+        }
+        for &(address, word) in text.iter().chain(data) {
+            put32(&mut elf, 0x100 + (address - 0x0010_0100) as usize, word);
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "zword-discovery-r5900-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, elf).unwrap();
+        let image = Image::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        image
+    }
+
+    #[test]
+    fn dol_seeds_a_leaf_whose_address_code_builds() {
+        let mut file = vec![0_u8; 0x300];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        // Text 0: file 0x100, 0x80003100, 0x100 bytes; data 0: file 0x200,
+        // 0x80004000, 0x100 bytes; the entry.
+        for (offset, word) in [
+            (0x00, 0x100),
+            (0x48, 0x8000_3100),
+            (0x90, 0x100),
+            (0x1c, 0x200),
+            (0x64, 0x8000_4000),
+            (0xac, 0x100),
+            (0xe0, 0x8000_3100),
+        ] {
+            put(&mut file, offset, word);
+        }
+        // lis r3, 0x8000; addi r3, r3, 0x3110; blr; padding; 0x80003110: blr.
+        for (index, word) in [0x3c60_8000, 0x3863_3110, 0x4e80_0020, 0, 0x4e80_0020]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut file, 0x100 + 4 * index, word);
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "zword-discovery-dol-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, file).unwrap();
+        let image = Image::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let discovery = discover(&image, DiscoveryLimits::default());
+        let evidence = discovery
+            .candidates
+            .iter()
+            .find(|candidate| candidate.address == 0x8000_3110)
+            .map(|candidate| candidate.evidence.clone());
+        assert_eq!(
+            evidence,
+            Some(vec![CandidateEvidence::CodeReference {
+                source: 0x8000_3104
+            }])
+        );
+    }
+
+    #[test]
+    fn r5900_seeds_data_pointers_unreached_calls_and_built_addresses() {
+        const JR_RA: u32 = 0x03e0_0008;
+        let image = r5900_rwx_image(
+            &[
+                // The entry: a leaf.
+                (0x0010_0100, JR_RA),
+                // A leaf only a .data word names.
+                (0x0010_0110, JR_RA),
+                // Code nothing reaches calls 0x100130.
+                (0x0010_0120, 0x0c04_004c), // jal 0x100130
+                (0x0010_0128, JR_RA),
+                // The called leaf.
+                (0x0010_0130, JR_RA),
+                // A leaf whose address code builds.
+                (0x0010_0140, JR_RA),
+                (0x0010_0150, 0x3c06_0010), // lui $a2, 0x10
+                (0x0010_0154, 0x24c6_0140), // addiu $a2, $a2, 0x140
+                (0x0010_0158, JR_RA),
+            ],
+            &[(0x0010_0200, 0x0010_0110)],
+        );
+        assert_eq!(
+            image.r5900_code_ranges(),
+            Some(&[0x0010_0100..0x0010_0200][..])
+        );
+        let discovery = discover(&image, DiscoveryLimits::default());
+        let evidence = |address: u64| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.address == address)
+                .map(|candidate| candidate.evidence.clone())
+        };
+        // The .data word is read although its LOAD is executable.
+        assert_eq!(
+            evidence(0x0010_0110),
+            Some(vec![CandidateEvidence::DataPointer { slot: 0x0010_0200 }])
+        );
+        assert_eq!(
+            evidence(0x0010_0130),
+            Some(vec![CandidateEvidence::DirectCall {
+                source: 0x0010_0120
+            }])
+        );
+        assert_eq!(
+            evidence(0x0010_0140),
+            Some(vec![CandidateEvidence::CodeReference {
+                source: 0x0010_0154
+            }])
+        );
     }
 
     #[test]
