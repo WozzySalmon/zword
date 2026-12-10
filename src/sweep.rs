@@ -209,6 +209,12 @@ const R5900_TAIL_CALL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image
 /// candidates. The graph, schema and semantic row are those of v130; v130
 /// sweeps keep their plans, keys and pseudocode.
 const R5900_DISCOVERY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v132");
+/// From v134: new sweeps of little-endian ELF32 R5900 executables, after
+/// their stack slots print as named locals (`local_30`) and the addresses
+/// only hidden register saves read print nothing, which changed their
+/// pseudocode. The graph, schema and semantic row are those of v132; v132
+/// sweeps keep their plans, keys and pseudocode.
+const R5900_FRAME_LOCALS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v134");
 const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v82");
 const MACHO_ARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v83");
 const AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
@@ -456,6 +462,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
             | R5900_TAIL_CALL_SWEEP_PROFILE
             | R5900_DISCOVERY_SWEEP_PROFILE
+            | R5900_FRAME_LOCALS_SWEEP_PROFILE
             | ORBIS_SWEEP_PROFILE
             | CELL_SWEEP_PROFILE
             | RISCV_SWEEP_PROFILE
@@ -736,6 +743,7 @@ impl Manifest {
                     | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
                     | R5900_TAIL_CALL_SWEEP_PROFILE
                     | R5900_DISCOVERY_SWEEP_PROFILE
+                    | R5900_FRAME_LOCALS_SWEEP_PROFILE
                     | ORBIS_SWEEP_PROFILE
                     | CELL_SWEEP_PROFILE
                     | RISCV_SWEEP_PROFILE
@@ -1483,7 +1491,8 @@ fn profile(name: &str) -> ProfileKey {
         R5900_FLOAT_MEMORY_SWEEP_PROFILE => crate::ir::R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
         R5900_QUADWORD_MEMORY_SWEEP_PROFILE
         | R5900_TAIL_CALL_SWEEP_PROFILE
-        | R5900_DISCOVERY_SWEEP_PROFILE => crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+        | R5900_DISCOVERY_SWEEP_PROFILE
+        | R5900_FRAME_LOCALS_SWEEP_PROFILE => crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
         MACHO_ARC_SWEEP_PROFILE => crate::ir::AARCH64_DIT_IR_SCHEMA_VERSION,
         AARCH64_AES_SWEEP_PROFILE
         | MACHO_AARCH64_AES_SWEEP_PROFILE
@@ -1624,7 +1633,8 @@ fn profile(name: &str) -> ProfileKey {
         R5900_FLOAT_MEMORY_SWEEP_PROFILE => semantic_profiles::r5900_float_memory(),
         R5900_QUADWORD_MEMORY_SWEEP_PROFILE
         | R5900_TAIL_CALL_SWEEP_PROFILE
-        | R5900_DISCOVERY_SWEEP_PROFILE => semantic_profiles::r5900_quadword_memory(),
+        | R5900_DISCOVERY_SWEEP_PROFILE
+        | R5900_FRAME_LOCALS_SWEEP_PROFILE => semantic_profiles::r5900_quadword_memory(),
         MACHO_ARC_SWEEP_PROFILE => semantic_profiles::macho_arc(),
         AARCH64_AES_SWEEP_PROFILE
         | MACHO_AARCH64_AES_SWEEP_PROFILE
@@ -2189,6 +2199,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(XTENSA_SWEEP_PROFILE),
         profile(ORBIS_SWEEP_PROFILE),
         profile(XBE_SWEEP_PROFILE),
+        profile(R5900_FRAME_LOCALS_SWEEP_PROFILE),
         profile(R5900_DISCOVERY_SWEEP_PROFILE),
         profile(R5900_TAIL_CALL_SWEEP_PROFILE),
         profile(R5900_QUADWORD_MEMORY_SWEEP_PROFILE),
@@ -2454,7 +2465,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (profile, false);
         }
         if crate::mips::is_r5900_elf_header(&header) {
-            return (R5900_DISCOVERY_SWEEP_PROFILE, false);
+            return (R5900_FRAME_LOCALS_SWEEP_PROFILE, false);
         }
         if header[5] == 1 && header[18..20] == crate::riscv::EM_RISCV.to_le_bytes() {
             return (RISCV_SWEEP_PROFILE, false);
@@ -2653,6 +2664,7 @@ fn prepare_sweep_plan<'a, T>(
                             | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
                             | R5900_TAIL_CALL_SWEEP_PROFILE
                             | R5900_DISCOVERY_SWEEP_PROFILE
+                            | R5900_FRAME_LOCALS_SWEEP_PROFILE
                     ),
                 },
             ),
@@ -3650,6 +3662,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(R5900_QUADWORD_MEMORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(R5900_TAIL_CALL_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(R5900_DISCOVERY_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(R5900_FRAME_LOCALS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ORBIS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(CELL_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(RISCV_SWEEP_PROFILE))
@@ -3788,6 +3801,7 @@ impl SweepRunner {
                 | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
                 | R5900_TAIL_CALL_SWEEP_PROFILE
                 | R5900_DISCOVERY_SWEEP_PROFILE
+                | R5900_FRAME_LOCALS_SWEEP_PROFILE
                 | CELL_SWEEP_PROFILE
                 | RISCV_SWEEP_PROFILE
                 | POWER_FLOAT_SWEEP_PROFILE
@@ -7979,11 +7993,11 @@ mod tests {
         fs::write(&path, &bytes)?;
         let picked = snapshot_sweep_profile(&path);
         let _ = fs::remove_dir_all(&root);
-        // New R5900 plans select v132. Tail calls, float arguments and
+        // New R5900 plans select v134. Tail calls, float arguments and
         // discovery changed the candidates and pseudocode of v81's analysis
-        // (v130), then discovery changed again (v132), so each needs its own
-        // sweep ids; earlier names keep their keys.
-        assert_eq!(picked, (R5900_DISCOVERY_SWEEP_PROFILE, false));
+        // (v130), then discovery (v132) and frame locals (v134), so each
+        // needs its own sweep ids; earlier names keep their keys.
+        assert_eq!(picked, (R5900_FRAME_LOCALS_SWEEP_PROFILE, false));
         for (new, old, version) in [
             (
                 R5900_TAIL_CALL_SWEEP_PROFILE,
@@ -8004,6 +8018,11 @@ mod tests {
                 POWER_TAIL_CALL_SWEEP_PROFILE,
                 POWER_SWITCH_SWEEP_PROFILE,
                 "+image-sweep-v133",
+            ),
+            (
+                R5900_FRAME_LOCALS_SWEEP_PROFILE,
+                R5900_DISCOVERY_SWEEP_PROFILE,
+                "+image-sweep-v134",
             ),
         ] {
             assert!(new.ends_with(version));

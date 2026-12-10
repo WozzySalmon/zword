@@ -475,6 +475,7 @@ impl Pass<'_> {
         }
         // Every frame address and how it is used.
         if let (Some(sp), Some(frame)) = (sp, frame) {
+            let r5900 = function.var_is(sp, "r5900_r29");
             for (index, _) in function.values.iter().enumerate() {
                 let id = index as ValueId;
                 let Some(offset) = calls::entry_stack_offset(function, id, sp) else {
@@ -538,8 +539,17 @@ impl Pass<'_> {
                                 }
                                 continue;
                             }
-                            let step = matches!(function.value(reader).op, Op::Bin(..))
-                                && calls::entry_stack_offset(function, reader, sp).is_some();
+                            // An add, or a width change that keeps the
+                            // address: an R5900 frame address is the low 32
+                            // bits of a 128-bit register, sign-extended and
+                            // written back into it.
+                            let step = match function.value(reader).op {
+                                Op::Bin(..) => true,
+                                Op::Ext { .. } | Op::Extract { lo: 0, .. } => r5900,
+                                Op::Insert { lo: 0, v, .. } => r5900 && v == id,
+                                _ => false,
+                            } && calls::entry_stack_offset(function, reader, sp)
+                                .is_some();
                             if step || masks.binary_search(&reader).is_ok() {
                                 continue;
                             }

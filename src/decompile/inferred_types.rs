@@ -494,7 +494,10 @@ pub fn infer(
         let sp = (0..function.vars.len())
             .filter_map(|index| VarId::try_from(index).ok())
             .find(|&var| {
-                ["rsp", "sp", "esp"]
+                // `r5900_r29`: the PS2 R5900 stack pointer, whose frame
+                // addresses `calls::entry_stack_offset` reads through the
+                // 128-bit register's 32-bit address.
+                ["rsp", "sp", "esp", "r5900_r29"]
                     .iter()
                     .any(|name| function.var_is(var, name))
             });

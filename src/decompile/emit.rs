@@ -1782,6 +1782,9 @@ fn plan(
         aliasing,
         budget,
     )?;
+    if convention == Some(CallConvention::R5900Eabi64) {
+        drop_unread_pure_values(function, calls, switches, &r5900_upper_observed, &mut kind);
+    }
     Ok(Plan {
         kind,
         var_of,
@@ -1790,6 +1793,83 @@ fn plan(
         hidden_saves,
         r5900_upper_observed,
     })
+}
+
+/// R5900: a pure value folded into, or computed only for, a register save
+/// the text hides (`Kind::HiddenSave`) has no reader left to print it in,
+/// and would otherwise be printed on its own (`uint32_t v2 = r5900_r29 -
+/// 0x10;`, the address of the `$ra` save). Such values, and then the pure
+/// operands only they read, print nothing.
+fn drop_unread_pure_values(
+    function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
+    r5900_upper_observed: &[bool],
+    kind: &mut [Kind],
+) {
+    let pure = |id: ValueId| {
+        matches!(
+            function.value(id).op,
+            Op::Bin(..) | Op::Ext { .. } | Op::Extract { .. } | Op::Insert { .. }
+        )
+    };
+    let mut readers = vec![0_u32; function.values.len()];
+    let mut operands = Vec::new();
+    for (number, block) in function.blocks.iter().enumerate() {
+        match switches.get(&(number as u32)) {
+            Some(switch) => readers[switch.sel as usize] += 1,
+            None => {
+                terminator_operands(function, calls, number as u32, &mut operands);
+                for &operand in &operands {
+                    readers[operand as usize] += 1;
+                }
+            }
+        }
+        for &id in block.phis.iter().chain(&block.body) {
+            if matches!(kind[id as usize], Kind::Skip | Kind::HiddenSave) {
+                continue;
+            }
+            if let Op::Phi { inputs, .. } = &function.value(id).op {
+                for &(_, input) in inputs.iter() {
+                    readers[input as usize] += 1;
+                }
+                continue;
+            }
+            printed_operands_with_r5900(function, calls, r5900_upper_observed, id, &mut operands);
+            for &operand in &operands {
+                readers[operand as usize] += 1;
+            }
+        }
+    }
+    for call in calls.calls.iter().filter(|call| call.hide_arguments) {
+        for arg in &call.args {
+            readers[arg.value as usize] += 1;
+        }
+    }
+    let mut work: Vec<ValueId> = (0..function.values.len() as ValueId)
+        .filter(|&id| {
+            readers[id as usize] == 0
+                && matches!(kind[id as usize], Kind::Fold | Kind::Trivial)
+                && pure(id)
+        })
+        .collect();
+    while let Some(id) = work.pop() {
+        if kind[id as usize] == Kind::Skip {
+            continue;
+        }
+        kind[id as usize] = Kind::Skip;
+        printed_operands_with_r5900(function, calls, r5900_upper_observed, id, &mut operands);
+        for &operand in &operands {
+            let slot = operand as usize;
+            readers[slot] = readers[slot].saturating_sub(1);
+            if readers[slot] == 0
+                && matches!(kind[slot], Kind::Fold | Kind::Trivial)
+                && pure(operand)
+            {
+                work.push(operand);
+            }
+        }
+    }
 }
 
 /// Nodes of an expression printed again at each reader.

@@ -4023,6 +4023,77 @@ mod tests {
     }
 
     #[test]
+    fn r5900_frame_slots_print_as_locals_and_save_addresses_print_nothing() {
+        let mut elf = vec![0_u8; 0x300];
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        // A 32-bit little-endian R5900/EABI64 ELF with one PT_LOAD at 0x100100.
+        elf[0..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        put16(&mut elf, 16, 2);
+        put16(&mut elf, 18, 8);
+        put32(&mut elf, 20, 1);
+        put32(&mut elf, 24, 0x100100);
+        put32(&mut elf, 28, 52);
+        put32(&mut elf, 36, 0x2092_4001);
+        put16(&mut elf, 40, 52);
+        put16(&mut elf, 42, 32);
+        put16(&mut elf, 44, 1);
+        for (at, value) in [(52, 1), (56, 0x100), (60, 0x100100), (64, 0x100100)] {
+            put32(&mut elf, at, value);
+        }
+        for (at, value) in [(68, 0x200), (72, 0x200), (76, 7), (80, 0x10)] {
+            put32(&mut elf, at, value);
+        }
+        // `RoomAmbient a; get(actor, &a); set(a.colour, a.intensity);`
+        let code: [u32; 10] = [
+            0x27bd_ffd0, // addiu $sp, $sp, -48
+            0xffbf_0020, // sd $ra, 32($sp)
+            0x0c04_0080, // jal 0x100200
+            0x03a0_282d, // daddu $a1, $sp, $zero
+            0x8fa4_0000, // lw $a0, 0($sp)
+            0x0c04_0080, // jal 0x100200
+            0x8fa5_0004, // lw $a1, 4($sp)
+            0xdfbf_0020, // ld $ra, 32($sp)
+            0x03e0_0008, // jr $ra
+            0x27bd_0030, // addiu $sp, $sp, 48
+        ];
+        for (index, word) in code.iter().enumerate() {
+            put32(&mut elf, 0x100 + 4 * index, *word);
+        }
+        // 0x100200: jr $ra; nop
+        put32(&mut elf, 0x200, 0x03e0_0008);
+        let path = std::env::temp_dir().join(format!(
+            "zword-r5900-frame-locals-{}.elf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &elf).unwrap();
+        let image = crate::image::Image::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+        let graph = crate::analysis::analyze_function(&image, 0x100100, limits).unwrap();
+        let out = crate::decompile::pipeline::run_with(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        );
+        let text = out.decompilation.text();
+        let code: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The object at entry-0x30 is named and passed by address; the
+        // `$ra` save's address, which only the hidden save reads, is gone.
+        assert!(code.contains("local_30"), "{text}");
+        assert!(code.contains("&local_30"), "{text}");
+        assert!(!code.contains("r5900_r29"), "{text}");
+    }
+
+    #[test]
     fn r5900_tail_call_float_abi_and_dead_upper_unknown_pruning() {
         let mut elf = vec![0_u8; 0x500];
         let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
