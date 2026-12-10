@@ -380,3 +380,180 @@ fn a_register_handed_on_as_another_argument_is_read_when_the_callee_reads_that_o
     };
     assert_eq!(resolve_reads(0xa, table), Some(0b001));
 }
+
+/// A 32-bit little-endian R5900/EABI64 executable whose code (`words` at
+/// 0x100100 and on) is one PT_LOAD.
+fn r5900_image(name: &str, words: &[(u64, &[u32])]) -> crate::image::Image {
+    let mut elf = vec![0_u8; 0x800];
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    elf[0..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    put16(&mut elf, 16, 2);
+    put16(&mut elf, 18, 8);
+    put32(&mut elf, 20, 1);
+    put32(&mut elf, 24, 0x100100);
+    put32(&mut elf, 28, 52);
+    put32(&mut elf, 36, 0x2092_4001);
+    put16(&mut elf, 40, 52);
+    put16(&mut elf, 42, 32);
+    put16(&mut elf, 44, 1);
+    for (at, value) in [(52, 1), (56, 0x100), (60, 0x100100), (64, 0x100100)] {
+        put32(&mut elf, at, value);
+    }
+    for (at, value) in [(68, 0x700), (72, 0x700), (76, 7), (80, 0x10)] {
+        put32(&mut elf, at, value);
+    }
+    for (address, code) in words {
+        for (index, word) in code.iter().enumerate() {
+            put32(&mut elf, (address - 0x100000) as usize + 4 * index, *word);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("zword-{name}-{}.elf", std::process::id()));
+    std::fs::write(&path, &elf).unwrap();
+    let image = crate::image::Image::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    image
+}
+
+#[test]
+fn r5900_reads_follow_the_halves_read_and_skip_a_variadic_save_area() {
+    let image = r5900_image(
+        "r5900-callee-reads",
+        &[
+            // `a1 = a0->next; if (a1) a1 = a1->next; a0->first = a1;`:
+            // both writes of `$a1` set its low half, which is all `sw` reads.
+            (
+                0x100100,
+                &[
+                    0x8c85_0004, // lw $a1, 4($a0)
+                    0x10a0_0002, // beq $a1, $zero, 0x100110
+                    0x0000_0000, // nop
+                    0x8ca5_0008, // lw $a1, 8($a1)
+                    0x03e0_0008, // jr $ra
+                    0xac85_0000, // sw $a1, 0($a0)
+                ],
+            ),
+            // `int f(const char *format, ...)`: the prologue saves `$a1` to
+            // `$t3` for `va_arg`.
+            (
+                0x100200,
+                &[
+                    0x27bd_ffc0, // addiu $sp, $sp, -64
+                    0xffa5_0008, // sd $a1, 8($sp)
+                    0xffa6_0010, // sd $a2, 16($sp)
+                    0xffa7_0018, // sd $a3, 24($sp)
+                    0xffa8_0020, // sd $t0, 32($sp)
+                    0xffa9_0028, // sd $t1, 40($sp)
+                    0xffaa_0030, // sd $t2, 48($sp)
+                    0xffab_0038, // sd $t3, 56($sp)
+                    0x8c82_0000, // lw $v0, 0($a0)
+                    0x03e0_0008, // jr $ra
+                    0x27bd_0040, // addiu $sp, $sp, 64
+                ],
+            ),
+            // A spill of `$a1` alone is still a read of it.
+            (
+                0x100300,
+                &[
+                    0x27bd_fff0, // addiu $sp, $sp, -16
+                    0xffa5_0000, // sd $a1, 0($sp)
+                    0x03e0_0008, // jr $ra
+                    0x27bd_0010, // addiu $sp, $sp, 16
+                ],
+            ),
+        ],
+    );
+    let convention = CallConvention::R5900Eabi64;
+    let found = analyze(&image, 0x100100, convention).expect("reads");
+    assert_eq!(found.direct, 0b1);
+    assert!(found.whole);
+    let found = analyze(&image, 0x100200, convention).expect("reads");
+    assert_eq!(found.direct, 0b1);
+    assert!(found.whole);
+    let found = analyze(&image, 0x100300, convention).expect("reads");
+    assert_eq!(found.direct, 0b10);
+}
+
+#[test]
+fn an_r5900_callee_takes_nothing_when_nothing_it_hands_on_is_read() {
+    let image = r5900_image(
+        "r5900-reads-nothing",
+        &[
+            // `return a0->x;`
+            (0x100100, &[0x03e0_0008, 0x8c82_0000]),
+            // `return g;`
+            (
+                0x100200,
+                &[
+                    0x3c02_0010, // lui $v0, 0x10
+                    0x03e0_0008, // jr $ra
+                    0x8c42_0700, // lw $v0, 0x700($v0)
+                ],
+            ),
+            // Wrappers that call each with every register as it came.
+            (
+                0x100300,
+                &[
+                    0x27bd_fff0, // addiu $sp, $sp, -16
+                    0xffbf_0000, // sd $ra, 0($sp)
+                    0x0c04_0080, // jal 0x100200
+                    0x0000_0000, // nop
+                    0xdfbf_0000, // ld $ra, 0($sp)
+                    0x03e0_0008, // jr $ra
+                    0x27bd_0010, // addiu $sp, $sp, 16
+                ],
+            ),
+            (
+                0x100400,
+                &[
+                    0x27bd_fff0, // addiu $sp, $sp, -16
+                    0xffbf_0000, // sd $ra, 0($sp)
+                    0x0c04_0040, // jal 0x100100
+                    0x0000_0000, // nop
+                    0xdfbf_0000, // ld $ra, 0($sp)
+                    0x03e0_0008, // jr $ra
+                    0x27bd_0010, // addiu $sp, $sp, 16
+                ],
+            ),
+        ],
+    );
+    let convention = CallConvention::R5900Eabi64;
+    let nothing = |entry: u64| reads_nothing(entry, |address| analyze(&image, address, convention));
+    assert!(nothing(0x100200));
+    assert!(nothing(0x100300));
+    assert!(!nothing(0x100100));
+    assert!(!nothing(0x100400));
+}
+
+#[test]
+fn with_adjacent_reads_a_register_handed_on_past_a_gap_is_not_read() {
+    // 1 reads a0 and hands a1 to t3 on to 2, which reads t1: the register
+    // 1 left as it came is not its sixth argument. 3 reads a0 and hands a1
+    // on to 4, which reads it.
+    let bodies = |address: u64| {
+        Some(match address {
+            1 => BodyReads {
+                direct: 0b1,
+                forwarded: vec![(2, 0b1111_1110)],
+                ..BodyReads::default()
+            },
+            2 => BodyReads {
+                direct: 0b10_0000,
+                ..BodyReads::default()
+            },
+            3 => BodyReads {
+                direct: 0b1,
+                forwarded: vec![(4, 0b1111_1110)],
+                ..BodyReads::default()
+            },
+            4 => BodyReads {
+                direct: 0b10,
+                ..BodyReads::default()
+            },
+            _ => return None,
+        })
+    };
+    assert_eq!(resolve_reads(1, bodies), Some(0b10_0001));
+    assert_eq!(resolve_reads_with(1, true, bodies), Some(0b1));
+    assert_eq!(resolve_reads_with(3, true, bodies), Some(0b11));
+}

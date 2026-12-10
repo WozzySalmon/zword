@@ -152,14 +152,22 @@ pub fn body_reads(
     }
     let mut result = BodyReads::default();
     let count = function.values.len();
-    let mut used = vec![false; count];
+    // The 64-bit halves of each value something reads (`HALVES`, below):
+    // all of them for a value an instruction reads. Only R5900 bodies
+    // follow halves through slices; elsewhere any read reads all.
+    let r5900 = convention == CallConvention::R5900Eabi64;
+    let mut used = vec![0u8; count];
     let mut work: Vec<ValueId> = Vec::new();
-    let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
+    let mark_halves = |id: ValueId, halves: u8, used: &mut Vec<u8>, work: &mut Vec<ValueId>| {
         if let Some(slot) = used.get_mut(id as usize)
-            && !std::mem::replace(slot, true)
+            && *slot | halves != *slot
         {
+            *slot |= halves;
             work.push(id);
         }
+    };
+    let mark = |id: ValueId, used: &mut Vec<u8>, work: &mut Vec<ValueId>| {
+        mark_halves(id, HALVES, used, work);
     };
     // The entry value of an argument register, when `id` is one.
     let entry_bit = |id: ValueId| -> u32 {
@@ -233,6 +241,11 @@ pub fn body_reads(
                 // The old value of a partial write is read only when the
                 // merged value is.
                 Op::Insert { v, .. } => operands.push(*v),
+                // An R5900 register is 128 bits, and a 64-bit write keeps
+                // the upper half of its old value: a read of the bits the
+                // write set reads only those, not the register's entry. A
+                // slice is read only when something reads it (below).
+                Op::Extract { .. } if convention == CallConvention::R5900Eabi64 => {}
                 // A join is read only when something reads it.
                 Op::Phi { .. } => {}
                 // `xor r, r` and `sub r, r` zero a register whatever it
@@ -304,27 +317,51 @@ pub fn body_reads(
     let variadic = convention == CallConvention::SysvAmd64
         && var_of("rax").is_some_and(|rax| {
             function.values.iter().enumerate().any(|(id, value)| {
-                matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
+                matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id] != 0
             })
         });
+    // An R5900 EABI64 variadic function stores the argument registers past
+    // its fixed ones, through the last (`t3`), into its own frame for
+    // `va_arg`: those stores are no evidence of a parameter either.
+    let saved_area = if convention == CallConvention::R5900Eabi64 {
+        r5900_variadic_area(function, &stored, var_of("r5900_r29"), &entry_bit)
+    } else {
+        0
+    };
     if !variadic {
         for &value in &stored {
+            let bits = function.value(value).bits;
+            if saved_area & entry_bit(extracted_source(function, 0, bits, value)) != 0 {
+                continue;
+            }
             mark(value, &mut used, &mut work);
         }
     }
     while let Some(id) = work.pop() {
+        let halves = used[id as usize];
         match &function.value(id).op {
             Op::Phi { inputs, .. } => {
                 for &(_, input) in inputs.iter() {
-                    mark(input, &mut used, &mut work);
+                    mark_halves(input, halves, &mut used, &mut work);
+                }
+            }
+            // The old value is read in the halves the write left.
+            Op::Insert { lo, into, v } if r5900 => {
+                let set = covered_halves(*lo, function.value(*v).bits);
+                if halves & !set != 0 {
+                    mark_halves(*into, halves & !set, &mut used, &mut work);
                 }
             }
             Op::Insert { into, .. } => mark(*into, &mut used, &mut work),
+            Op::Extract { lo, v } if r5900 => {
+                let read = touched_halves(*lo, function.value(id).bits);
+                mark_halves(*v, read, &mut used, &mut work);
+            }
             _ => {}
         }
     }
     for (id, used) in used.iter().enumerate() {
-        if *used {
+        if *used != 0 {
             result.direct |= entry_bit(id as ValueId);
         }
     }
@@ -334,6 +371,134 @@ pub fn body_reads(
     moved.dedup();
     result.moved = moved;
     result
+}
+
+/// Both 64-bit halves of a value, as [`body_reads`] tracks which of them a
+/// read reads (the low half bit 0, the high bit 1).
+const HALVES: u8 = 0b11;
+
+/// The halves bits `lo .. lo + bits` touch.
+fn touched_halves(lo: u8, bits: u16) -> u8 {
+    let (low, high) = (u32::from(lo), u32::from(lo) + u32::from(bits));
+    u8::from(low < 64 && high > 0) | u8::from(high > 64) << 1
+}
+
+/// The halves bits `lo .. lo + bits` cover whole.
+fn covered_halves(lo: u8, bits: u16) -> u8 {
+    let (low, high) = (u32::from(lo), u32::from(lo) + u32::from(bits));
+    u8::from(low == 0 && high >= 64) | u8::from(low <= 64 && high >= 128) << 1
+}
+
+/// The argument registers an R5900 body stores into its frame as they
+/// arrived, when they run through the last one (`t3`) from at most the
+/// fifth (`t0`): the register save area of a variadic function. `0`
+/// otherwise.
+fn r5900_variadic_area(
+    function: &Function,
+    stored: &[ValueId],
+    sp: Option<usize>,
+    entry_bit: &dyn Fn(ValueId) -> u32,
+) -> u32 {
+    let Some(sp) = sp else {
+        return 0;
+    };
+    let mut spilled = 0u32;
+    for block in &function.blocks {
+        for &id in &block.body {
+            let Op::Store { addr, v, .. } = &function.value(id).op else {
+                continue;
+            };
+            if !stored.contains(v) || !frame_based(function, *addr, sp) {
+                continue;
+            }
+            spilled |= entry_bit(extracted_source(function, 0, function.value(*v).bits, *v));
+        }
+    }
+    let registers = argument_registers(CallConvention::R5900Eabi64)
+        .len()
+        .min(31) as u32;
+    let last = 1u32 << (registers - 1);
+    if spilled & last == 0 {
+        return 0;
+    }
+    // The run of spilled registers that ends at the last one.
+    let mut area = 0u32;
+    let mut bit = last;
+    while bit != 0 && spilled & bit != 0 {
+        area |= bit;
+        bit >>= 1;
+    }
+    if area.count_ones() >= 4 { area } else { 0 }
+}
+
+/// Whether `address` is the stack pointer's entry value plus or minus
+/// constants.
+fn frame_based(function: &Function, mut address: ValueId, sp: usize) -> bool {
+    for _ in 0..8 {
+        match &function.value(address).op {
+            Op::LiveIn(var) => return usize::from(*var) == sp,
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => {
+                let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
+                if constant(*b) {
+                    address = *a;
+                } else if constant(*a) {
+                    address = *b;
+                } else {
+                    return false;
+                }
+            }
+            Op::Ext { v, .. } => address = *v,
+            Op::Extract { lo, v } => {
+                address = extracted_source(function, *lo, function.value(address).bits, *v);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The value whose bits `lo .. lo + bits` of `v` are: through each
+/// [`Op::Insert`] that set all of them (its inserted value) or none of them
+/// (its old value), and through nested extracts. `v` itself when an insert
+/// set only some of them, or after a few steps.
+fn extracted_source(function: &Function, mut lo: u8, bits: u16, mut v: ValueId) -> ValueId {
+    let start = v;
+    for _ in 0..8 {
+        let Some(value) = function.values.get(v as usize) else {
+            return start;
+        };
+        match &value.op {
+            Op::Insert {
+                lo: at,
+                into,
+                v: inserted,
+            } => {
+                let width = function
+                    .values
+                    .get(*inserted as usize)
+                    .map_or(0, |inserted| inserted.bits);
+                let (low, high) = (u32::from(lo), u32::from(lo) + u32::from(bits));
+                let (set_low, set_high) = (u32::from(*at), u32::from(*at) + u32::from(width));
+                if low >= set_low && high <= set_high {
+                    return *inserted;
+                }
+                if high <= set_low || low >= set_high {
+                    v = *into;
+                    continue;
+                }
+                return start;
+            }
+            Op::Extract { lo: inner, v: of } => {
+                let Some(sum) = lo.checked_add(*inner) else {
+                    return start;
+                };
+                lo = sum;
+                v = *of;
+            }
+            _ => return v,
+        }
+    }
+    start
 }
 
 /// Whether two values are the same bits of one value: the same value, or
@@ -501,14 +666,19 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     // argument register looks read.
     let schema = if crate::power::Variant::for_architecture(&image.info.architecture).is_some() {
         crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+    } else if convention == CallConvention::R5900Eabi64 {
+        // R5900 code likewise: the base schema leaves the EE's own
+        // instructions opaque.
+        crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
     } else {
         profile.ir_schema
     };
     let ir = lift_function_for_schema(&graph, schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     let whole = graph.status == crate::analysis::AnalysisStatus::Complete
-        && ir.partial_count == 0
-        && ir.opaque_count == 0;
+        && ir.opaque_count == 0
+        && (ir.partial_count == 0
+            || (convention == CallConvention::R5900Eabi64 && r5900_read_whole(&ir)));
     drop(graph);
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
@@ -525,6 +695,28 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
             matches!(&var.variable, Variable::Register { root } if floats.contains(&root.as_str()))
         });
     Some(reads)
+}
+
+/// Whether every partial instruction of an R5900 body is one whose
+/// register effects are all known: a load, store or division partial only
+/// in what it does outside its defined domain (`FunctionIr::status`), or a
+/// direct call, whose arguments [`body_reads`] follows. An indirect call
+/// may read an argument register the body hands on unchanged.
+fn r5900_read_whole(ir: &crate::ir::FunctionIr) -> bool {
+    ir.status == crate::analysis::AnalysisStatus::Complete
+        && ir.blocks.iter().all(|block| {
+            block.instructions.iter().all(|instruction| {
+                !instruction.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        crate::ir::Effect::AbiCall {
+                            target: crate::ir::ControlTarget::Indirect { .. },
+                            ..
+                        }
+                    )
+                })
+            })
+        })
 }
 
 /// The argument registers the functions of one stored binary read, opened
@@ -698,18 +890,89 @@ impl StoredReads {
     /// reads, as a mask over [`argument_registers`]; see
     /// [`resolve_reads`].
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
-        if convention == CallConvention::Ppc32Sysv
-            && self.body(entry, convention).is_some_and(|reads| {
+        let takes_nothing = match convention {
+            CallConvention::Ppc32Sysv => self.body(entry, convention).is_some_and(|reads| {
                 reads.whole
                     && reads.direct == 0
                     && reads.forwarded.is_empty()
                     && reads.moved.is_empty()
-            })
-        {
+            }),
+            CallConvention::R5900Eabi64 => {
+                reads_nothing(entry, |address| self.body(address, convention))
+            }
+            _ => false,
+        };
+        if takes_nothing {
             return Some(NO_ARGUMENTS);
         }
-        resolve_reads(entry, |address| self.body(address, convention))
+        resolve_reads_with(
+            entry,
+            convention == CallConvention::R5900Eabi64,
+            |address| self.body(address, convention),
+        )
     }
+}
+
+/// Whether the function at `entry` takes no register argument: no
+/// argument register reaches a read in it or in the functions it hands
+/// registers on to (within [`MAX_DEPTH`] functions and [`MAX_BODIES`]
+/// bodies). Unlike [`resolve_reads`], which answers what is surely read,
+/// this needs every body on the way read whole: the registers a body read
+/// otherwise hands on all count as read. A function already on the chain
+/// reads nothing more.
+pub fn reads_nothing(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>) -> bool {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    // The argument registers the function may read; `None` when any may be.
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+    ) -> Option<u32> {
+        let reads = body(entry)?;
+        if !reads.whole {
+            return None;
+        }
+        let mut mask = reads.direct;
+        let handed = reads
+            .forwarded
+            .iter()
+            .any(|&(destination, _)| !chain.contains(&destination))
+            || reads
+                .moved
+                .iter()
+                .any(|&(destination, _, _)| !chain.contains(&destination));
+        if handed && chain.len() + 1 >= MAX_DEPTH {
+            return None;
+        }
+        chain.push(entry);
+        let mut answers: HashMap<u64, Option<u32>> = HashMap::new();
+        let mut ask = |destination: u64, chain: &mut Vec<u64>| -> Option<u32> {
+            if chain.contains(&destination) {
+                return Some(0);
+            }
+            if let Some(known) = answers.get(&destination) {
+                return *known;
+            }
+            let answer = visit(destination, chain, body);
+            answers.insert(destination, answer);
+            answer
+        };
+        for &(destination, handed) in &reads.forwarded {
+            mask |= handed & ask(destination, chain).unwrap_or(u32::MAX);
+        }
+        for &(destination, from, to) in &reads.moved {
+            if ask(destination, chain).is_none_or(|read| read & to != 0) {
+                mask |= from;
+            }
+        }
+        chain.pop();
+        Some(mask)
+    }
+    visit(entry, &mut Vec::new(), &mut limited) == Some(0)
 }
 
 /// The argument registers the function at `entry` reads, following what
@@ -717,7 +980,21 @@ impl StoredReads {
 /// [`MAX_BODIES`] bodies in all. A function already on the chain
 /// (recursion), one past the depth and one past the body budget read
 /// nothing more. `None` when the function at `entry` itself has no answer.
-pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>) -> Option<u32> {
+pub fn resolve_reads(entry: u64, body: impl FnMut(u64) -> Option<BodyReads>) -> Option<u32> {
+    resolve_reads_with(entry, false, body)
+}
+
+/// [`resolve_reads`]; with `adjacent`, a register a body hands on counts
+/// only when the registers it reads or hands on to a read run unbroken
+/// from the first argument register up to it. R5900 code leaves garbage
+/// in the argument registers past those a call sets, and a callee that
+/// reads one of those (`t1` when its caller set `a0` to `a3`) does not make
+/// the caller's own `t1` an argument.
+pub fn resolve_reads_with(
+    entry: u64,
+    adjacent: bool,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> Option<u32> {
     let mut budget = MAX_BODIES;
     let mut limited = |address: u64| {
         budget = budget.checked_sub(1)?;
@@ -725,6 +1002,7 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
     };
     fn visit(
         entry: u64,
+        adjacent: bool,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<BodyReads>,
     ) -> Option<u32> {
@@ -733,17 +1011,22 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
             return Some(reads.direct);
         }
         chain.push(entry);
-        let mask = reads.resolve(|destination| {
+        let mut mask = reads.resolve(|destination| {
             if chain.contains(&destination) {
                 None
             } else {
-                visit(destination, chain, body)
+                visit(destination, adjacent, chain, body)
             }
         });
         chain.pop();
+        if adjacent {
+            let run = mask.trailing_ones();
+            let below = 1u32.checked_shl(run).map_or(u32::MAX, |bit| bit - 1);
+            mask = reads.direct | (mask & below);
+        }
         Some(mask)
     }
-    visit(entry, &mut Vec::new(), &mut limited)
+    visit(entry, adjacent, &mut Vec::new(), &mut limited)
 }
 
 #[cfg(test)]
