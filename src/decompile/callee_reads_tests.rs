@@ -194,7 +194,12 @@ fn registers_in_place_at_a_jump_out_are_forwarded() {
 
 #[test]
 fn forwarding_is_followed_through_chains_without_looping() {
-    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads { direct, forwarded };
+    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads {
+        direct,
+        forwarded,
+        moved: Vec::new(),
+        whole: false,
+    };
     // A hands RCX and RDX to B; B reads RDX and hands RCX back to A. Only
     // RDX is read anywhere on the chain.
     let table = |address: u64| match address {
@@ -264,11 +269,15 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
                 BodyReads {
                     direct: 0,
                     forwarded: (1..=200).map(|destination| (destination, 1)).collect(),
+                    moved: Vec::new(),
+                    whole: false,
                 }
             } else {
                 BodyReads {
                     direct: u32::from(address == reader),
                     forwarded: Vec::new(),
+                    moved: Vec::new(),
+                    whole: false,
                 }
             })
         }
@@ -350,4 +359,24 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     assert!(reads.body(0x1000, convention).is_some());
     assert!(reads.argument_reads(0x1000, convention).is_some());
     assert!(!remembered(&reads));
+}
+
+#[test]
+fn a_register_handed_on_as_another_argument_is_read_when_the_callee_reads_that_one() {
+    // A (`TFree(p)`) hands its first register to B as B's second; B reads
+    // its second. A reads its first; a register B ignores is not read.
+    let table = |address: u64| match address {
+        0xa => Some(BodyReads {
+            direct: 0,
+            forwarded: Vec::new(),
+            moved: vec![(0xb, 0b001, 0b010), (0xb, 0b100, 0b001)],
+            whole: false,
+        }),
+        0xb => Some(BodyReads {
+            direct: 0b010,
+            ..BodyReads::default()
+        }),
+        _ => None,
+    };
+    assert_eq!(resolve_reads(0xa, table), Some(0b001));
 }

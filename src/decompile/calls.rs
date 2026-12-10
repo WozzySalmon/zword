@@ -2888,6 +2888,11 @@ fn read_arguments(
         return None;
     }
     let mask = callees.argument_reads(address, convention)?;
+    // A callee read whole that takes no register argument: the call shows
+    // none, as `()`.
+    if mask == super::callee_reads::NO_ARGUMENTS {
+        return Some(Vec::new());
+    }
     let count = (32 - mask.leading_zeros()) as usize;
     if count == 0 || count > state.len() {
         return None;

@@ -2604,3 +2604,26 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
         "{listing}"
     );
 }
+
+#[test]
+fn a_callee_read_whole_that_takes_nothing_is_called_with_no_arguments() {
+    // The callee source says the callee takes no register argument at all
+    // (`callee_reads::NO_ARGUMENTS`): `()`, not `(?)`.
+    // The count comes from the callee's own body (`Source::Summary`), not
+    // a guess with nothing found (`Source::Heuristic`, printed `(?)`).
+    let arity = |mask: u32| {
+        let ir = program(vec![call(CallConvention::SysvAmd64, None), ret()]);
+        let output = native_with(ir, "elf", &Reads::new(mask));
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let [call] = emitted.calls.calls.as_slice() else {
+            panic!("one call expected");
+        };
+        (call.arity, call.args.len(), text(&output))
+    };
+    let (source, count, printed) = arity(crate::decompile::callee_reads::NO_ARGUMENTS);
+    assert_eq!((source, count), (Source::Summary, 0), "{printed}");
+    assert!(printed.contains("sub_9000();"), "{printed}");
+    // A plain `0` (no read seen, a lower bound) says nothing.
+    let (source, count, _) = arity(0);
+    assert_eq!((source, count), (Source::Heuristic, 0));
+}

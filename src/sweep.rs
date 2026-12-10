@@ -395,6 +395,14 @@ const POWER_SWITCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sw
 /// semantic row are those of v131; v131 sweeps keep their plans, keys and
 /// pseudocode.
 const POWER_TAIL_CALL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v133");
+/// From v135: new sweeps of PowerPC ELF images and GameCube/Wii DOL
+/// executables, after a callee's argument reads are read at the PowerPC
+/// schema, a register handed on as another argument counts, a callee read
+/// whole that takes nothing is called with `()`, and an undefined
+/// division prints `__unmodeled_ppc_quotient`, which changed their
+/// pseudocode. The graph, schema and semantic row are those of v133; v133
+/// sweeps keep their plans, keys and pseudocode.
+const POWER_CALLEE_READS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v135");
 /// MIPS32/MIPS64 ELF images (`mips32`, `mips32le`, `mipsn32`, `mipsn32le`,
 /// `mips64`, `mips64le`; not the PlayStation MIPS-I or R5900 profiles),
 /// whose sweeps under earlier profiles were sealed `unsupported`
@@ -470,6 +478,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | POWER_FLOAT_SWEEP_PROFILE
             | POWER_SWITCH_SWEEP_PROFILE
             | POWER_TAIL_CALL_SWEEP_PROFILE
+            | POWER_CALLEE_READS_SWEEP_PROFILE
             | MIPS_SWEEP_PROFILE
             | SPARC_SWEEP_PROFILE
             | AVR_SWEEP_PROFILE
@@ -751,6 +760,7 @@ impl Manifest {
                     | POWER_FLOAT_SWEEP_PROFILE
                     | POWER_SWITCH_SWEEP_PROFILE
                     | POWER_TAIL_CALL_SWEEP_PROFILE
+                    | POWER_CALLEE_READS_SWEEP_PROFILE
                     | MIPS_SWEEP_PROFILE
                     | SPARC_SWEEP_PROFILE
                     | AVR_SWEEP_PROFILE
@@ -1518,9 +1528,10 @@ fn profile(name: &str) -> ProfileKey {
         | AVR_SWEEP_PROFILE
         | XTENSA_SWEEP_PROFILE
         | LEGACY_V71_SWEEP_PROFILE => crate::ir::NATIVE_IR_SCHEMA_VERSION,
-        POWER_FLOAT_SWEEP_PROFILE | POWER_SWITCH_SWEEP_PROFILE | POWER_TAIL_CALL_SWEEP_PROFILE => {
-            crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
-        }
+        POWER_FLOAT_SWEEP_PROFILE
+        | POWER_SWITCH_SWEEP_PROFILE
+        | POWER_TAIL_CALL_SWEEP_PROFILE
+        | POWER_CALLEE_READS_SWEEP_PROFILE => crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION,
         LEGACY_V69_SWEEP_PROFILE
         | LEGACY_V68_SWEEP_PROFILE
         | LEGACY_V67_SWEEP_PROFILE
@@ -1661,7 +1672,10 @@ fn profile(name: &str) -> ProfileKey {
         | AVR_SWEEP_PROFILE
         | XTENSA_SWEEP_PROFILE
         | LEGACY_V71_SWEEP_PROFILE => semantic_profiles::pre_ppu_condition(),
-        POWER_FLOAT_SWEEP_PROFILE | POWER_SWITCH_SWEEP_PROFILE | POWER_TAIL_CALL_SWEEP_PROFILE => {
+        POWER_FLOAT_SWEEP_PROFILE
+        | POWER_SWITCH_SWEEP_PROFILE
+        | POWER_TAIL_CALL_SWEEP_PROFILE
+        | POWER_CALLEE_READS_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::power_float())
         }
         LEGACY_V69_SWEEP_PROFILE | LEGACY_V68_SWEEP_PROFILE => {
@@ -2189,6 +2203,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PPU_SWEEP_PROFILE),
         profile(CELL_SWEEP_PROFILE),
         profile(RISCV_SWEEP_PROFILE),
+        profile(POWER_CALLEE_READS_SWEEP_PROFILE),
         profile(POWER_TAIL_CALL_SWEEP_PROFILE),
         profile(POWER_SWITCH_SWEEP_PROFILE),
         profile(POWER_FLOAT_SWEEP_PROFILE),
@@ -2471,7 +2486,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (RISCV_SWEEP_PROFILE, false);
         }
         if crate::power::Variant::for_elf_header(&header).is_some() {
-            return (POWER_TAIL_CALL_SWEEP_PROFILE, false);
+            return (POWER_CALLEE_READS_SWEEP_PROFILE, false);
         }
         if crate::mips64::Variant::for_elf_file(path).is_some() {
             return (MIPS_SWEEP_PROFILE, false);
@@ -2515,7 +2530,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             && file.read_exact(&mut dol_header).is_ok()
             && crate::dol::probe(&dol_header, meta.len()).is_some()
         {
-            return (POWER_TAIL_CALL_SWEEP_PROFILE, false);
+            return (POWER_CALLEE_READS_SWEEP_PROFILE, false);
         }
     }
     (SWEEP_PROFILE, thin_intel_executable)
@@ -2655,6 +2670,7 @@ fn prepare_sweep_plan<'a, T>(
                         POWER_FLOAT_SWEEP_PROFILE
                             | POWER_SWITCH_SWEEP_PROFILE
                             | POWER_TAIL_CALL_SWEEP_PROFILE
+                            | POWER_CALLEE_READS_SWEEP_PROFILE
                     ),
                     r5900_frames: matches!(
                         profile.name.as_str(),
@@ -3670,6 +3686,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(POWER_FLOAT_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(POWER_SWITCH_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(POWER_TAIL_CALL_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(POWER_CALLEE_READS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(MIPS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(SPARC_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(AVR_SWEEP_PROFILE))
@@ -3807,6 +3824,7 @@ impl SweepRunner {
                 | POWER_FLOAT_SWEEP_PROFILE
                 | POWER_SWITCH_SWEEP_PROFILE
                 | POWER_TAIL_CALL_SWEEP_PROFILE
+                | POWER_CALLEE_READS_SWEEP_PROFILE
                 | MIPS_SWEEP_PROFILE
                 | SPARC_SWEEP_PROFILE
                 | AVR_SWEEP_PROFILE
@@ -7638,9 +7656,9 @@ mod tests {
         let picked = snapshot_sweep_profile(&path);
         let image = crate::image::Image::open(&path);
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, (POWER_TAIL_CALL_SWEEP_PROFILE, false));
-        assert!(POWER_TAIL_CALL_SWEEP_PROFILE.ends_with("+image-sweep-v133"));
-        let v129 = profile(POWER_TAIL_CALL_SWEEP_PROFILE);
+        assert_eq!(picked, (POWER_CALLEE_READS_SWEEP_PROFILE, false));
+        assert!(POWER_CALLEE_READS_SWEEP_PROFILE.ends_with("+image-sweep-v135"));
+        let v129 = profile(POWER_CALLEE_READS_SWEEP_PROFILE);
         assert_eq!(
             v129.ir_schema_version,
             crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
@@ -8023,6 +8041,11 @@ mod tests {
                 R5900_FRAME_LOCALS_SWEEP_PROFILE,
                 R5900_DISCOVERY_SWEEP_PROFILE,
                 "+image-sweep-v134",
+            ),
+            (
+                POWER_CALLEE_READS_SWEEP_PROFILE,
+                POWER_TAIL_CALL_SWEEP_PROFILE,
+                "+image-sweep-v135",
             ),
         ] {
             assert!(new.ends_with(version));

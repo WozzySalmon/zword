@@ -2431,10 +2431,16 @@ impl Printer<'_> {
             if !std::mem::replace(&mut self.unknown_seen[id as usize], true) {
                 self.stats.live_unknowns += 1;
             }
-            let name = if divide.remainder {
-                "__unmodeled_mips_remainder"
-            } else {
-                "__unmodeled_mips_quotient"
+            // The same rendering serves PowerPC `divw`/`divwu`, whose
+            // result for these inputs is undefined too.
+            let power = self.function.vars.iter().any(|var| {
+                matches!(&var.variable, crate::ssa::Variable::Register { root } if root.starts_with("ppc"))
+            });
+            let name = match (power, divide.remainder) {
+                (false, true) => "__unmodeled_mips_remainder",
+                (false, false) => "__unmodeled_mips_quotient",
+                (true, true) => "__unmodeled_ppc_remainder",
+                (true, false) => "__unmodeled_ppc_quotient",
             };
             self.token(line, name, TokenKind::Unknown, value.origin, Basis::Unknown);
             line.text.push('(');

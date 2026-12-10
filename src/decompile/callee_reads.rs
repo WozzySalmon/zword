@@ -68,19 +68,51 @@ pub struct BodyReads {
     /// address: the same register of a direct call under the convention,
     /// or the register still in place at a direct jump out of the body.
     pub forwarded: Vec<(u64, u32)>,
+    /// Console conventions (32-bit PowerPC SysV, R5900 EABI64): a register
+    /// handed unchanged to a direct call under the convention as another
+    /// argument register (`mr r4, r3; bl f`): the callee's address, the
+    /// register's bit here and the bit of the register it arrives in.
+    pub moved: Vec<(u64, u32, u32)>,
+    /// Whether the body was read whole: its graph was not cut by a limit
+    /// and every instruction lifted exactly.
+    pub whole: bool,
 }
+
+/// The answer of [`StoredReads::argument_reads`] for a 32-bit PowerPC
+/// function read whole that neither reads nor hands on any argument
+/// register: it takes no register argument at all, which a plain `0` (no
+/// read seen, a lower bound) does not say.
+pub const NO_ARGUMENTS: u32 = 1 << 31;
 
 impl BodyReads {
     /// The registers the body reads, with each forwarded register counted
     /// when `reads` says its destination reads it.
     pub fn resolve(&self, mut reads: impl FnMut(u64) -> Option<u32>) -> u32 {
         let mut mask = self.direct;
+        // Each destination is asked once.
+        let mut answers: Vec<(u64, Option<u32>)> = Vec::new();
+        let mut ask = |destination: u64| {
+            if let Some(&(_, known)) = answers.iter().find(|(at, _)| *at == destination) {
+                return known;
+            }
+            let answer = reads(destination);
+            answers.push((destination, answer));
+            answer
+        };
         for &(destination, handed) in &self.forwarded {
             if handed & !mask == 0 {
                 continue;
             }
-            if let Some(read) = reads(destination) {
+            if let Some(read) = ask(destination) {
                 mask |= handed & read;
+            }
+        }
+        for &(destination, from, to) in &self.moved {
+            if from & !mask == 0 {
+                continue;
+            }
+            if ask(destination).is_some_and(|read| read & to != 0) {
+                mask |= from;
             }
         }
         mask
@@ -159,6 +191,11 @@ pub fn body_reads(
             0
         }
     };
+    let mut moved: Vec<(u64, u32, u32)> = Vec::new();
+    let console = matches!(
+        convention,
+        CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+    );
     let mut operands: Vec<ValueId> = Vec::new();
     // Values the body only stores, decided below.
     let mut stored: Vec<ValueId> = Vec::new();
@@ -183,6 +220,13 @@ pub fn body_reads(
                                 handed_bit(usize::from(var), arg.value),
                                 &mut forwarded,
                             );
+                            let (from, to) = (
+                                entry_bit(arg.value),
+                                bit_of.get(&usize::from(var)).copied().unwrap_or(0),
+                            );
+                            if console && from != 0 && to != 0 && from != to {
+                                moved.push((address, from, to));
+                            }
                         }
                     }
                 }
@@ -286,6 +330,9 @@ pub fn body_reads(
     }
     forwarded.sort_unstable();
     result.forwarded = forwarded;
+    moved.sort_unstable();
+    moved.dedup();
+    result.moved = moved;
     result
 }
 
@@ -449,8 +496,19 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         None,
     )
     .ok()?;
-    let ir = lift_function_for_schema(&graph, profile.ir_schema);
+    // PowerPC code is read at the schema its sweeps lift it with: under the
+    // base profile's schema most PowerPC instructions are opaque and no
+    // argument register looks read.
+    let schema = if crate::power::Variant::for_architecture(&image.info.architecture).is_some() {
+        crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+    } else {
+        profile.ir_schema
+    };
+    let ir = lift_function_for_schema(&graph, schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
+    let whole = graph.status == crate::analysis::AnalysisStatus::Complete
+        && ir.partial_count == 0
+        && ir.opaque_count == 0;
     drop(graph);
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
@@ -458,7 +516,15 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         ..BuildOptions::default()
     };
     let build = ssa_build::build(&ir, &options).ok()?;
-    Some(body_reads(&build.function, convention, &tail_jumps))
+    let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    // Floating-point arguments are not among the registers read here: a
+    // body that names one is not known to take nothing.
+    let floats = super::ssa_build::console_float_arguments(convention, ir.source_schema_version);
+    reads.whole = whole
+        && !build.function.vars.iter().any(|var| {
+            matches!(&var.variable, Variable::Register { root } if floats.contains(&root.as_str()))
+        });
+    Some(reads)
 }
 
 /// The argument registers the functions of one stored binary read, opened
@@ -632,6 +698,16 @@ impl StoredReads {
     /// reads, as a mask over [`argument_registers`]; see
     /// [`resolve_reads`].
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        if convention == CallConvention::Ppc32Sysv
+            && self.body(entry, convention).is_some_and(|reads| {
+                reads.whole
+                    && reads.direct == 0
+                    && reads.forwarded.is_empty()
+                    && reads.moved.is_empty()
+            })
+        {
+            return Some(NO_ARGUMENTS);
+        }
         resolve_reads(entry, |address| self.body(address, convention))
     }
 }
