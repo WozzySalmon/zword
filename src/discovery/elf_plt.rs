@@ -654,6 +654,7 @@ mod tests {
                     macho_prelinked_sections: false,
                     fileset_starts: None,
                     elf_unwind_row_interiors: false,
+                    power_seeds: false,
                 },
             );
             assert!(
@@ -686,6 +687,7 @@ mod tests {
                     macho_prelinked_sections: false,
                     fileset_starts: None,
                     elf_unwind_row_interiors: false,
+                    power_seeds: false,
                 },
             );
             let resolver = result

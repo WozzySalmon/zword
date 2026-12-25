@@ -6415,6 +6415,9 @@ fn prepare_sweep_plan<'a, T>(
                     // No plan leaves out a prologue pattern inside another
                     // unwind row: no function shows the code at it yet.
                     elf_unwind_row_interiors: false,
+                    // The sweeps zword 0.2.4 plans for PowerPC (v104) keep
+                    // their candidates.
+                    power_seeds: false,
                     user_starts: definitions.starts.clone(),
                     pe_any_size_runtime_table: profile.name
                         == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE,
