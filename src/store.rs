@@ -117,11 +117,23 @@ const MACHO_ACTION_PAD_ANALYZER: &str = concat!(identity_version!(), "+reachable
 const MACHO_CALLEE_WRITES_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v43");
 const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v28");
-const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
+const R5900_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
+/// PS2 R5900 graphs with jump-table recovery, fixed returning syscall set,
+/// and quiet `break` termination; v3: tables inside read-only ELF sections
+/// carry no writable-table assumption, jump-table settling never keeps an
+/// unverified table, and kernel calls that never return (`Exit`,
+/// `ExitThread`, ...) end their path without a warning.
+const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v4");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
-/// PowerPC ELF graphs (sweep profile v104).
-const POWER_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v38");
+/// PowerPC ELF graphs of sweep profile v104, which reach the analyzer as
+/// `AnalysisProfile::PrePeUnwindInCode`: no PowerPC switch tables.
+const POWER_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v38");
+/// PowerPC ELF and GameCube/Wii DOL graphs under `AnalysisProfile::Current`
+/// (sweep profile v129 and one-function commands): recovered PowerPC switch
+/// tables (`power_jump_table`), and DOL instruction text decoded with the
+/// Gekko/Broadway paired-single opcodes.
+const POWER_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-power-v2");
 /// MIPS32/MIPS64 ELF graphs (sweep profile v105).
 const MIPS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v39");
 /// SPARC ELF graphs (sweep profile v107).
@@ -708,6 +720,18 @@ fn analyzer_version(
     {
         return PE_I386_CALLER_CLEANUP_ANALYZER;
     }
+    if matches!(profile, AnalysisProfile::PrePeUnwindInCode)
+        && ((format == "elf" && crate::power::Variant::for_architecture(architecture).is_some())
+            || (format == crate::dol::FORMAT && architecture == crate::power::PPC32_ARCHITECTURE))
+    {
+        return POWER_LEGACY_ANALYZER;
+    }
+    if matches!(profile, AnalysisProfile::PreXbeKernelImports)
+        && format == "elf"
+        && architecture == crate::mips::R5900_ARCHITECTURE
+    {
+        return R5900_LEGACY_ANALYZER;
+    }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
         AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
@@ -739,8 +763,8 @@ fn analyzer_version(
         return RISCV_ANALYZER;
     }
     if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::power::Variant::for_architecture(architecture).is_some()
+        && ((format == "elf" && crate::power::Variant::for_architecture(architecture).is_some())
+            || (format == crate::dol::FORMAT && architecture == crate::power::PPC32_ARCHITECTURE))
     {
         return POWER_ANALYZER;
     }
@@ -4054,8 +4078,10 @@ fn current_manifest(
                     | MACHO_DYLINKER_TABLES_ANALYZER
                     | MACHO_BRANCH_PROOFS_ANALYZER
                     | XBE_KERNEL_IMPORT_ANALYZER
+                    | R5900_LEGACY_ANALYZER
                     | R5900_ANALYZER
                     | RISCV_ANALYZER
+                    | POWER_LEGACY_ANALYZER
                     | POWER_ANALYZER
                     | MIPS_ANALYZER
                     | SPARC_ANALYZER
@@ -6011,6 +6037,8 @@ mod derived {
         if encoded.manifest_digest != artifact_id {
             let alternatives: &[AnalysisProfile] = match encoded.manifest.analyzer_version.as_str()
             {
+                POWER_ANALYZER => &[AnalysisProfile::PrePeUnwindInCode],
+                R5900_ANALYZER => &[AnalysisProfile::PreXbeKernelImports],
                 FUNCTION_BOUNDS_ANALYZER
                     if graph.format == "macho" && graph.architecture == "x86_64" =>
                 {

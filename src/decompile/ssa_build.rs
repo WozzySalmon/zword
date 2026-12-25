@@ -6086,6 +6086,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => Some("mips64_r2"),
+        CallConvention::R5900Eabi64 => Some("r5900_r2"),
         CallConvention::GoInternalAmd64 => Some("rax"),
         // The runtime write barrier's buffer pointer.
         CallConvention::GoWriteBarrierAmd64 => Some("r11"),

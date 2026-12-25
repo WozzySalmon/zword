@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
-    PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    PackedBinaryOp, PowerFloatOp, RegisterName, RegisterSlice, SelectCondition, Value,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp,
+    register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -969,6 +970,84 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 self.pending.push(Pending::Flags(flags));
             }
+            Effect::R5900Float {
+                op,
+                destination,
+                sources,
+            } => {
+                let mut evaluated = Vec::with_capacity(sources.len());
+                for source in sources {
+                    evaluated.push(self.value(source)? as u32);
+                }
+                let Some(bits) = op.eval(&evaluated) else {
+                    return Err(Stop::Unmodeled(format!("malformed r5900_{}", op.name())));
+                };
+                self.write_slice(destination, u128::from(bits));
+            }
+            Effect::R5900Unaligned {
+                op,
+                address,
+                register,
+            } => {
+                if *register >= 32 || address.address_bits != 32 {
+                    return Err(Stop::Unmodeled("malformed R5900 unaligned transfer".into()));
+                }
+                let ea = (self.address(address)? as u32) as u64;
+                let width: usize = if op.is_64() { 8 } else { 4 };
+                let k = (ea & (width as u64 - 1)) as usize;
+                let aligned = ea & !(width as u64 - 1);
+                if op.is_store() {
+                    let source = if *register == 0 {
+                        0_u64
+                    } else {
+                        self.read(&Location::Register {
+                            slice: crate::ir::r5900_gpr_slice(*register, 64),
+                        })? as u64
+                    };
+                    let reg_bytes = source.to_le_bytes();
+                    if op.is_left() {
+                        let count = k + 1;
+                        for i in 0..count {
+                            self.store(
+                                aligned + i as u64,
+                                8,
+                                u128::from(reg_bytes[width - count + i]),
+                            )?;
+                        }
+                    } else {
+                        let count = width - k;
+                        for i in 0..count {
+                            self.store(ea + i as u64, 8, u128::from(reg_bytes[i]))?;
+                        }
+                    }
+                } else if *register != 0 {
+                    let prev = self.read(&Location::Register {
+                        slice: crate::ir::r5900_gpr_slice(*register, 64),
+                    })? as u64;
+                    let mut bytes = prev.to_le_bytes();
+                    if op.is_left() {
+                        let count = k + 1;
+                        for i in 0..count {
+                            bytes[width - count + i] = self.load(aligned + i as u64, 8)? as u8;
+                        }
+                    } else {
+                        let count = width - k;
+                        for i in 0..count {
+                            bytes[i] = self.load(ea + i as u64, 8)? as u8;
+                        }
+                    }
+                    let merged = u64::from_le_bytes(bytes);
+                    let final_val = if !op.is_64() && (op.is_left() || k == 0) {
+                        (merged as u32 as i32 as i64) as u64
+                    } else {
+                        merged
+                    };
+                    self.write_slice(
+                        &crate::ir::r5900_gpr_slice(*register, 64),
+                        u128::from(final_val),
+                    );
+                }
+            }
             Effect::X86BitCount {
                 op,
                 destination,
@@ -1330,6 +1409,48 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 *integer_bits,
                 *fractional_bits,
             )?,
+            Effect::PowerFloat {
+                op,
+                single,
+                operands,
+                destination,
+                cr_field,
+                duplicate_ps1,
+            } => self.power_float(
+                *op,
+                *single,
+                operands,
+                destination.as_ref(),
+                *cr_field,
+                *duplicate_ps1,
+            )?,
+            Effect::R5900Vector {
+                op,
+                mask,
+                destination,
+                sources,
+            } => {
+                if !crate::ir::r5900_vector_valid(*op, *mask, destination, sources) {
+                    return Err(Stop::Unmodeled("malformed R5900 vector effect".to_owned()));
+                }
+                let mut values = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let bits = crate::ir::r5900_vector_source_bits(source).unwrap_or(128);
+                    values.push((self.value(source)?, bits));
+                }
+                let old = self.machine.read_slice(destination);
+                let Some(result) = crate::ir::r5900_vector_eval(*op, *mask, old, &values) else {
+                    return Err(Stop::Unmodeled(format!("malformed r5900_v{}", op.name())));
+                };
+                self.write_slice(destination, result);
+            }
+            // The kernel call's trap, or the control register's bounded
+            // effects beside it, stop the emulator.
+            Effect::R5900System { source, .. } => {
+                if let Some(source) = source {
+                    self.value(source)?;
+                }
+            }
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "effect {} is not evaluated by the emulator",
@@ -2074,6 +2195,284 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         self.finish_float(destination, encoded)
     }
 
+    /// One PowerPC scalar floating-point effect. Results are those of the
+    /// Power ISA with FPSCR[RN] = 0 (round to nearest, ties to even), the
+    /// mode every ABI starts a program in: `mtfsf`/`mtfsb*` are not modelled
+    /// (they stay opaque), and the FPSCR status bits (FPRF, FX, VX*, ...)
+    /// are not written. Gekko/Broadway's rounding of FRC to 25 bits in
+    /// single-precision multiplies is not modelled either.
+    fn power_float(
+        &mut self,
+        op: PowerFloatOp,
+        single: bool,
+        operands: &[Value],
+        destination: Option<&Location>,
+        cr_field: Option<u8>,
+        duplicate_ps1: bool,
+    ) -> Result<(), Stop> {
+        self.notes.float = true;
+        if operands.len() != op.operand_count() {
+            return Err(Stop::Unmodeled(
+                "PowerPC float operand count mismatch".to_owned(),
+            ));
+        }
+        let mut raw = Vec::with_capacity(operands.len());
+        for operand in operands {
+            raw.push(self.value(operand)?);
+        }
+        let d = |index: usize| -> Result<f64, Stop> {
+            raw.get(index)
+                .map(|&v| f64::from_bits(v as u64))
+                .ok_or_else(|| Stop::Unmodeled("missing floating-point operand".to_owned()))
+        };
+        if let PowerFloatOp::CompareUnordered | PowerFloatOp::CompareOrdered = op {
+            let field = usize::from(cr_field.ok_or_else(|| {
+                Stop::Unmodeled("PowerPC float compare without CR field".to_owned())
+            })?);
+            if field >= 8 {
+                return Err(Stop::Unmodeled("PowerPC CR field out of range".to_owned()));
+            }
+            let (a, b) = (d(0)?, d(1)?);
+            let (lt, gt, eq, so) = if a.is_nan() || b.is_nan() {
+                (0u128, 0, 0, 1)
+            } else if a < b {
+                (1, 0, 0, 0)
+            } else if a > b {
+                (0, 1, 0, 0)
+            } else {
+                (0, 0, 1, 0)
+            };
+            let base = 4 * field;
+            self.write_root(crate::power_ir::CR_BITS[base], lt);
+            self.write_root(crate::power_ir::CR_BITS[base + 1], gt);
+            self.write_root(crate::power_ir::CR_BITS[base + 2], eq);
+            self.write_root(crate::power_ir::CR_BITS[base + 3], so);
+            return Ok(());
+        }
+        if let PowerFloatOp::NarrowSingleStore { big_endian }
+        | PowerFloatOp::PairedSingleStore { big_endian } = op
+        {
+            let bits = op.store_bits().unwrap_or(32);
+            let Some(Location::Memory {
+                address,
+                bits: stored_bits,
+            }) = destination
+            else {
+                return Err(Stop::Unmodeled(
+                    "PowerPC single store without memory destination".to_owned(),
+                ));
+            };
+            if *stored_bits != bits {
+                return Err(Stop::Unmodeled(
+                    "PowerPC single store of the wrong width".to_owned(),
+                ));
+            }
+            // Power ISA `stfs` (and each `psq_st` half under GQR0) narrows
+            // by bit-truncation without rounding, preserving signalling NaN
+            // payloads and denormalizing for exponents 874..=896.
+            let order = |word: u32| if big_endian { word.swap_bytes() } else { word };
+            let addr = self.address(address)?;
+            for (index, &value) in raw.iter().enumerate() {
+                let word = order(crate::ir::power_narrow_single(value as u64));
+                self.store(addr.wrapping_add(4 * index as u64), 32, u128::from(word))?;
+            }
+            return Ok(());
+        }
+        let Some(Location::Register { slice }) = destination else {
+            return Err(Stop::Unmodeled(
+                "PowerPC float effect without register destination".to_owned(),
+            ));
+        };
+        let encoded: u64 = match op {
+            // Power ISA `lfs` widens without quieting signalling NaNs.
+            PowerFloatOp::WidenSingle => crate::ir::power_widen_single(raw[0] as u32),
+            // A pure move: a NaN operand's bits pass through unchanged.
+            PowerFloatOp::Select => {
+                if d(0)? >= 0.0 {
+                    raw[1] as u64
+                } else {
+                    raw[2] as u64
+                }
+            }
+            PowerFloatOp::Negate => (raw[0] as u64) ^ (1u64 << 63),
+            PowerFloatOp::Abs => (raw[0] as u64) & !(1u64 << 63),
+            PowerFloatOp::NegateAbs => (raw[0] as u64) | (1u64 << 63),
+            PowerFloatOp::CopySign => {
+                ((raw[0] as u64) & (1u64 << 63)) | ((raw[1] as u64) & !(1u64 << 63))
+            }
+            PowerFloatOp::ToInt32 { signed, trunc } => {
+                let x = d(0)?;
+                let rounded = if trunc {
+                    x.trunc()
+                } else {
+                    x.round_ties_even()
+                };
+                if signed {
+                    let clamped = if rounded.is_nan() {
+                        i32::MIN
+                    } else if rounded >= f64::from(i32::MAX) {
+                        i32::MAX
+                    } else if rounded <= f64::from(i32::MIN) {
+                        i32::MIN
+                    } else {
+                        rounded as i32
+                    };
+                    u64::from(clamped as u32)
+                } else {
+                    let clamped = if rounded.is_nan() || rounded <= 0.0 {
+                        0u32
+                    } else if rounded >= f64::from(u32::MAX) {
+                        u32::MAX
+                    } else {
+                        rounded as u32
+                    };
+                    u64::from(clamped)
+                }
+            }
+            PowerFloatOp::ToInt64 { signed, trunc } => {
+                let x = d(0)?;
+                let rounded = if trunc {
+                    x.trunc()
+                } else {
+                    x.round_ties_even()
+                };
+                if signed {
+                    let clamped = if rounded.is_nan() {
+                        i64::MIN
+                    } else if rounded >= 9_223_372_036_854_775_808.0 {
+                        i64::MAX
+                    } else if rounded <= -9_223_372_036_854_775_808.0 {
+                        i64::MIN
+                    } else {
+                        rounded as i64
+                    };
+                    clamped as u64
+                } else if rounded.is_nan() || rounded <= 0.0 {
+                    0u64
+                } else if rounded >= 18_446_744_073_709_551_616.0 {
+                    u64::MAX
+                } else {
+                    rounded as u64
+                }
+            }
+            PowerFloatOp::FromInt64 { signed } => {
+                let v = raw[0] as u64;
+                let f = if single {
+                    f64::from(if signed { (v as i64) as f32 } else { v as f32 })
+                } else if signed {
+                    (v as i64) as f64
+                } else {
+                    v as f64
+                };
+                f.to_bits()
+            }
+            _ => {
+                // A NaN operand propagates: the first in the order FRA, FRB,
+                // FRC, quieted (and, for a single-precision result, cut to
+                // a single's 23 fraction bits). The operands are stored as
+                // the lifter lists them: `[fa, fb]`, `[fa, fc]` (multiply),
+                // `[fa, fc, fb]` (fused forms), or `[fb]`.
+                let priority: &[usize] = match op {
+                    PowerFloatOp::FusedMultiplyAdd
+                    | PowerFloatOp::FusedMultiplySubtract
+                    | PowerFloatOp::NegatedFusedMultiplyAdd
+                    | PowerFloatOp::NegatedFusedMultiplySubtract => &[0, 2, 1],
+                    _ => &[0, 1],
+                };
+                let propagated = priority
+                    .iter()
+                    .filter_map(|&index| raw.get(index).map(|&value| value as u64))
+                    .find(|&bits| f64::from_bits(bits).is_nan());
+                if let Some(nan) = propagated {
+                    let quiet = nan | (1 << 51);
+                    let rounds_single = single || op == PowerFloatOp::RoundSingle;
+                    if rounds_single {
+                        quiet & !((1_u64 << 29) - 1)
+                    } else {
+                        quiet
+                    }
+                } else {
+                    // Single-precision fused forms round once, from the exact
+                    // `a * c ± b` (`fused_single`); other single forms round the
+                    // double result, which is exact for one operation on
+                    // operands that are singles already.
+                    let fused = |a: f64, c: f64, b: f64| {
+                        if single {
+                            fused_single(a, c, b)
+                        } else {
+                            a.mul_add(c, b)
+                        }
+                    };
+                    let mut result = match op {
+                        PowerFloatOp::Add => d(0)? + d(1)?,
+                        PowerFloatOp::Subtract => d(0)? - d(1)?,
+                        PowerFloatOp::Multiply => d(0)? * d(1)?,
+                        PowerFloatOp::Divide => d(0)? / d(1)?,
+                        PowerFloatOp::FusedMultiplyAdd => fused(d(0)?, d(1)?, d(2)?),
+                        PowerFloatOp::FusedMultiplySubtract => fused(d(0)?, d(1)?, -d(2)?),
+                        PowerFloatOp::NegatedFusedMultiplyAdd => {
+                            let r = fused(d(0)?, d(1)?, d(2)?);
+                            if r.is_nan() { r } else { -r }
+                        }
+                        PowerFloatOp::NegatedFusedMultiplySubtract => {
+                            let r = fused(d(0)?, d(1)?, -d(2)?);
+                            if r.is_nan() { r } else { -r }
+                        }
+                        PowerFloatOp::SquareRoot => d(0)?.sqrt(),
+                        PowerFloatOp::ReciprocalEstimate => 1.0 / d(0)?,
+                        PowerFloatOp::ReciprocalSqrtEstimate => 1.0 / d(0)?.sqrt(),
+                        PowerFloatOp::RoundSingle => f64::from(d(0)? as f32),
+                        PowerFloatOp::RoundNearest => d(0)?.round(),
+                        PowerFloatOp::RoundZero => d(0)?.trunc(),
+                        PowerFloatOp::RoundPlusInf => d(0)?.ceil(),
+                        PowerFloatOp::RoundMinusInf => d(0)?.floor(),
+                        PowerFloatOp::WidenSingle
+                        | PowerFloatOp::NarrowSingleStore { .. }
+                        | PowerFloatOp::PairedSingleStore { .. }
+                        | PowerFloatOp::Select
+                        | PowerFloatOp::Negate
+                        | PowerFloatOp::Abs
+                        | PowerFloatOp::NegateAbs
+                        | PowerFloatOp::CopySign
+                        | PowerFloatOp::ToInt32 { .. }
+                        | PowerFloatOp::ToInt64 { .. }
+                        | PowerFloatOp::FromInt64 { .. }
+                        | PowerFloatOp::CompareUnordered
+                        | PowerFloatOp::CompareOrdered => unreachable!(),
+                    };
+                    if single && !result.is_nan() {
+                        result = f64::from(result as f32);
+                    }
+                    // No operand was a NaN: a NaN result is one the invalid
+                    // operation generates (`inf - inf`, `0 * inf`, `sqrt(-1)`),
+                    // the default quiet NaN.
+                    if result.is_nan() {
+                        PPC_DEFAULT_QNAN
+                    } else {
+                        result.to_bits()
+                    }
+                }
+            }
+        };
+        self.write_slice(slice, u128::from(encoded));
+        if duplicate_ps1 {
+            let Some(ps1) = crate::power_ir::ps1_root_for(&slice.root) else {
+                return Err(Stop::Unmodeled(
+                    "PowerPC duplicate_ps1 destination is not a ps0 FPR".to_owned(),
+                ));
+            };
+            self.write_slice(
+                &crate::ir::RegisterSlice {
+                    root: ps1.to_owned().into(),
+                    low_bit: 0,
+                    bits: 64,
+                },
+                u128::from(encoded),
+            );
+        }
+        Ok(())
+    }
+
     fn finish_float(
         &mut self,
         destination: Option<&RegisterSlice>,
@@ -2348,6 +2747,44 @@ fn fused(bits: u16, addend: f64, left: f64, right: f64) -> f64 {
     } else {
         left.mul_add(right, addend)
     }
+}
+
+/// The PowerPC default quiet NaN, the result of an invalid operation whose
+/// operands are not NaNs.
+const PPC_DEFAULT_QNAN: u64 = 0x7ff8_0000_0000_0000;
+
+/// `a * c + b` rounded once to single precision (`fmadds` and its forms),
+/// returned as the double that holds the single: the exact value is first
+/// rounded to double precision with round-to-odd, which a following
+/// round-to-nearest to 24 bits cannot round twice (53 >= 24 + 2).
+///
+/// The exact value is `p + pl + b` with `p + pl = a * c` (`pl` is the
+/// fused product's error, exact unless the product underflows); two
+/// error-free additions leave it as `u + tail` with `|tail|` below half an
+/// ulp of `u`, and an inexact `u` with an even significand moves one ulp
+/// toward the tail.
+fn fused_single(a: f64, c: f64, b: f64) -> f64 {
+    fn two_sum(x: f64, y: f64) -> (f64, f64) {
+        let sum = x + y;
+        let virtual_y = sum - x;
+        let virtual_x = sum - virtual_y;
+        (sum, (x - virtual_x) + (y - virtual_y))
+    }
+    let p = a * c;
+    let rounded = a.mul_add(c, b);
+    if !p.is_finite() || !rounded.is_finite() || rounded == 0.0 {
+        return f64::from(rounded as f32);
+    }
+    let pl = a.mul_add(c, -p);
+    let (s, e) = two_sum(p, b);
+    let (t, f) = two_sum(e, pl);
+    let (mut u, g) = two_sum(s, t);
+    let tail = g + f;
+    if tail != 0.0 && u.to_bits() & 1 == 0 && u.is_finite() {
+        let toward = if (tail > 0.0) == (u > 0.0) { 1 } else { -1_i64 };
+        u = f64::from_bits(u.to_bits().wrapping_add_signed(toward));
+    }
+    f64::from(u as f32)
 }
 
 fn round_f64(value: f64, round: Aarch64RoundingMode) -> Result<f64, Stop> {
@@ -2629,3 +3066,6 @@ fn effect_name(effect: &Effect) -> String {
 
 #[cfg(test)]
 mod width_tests;
+
+#[cfg(test)]
+mod power_float_tests;

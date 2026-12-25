@@ -26,6 +26,7 @@ use crate::{
     arm32::{ArmLocation, ArmMode},
     artifact::{self, FatSlice},
     cell_decode::CellIsa,
+    dol,
     dyld_cache::{self, DyldCacheBacking, DyldCacheStatus},
     dyld_sparse::SparseSource,
     go_pclntab,
@@ -210,6 +211,8 @@ struct ImageTables {
     /// See [`Image::elf_slot_definitions`].
     elf_slot_definitions: OnceLock<BTreeMap<u64, ElfSlotDefinition>>,
     checked_plt_slots: OnceLock<Range<u64>>,
+    /// See [`Image::power_small_data_bases`].
+    power_small_data: OnceLock<(Option<u64>, Option<u64>)>,
     /// The Go function table and the PE import index, parsed by the first
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
@@ -477,6 +480,12 @@ struct ElfMetadata {
     /// images keep `EI_OSABI` 0.
     openbsd_program_header: bool,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
+    /// R5900: address ranges of allocated, file-backed ELF sections without
+    /// `SHF_WRITE` (such as `.rodata`), minus any byte a writable allocated
+    /// section also covers. PS2 linkers often map `.text`, `.rodata`,
+    /// `.data` and `.bss` into one RWX LOAD segment, so segment flags alone
+    /// cannot show that a table is read-only.
+    r5900_readonly_ranges: Option<Vec<Range<u64>>>,
     cell_isa: Option<CellIsa>,
     cell_code_ranges: Option<Vec<Range<u64>>>,
     ppu_entry: Option<ps3_ppu::PpuDescriptor>,
@@ -840,6 +849,86 @@ impl<'a> ReadRef<'a> for &'a WindowedRead<'a> {
     }
 }
 
+pub(crate) fn dol_image_info(header: &dol::Header) -> ImageInfo {
+    let mut segments = Vec::with_capacity(header.sections.len() + usize::from(header.bss_size > 0));
+    for section in &header.sections {
+        let name = if section.executable {
+            format!(".text{}", section.index)
+        } else {
+            format!(".data{}", section.index)
+        };
+        segments.push(Segment {
+            name: Some(name),
+            address: section.address,
+            memory_size: section.size,
+            file_offset: section.file_offset,
+            file_size: section.size,
+            readable: true,
+            writable: !section.executable,
+            executable: section.executable,
+        });
+    }
+    if header.bss_size > 0 {
+        // Metrowerks-linked DOLs often declare a single BSS span covering
+        // `.bss`, `.sdata`, `.sbss`, `.sdata2`, and `.sbss2`, enclosing
+        // file-backed data sections. Subtract all declared sections so
+        // mapped reads into `.sdata`/`.sdata2` never intersect a file-less
+        // `.bss` segment.
+        let mut occupied: Vec<(u64, u64)> = header
+            .sections
+            .iter()
+            .map(|s| (s.address, s.address.saturating_add(s.size)))
+            .collect();
+        occupied.sort_unstable();
+        let bss_start = header.bss_address;
+        let bss_end = bss_start.saturating_add(header.bss_size);
+        let mut cursor = bss_start;
+        let mut pieces = Vec::new();
+        for (sec_start, sec_end) in occupied {
+            if sec_end <= cursor {
+                continue;
+            }
+            if sec_start >= bss_end {
+                break;
+            }
+            if sec_start > cursor {
+                pieces.push((cursor, sec_start - cursor));
+            }
+            cursor = cursor.max(sec_end);
+        }
+        if cursor < bss_end {
+            pieces.push((cursor, bss_end - cursor));
+        }
+        for (idx, (addr, size)) in pieces.into_iter().enumerate() {
+            let name = if idx == 0 {
+                ".bss".to_owned()
+            } else {
+                format!(".bss{idx}")
+            };
+            segments.push(Segment {
+                name: Some(name),
+                address: addr,
+                memory_size: size,
+                file_offset: 0,
+                file_size: 0,
+                readable: true,
+                writable: true,
+                executable: false,
+            });
+        }
+    }
+    ImageInfo {
+        format: dol::FORMAT.to_owned(),
+        architecture: dol::ARCHITECTURE.to_owned(),
+        entry: Some(header.entry),
+        segments,
+        cli_directory: None,
+        encryption: None,
+        architecture_variant: None,
+        armv7_macho_entry: None,
+    }
+}
+
 pub(crate) fn xbe_image_info(header: &xbe::XbeInfo) -> ImageInfo {
     let header_segment = Segment {
         name: Some("XBE headers".to_owned()),
@@ -1121,6 +1210,26 @@ impl Image {
         } else {
             coff_object_kind(&mut source)?
         };
+        let dol_header = if &magic == b"\x7fELF"
+            || psx_exe
+            || &magic == xbe::MAGIC
+            || coff_object.is_some()
+            || magic.starts_with(b"MZ")
+            || matches!(
+                &magic,
+                b"\xfe\xed\xfa\xce"
+                    | b"\xce\xfa\xed\xfe"
+                    | b"\xfe\xed\xfa\xcf"
+                    | b"\xcf\xfa\xed\xfe"
+                    | b"\xca\xfe\xba\xbe"
+                    | b"\xbe\xba\xfe\xca"
+                    | b"\xca\xfe\xba\xbf"
+                    | b"\xbf\xba\xfe\xca"
+            ) {
+            None
+        } else {
+            dol_header_probe(&mut source)?
+        };
         let (info, mut elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
             let (info, elf_metadata) = parse_elf(&mut source)?;
             if info.architecture == crate::mips::R5900_ARCHITECTURE
@@ -1215,6 +1324,17 @@ impl Image {
             );
             (
                 ne_image_info(&module),
+                ElfMetadata::default(),
+                BTreeSet::new(),
+            )
+        } else if let Some(header) = dol_header {
+            open_warnings.push(
+                "the DOL header declares code, data, and BSS sections and an entry point without \
+                 function symbols"
+                    .to_owned(),
+            );
+            (
+                dol_image_info(&header),
                 ElfMetadata::default(),
                 BTreeSet::new(),
             )
@@ -3674,24 +3794,60 @@ impl Image {
         })
     }
 
-    /// MIPS32/MIPS64: the value non-PIC code finds in `$gp` (and PIC code
-    /// computes): the `_gp` symbol, else the `.got` address plus 0x7ff0 (the
-    /// SYSV MIPS ABI's convention). Inferred from the tables; `None` without
-    /// them.
+    /// GameCube/Wii DOL: the small-data bases `(r13, r2)` (`_SDA_BASE_` and
+    /// `_SDA2_BASE_`) the entry sets up (`dol::small_data_bases`). Inferred
+    /// from the entry code; `(None, None)` for other images.
+    pub(crate) fn power_small_data_bases(&self) -> (Option<u64>, Option<u64>) {
+        if self.info.format != crate::dol::FORMAT
+            || self.info.architecture != crate::power::PPC32_ARCHITECTURE
+        {
+            return (None, None);
+        }
+        *self
+            .function_evidence
+            .tables
+            .power_small_data
+            .get_or_init(|| {
+                let Some(entry) = self.info.entry else {
+                    return (None, None);
+                };
+                let read_word = |address: u64| {
+                    let bytes = self.read_code(address, 4).ok()?;
+                    Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
+                };
+                // A base addresses `base - 0x8000 .. base + 0x8000`.
+                let in_memory = |base: u64| {
+                    let low = base.saturating_sub(0x8000);
+                    let high = base.saturating_add(0x8000);
+                    self.info.segments.iter().any(|segment| {
+                        segment.memory_size != 0
+                            && segment.address < high
+                            && low < segment.address.saturating_add(segment.memory_size)
+                    })
+                };
+                crate::dol::small_data_bases(entry, read_word, in_memory)
+            })
+    }
+
+    /// MIPS32/MIPS64/R5900: the value non-PIC code finds in `$gp` (and PIC code
+    /// computes): the `_gp` symbol, else the `.reginfo` `ri_gp_value` word, else
+    /// the `.got` address plus 0x7ff0 (the SYSV MIPS ABI's convention). Inferred
+    /// from the tables; `None` without them.
     pub(crate) fn mips_gp(&self) -> Option<u64> {
         self.mips_gp_and_got().0
     }
 
-    /// MIPS32/MIPS64: the `.got` section's address range.
+    /// MIPS32/MIPS64/R5900: the `.got` section's address range.
     pub(crate) fn mips_got(&self) -> Option<(u64, u64)> {
         self.mips_gp_and_got().1
     }
 
     fn mips_gp_and_got(&self) -> (Option<u64>, Option<(u64, u64)>) {
-        let Some(variant) = crate::mips64::Variant::for_architecture(&self.info.architecture)
-        else {
+        let variant = crate::mips64::Variant::for_architecture(&self.info.architecture);
+        let r5900 = self.info.architecture == crate::mips::R5900_ARCHITECTURE;
+        if variant.is_none() && !r5900 {
             return (None, None);
-        };
+        }
         if !self.elf_metadata.linked_sections {
             return (None, None);
         }
@@ -3709,13 +3865,31 @@ impl Image {
                         let start = section.address();
                         Some((start, start.checked_add(section.size())?))
                     });
+                let reginfo_gp = if r5900 {
+                    object
+                        .sections()
+                        .find(|section| section.name_bytes().ok() == Some(b".reginfo"))
+                        .and_then(|section| {
+                            let data = section.data().ok()?;
+                            let word: [u8; 4] = data.get(20..24)?.try_into().ok()?;
+                            let value = u32::from_le_bytes(word);
+                            (value != 0).then(|| u64::from(value))
+                        })
+                } else {
+                    None
+                };
+                let wrap = |gp: u64| match variant {
+                    Some(v) => v.wrap(gp),
+                    None => gp & 0xffff_ffff,
+                };
                 let gp = object
                     .symbols()
                     .take(1 << 20)
                     .find(|symbol| symbol.name_bytes().ok() == Some(b"_gp"))
                     .map(|symbol| symbol.address())
+                    .or(reginfo_gp)
                     .or_else(|| got.map(|(start, _)| start.wrapping_add(0x7ff0)))
-                    .map(|gp| variant.wrap(gp));
+                    .map(wrap);
                 Some((gp, got))
             };
             read().unwrap_or((None, None))
@@ -3724,6 +3898,21 @@ impl Image {
 
     pub(crate) fn r5900_code_ranges(&self) -> Option<&[Range<u64>]> {
         self.elf_metadata.r5900_code_ranges.as_deref()
+    }
+
+    /// Whether `start..end` lies inside one read-only allocated ELF section
+    /// range (such as `.rodata`) that no writable section overlaps.
+    pub(crate) fn r5900_readonly_section_contains(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self
+                .elf_metadata
+                .r5900_readonly_ranges
+                .as_deref()
+                .is_some_and(|ranges| {
+                    ranges
+                        .get(ranges.partition_point(|range| range.end <= start))
+                        .is_some_and(|range| range.start <= start && end <= range.end)
+                })
     }
 
     pub(crate) fn r5900_elf_flags(&self) -> Option<u32> {
@@ -6258,6 +6447,44 @@ impl Image {
         len: usize,
         use_fixups: bool,
     ) -> Result<(u64, Vec<u8>)> {
+        if self.info.format == crate::dol::FORMAT {
+            // A DOL is loaded as stored: no relocation or fixup changes a
+            // file-backed byte.
+            if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+                bail!("invalid static DOL table size");
+            }
+            let mapped = self.read_mapped_bytes(address, len)?;
+            return Ok((mapped.file_offset, mapped.bytes));
+        }
+        if self.info.format == "elf" && self.info.architecture == crate::power::PPC32_ARCHITECTURE {
+            // A linked 32-bit PowerPC image without an interpreter or
+            // dynamic relocation regions: its read-only rows hold their
+            // final values.
+            if !self.elf_metadata.linked_sections
+                || !self.elf_metadata.dynamic_regions.is_empty()
+                || self.elf_metadata.has_interpreter
+            {
+                bail!("static PowerPC table reads require a linked image without a loader");
+            }
+            if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+                bail!("invalid static ELF data size");
+            }
+            let end = address
+                .checked_add(len as u64)
+                .context("ELF data address overflow")?;
+            let mut overlapping = self.info.segments.iter().filter(|segment| {
+                address.max(segment.address)
+                    < end.min(segment.address.saturating_add(segment.memory_size))
+            });
+            let segment = overlapping
+                .next()
+                .context("ELF data lacks a LOAD mapping")?;
+            if !segment.readable || segment.writable || overlapping.next().is_some() {
+                bail!("ELF data lacks a unique read-only LOAD mapping");
+            }
+            let mapped = self.read_mapped_bytes(address, len)?;
+            return Ok((mapped.file_offset, mapped.bytes));
+        }
         if self.info.format == "elf" {
             return self.read_static_elf_data(address, len);
         }
@@ -6381,6 +6608,44 @@ impl Image {
             .read_bytes_at(offset, size)
             .map_err(|_| anyhow!("reading PE table bytes"))?;
         Ok((offset, bytes.to_vec()))
+    }
+
+    /// Read file-backed static jump-table bytes from a linked PS2 R5900 ELF32
+    /// executable (`ET_EXEC`, enforced by `is_r5900_elf_header`, no dynamic
+    /// loader). Returns `(file_offset, bytes, segment_writable)`.
+    pub(crate) fn read_r5900_static_table(
+        &self,
+        address: u64,
+        len: usize,
+    ) -> Result<(u64, Vec<u8>, bool)> {
+        if self.info.format != "elf"
+            || self.info.architecture != crate::mips::R5900_ARCHITECTURE
+            || !self.elf_metadata.dynamic_regions.is_empty()
+            || self.elf_metadata.has_interpreter
+        {
+            bail!("R5900 static table reads require a static ELF32 R5900 executable");
+        }
+        if !(4..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+            bail!("invalid R5900 static table size");
+        }
+        let size = len as u64;
+        let end = address
+            .checked_add(size)
+            .context("R5900 table address overflow")?;
+        let mut overlapping = self.info.segments.iter().filter(|segment| {
+            address.max(segment.address)
+                < end.min(segment.address.saturating_add(segment.memory_size))
+        });
+        let segment = overlapping
+            .next()
+            .context("R5900 table lacks a LOAD mapping")?;
+        if !segment.readable || overlapping.next().is_some() {
+            bail!("R5900 table lacks a unique readable LOAD mapping");
+        }
+        let offset = segment_file_offset(segment, address, size)
+            .context("R5900 table lacks a complete file-backed LOAD mapping")?;
+        let writable = segment.writable && !self.r5900_readonly_section_contains(address, end);
+        Ok((offset, self.read_elf_metadata(address, size)?, writable))
     }
 
     /// Reads the on-disk bytes and their file offset under the ELF loader model
@@ -10258,6 +10523,18 @@ fn coff_object_kind(source: &mut ImageInput) -> Result<Option<crate::coff_obj::C
     Ok(crate::coff_obj::probe(&head[..read], length))
 }
 
+/// Structurally probe a GameCube/Wii `.dol` executable header.
+fn dol_header_probe(source: &mut ImageInput) -> Result<Option<dol::Header>> {
+    let length = source.len()?;
+    if length < dol::HEADER_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut head = [0u8; dol::HEADER_SIZE];
+    source.seek(SeekFrom::Start(0))?;
+    source.read_exact(&mut head)?;
+    Ok(dol::probe(&head, length))
+}
+
 /// The open warning of a relocatable ELF object read as it is stored.
 fn raw_relocatable_warning(source: &mut ImageInput) -> Result<Option<String>> {
     let mut head = [0u8; 20];
@@ -11606,6 +11883,10 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         elf_metadata.r5900_code_ranges =
             r5900_elf_code_ranges(file, &segments, false).ok().flatten();
     }
+    if r5900 && section_offset != 0 {
+        elf_metadata.r5900_readonly_ranges =
+            r5900_elf_readonly_ranges(file, &segments).ok().flatten();
+    }
     let mut display_entry = (entry != 0).then_some(entry);
     if power == Some(crate::power::Variant::Ppc64) {
         // The ABI field of `e_flags` says ELFv1 (1) or ELFv2 (2), but some
@@ -11749,11 +12030,16 @@ fn r5900_elf_code_ranges(
     let mut sections = object
         .sections()
         .filter_map(|section| {
+            let name = section.name_bytes().ok()?;
             if abi2 {
-                let name = section.name_bytes().ok()?;
                 if !matches!(name, b".init" | b".text" | b".fini") && !name.starts_with(b".text.") {
                     return None;
                 }
+            } else if name == b".vutext"
+                || name.starts_with(b".vutext.")
+                || name.starts_with(b".DVP.")
+            {
+                return None;
             }
             executable.get(&section.index().0).copied()
         })
@@ -11763,6 +12049,95 @@ fn r5900_elf_code_ranges(
     Ok(merge_instruction_ranges(
         sections.into_iter().map(|(start, end)| start..end),
     ))
+}
+
+/// Address ranges of R5900 ELF sections that are allocated, file-backed
+/// (`SHT_PROGBITS`), not writable, and whose file bytes are exactly the
+/// bytes of the LOAD segment that maps them. Bytes that any writable
+/// allocated section also covers are removed.
+fn r5900_elf_readonly_ranges(
+    file: &ImageInput,
+    segments: &[Segment],
+) -> Result<Option<Vec<Range<u64>>>> {
+    let cache = object::read::ReadCache::new(file.try_clone()?);
+    let bounded = BoundedObjectRead::new(&cache, None);
+    let object = object::File::parse(&bounded)?;
+    let mut readonly = Vec::new();
+    let mut writable = Vec::new();
+    for (count, section) in object.sections().enumerate() {
+        if count == 16_384 {
+            bail!("ELF section table exceeds R5900 section limits");
+        }
+        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+            continue;
+        };
+        if !sh_flags.contains(elf::SHF_ALLOC) || sh_flags.contains(elf::SHF_COMPRESSED) {
+            continue;
+        }
+        let start = section.address();
+        let Some(end) = start
+            .checked_add(section.size())
+            .filter(|_| section.size() != 0)
+        else {
+            continue;
+        };
+        if sh_flags.contains(elf::SHF_WRITE)
+            || section.kind() != object::SectionKind::ReadOnlyData
+                && section.kind() != object::SectionKind::ReadOnlyString
+                && section.kind() != object::SectionKind::Text
+        {
+            // Writable, uninitialized, or of an unknown kind: never
+            // read-only evidence, and any overlap cancels read-only bytes.
+            writable.push(start..end);
+            continue;
+        }
+        let Some((file_offset, file_size)) = section.file_range() else {
+            writable.push(start..end);
+            continue;
+        };
+        let mapped = file_size == section.size()
+            && segments.iter().any(|segment| {
+                segment.readable
+                    && start.checked_sub(segment.address).is_some_and(|delta| {
+                        end - segment.address <= segment.file_size.min(segment.memory_size)
+                            && segment.file_offset.checked_add(delta) == Some(file_offset)
+                    })
+            });
+        if mapped {
+            readonly.push(start..end);
+        } else {
+            writable.push(start..end);
+        }
+    }
+    readonly.sort_unstable_by_key(|range| (range.start, range.end));
+    let Some(merged) = merge_instruction_ranges(readonly) else {
+        return Ok(None);
+    };
+    let mut ranges = Vec::new();
+    for range in merged {
+        let mut pieces = vec![range];
+        for cut in &writable {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| {
+                    if cut.end <= piece.start || cut.start >= piece.end {
+                        return vec![piece];
+                    }
+                    let mut left = Vec::new();
+                    if piece.start < cut.start {
+                        left.push(piece.start..cut.start);
+                    }
+                    if cut.end < piece.end {
+                        left.push(cut.end..piece.end);
+                    }
+                    left
+                })
+                .collect();
+        }
+        ranges.extend(pieces);
+    }
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    Ok((!ranges.is_empty()).then_some(ranges))
 }
 
 fn merge_instruction_ranges(

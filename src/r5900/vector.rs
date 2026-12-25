@@ -432,9 +432,8 @@ fn vector_extended(
                 format!("$Q, $vf{fs}{fs_component}, $vf{ft}{ft_component}"),
             )
         }
-        0x3bd if fs == 0 && mask & 3 == 1 => {
-            ("vsqrt".to_owned(), format!("$Q, $vf{ft}{ft_component}"))
-        }
+        0x3bd if fs == 0 => ("vsqrt".to_owned(), format!("$Q, $vf{ft}{ft_component}")),
+        0x3bf if w.0 == 0x4a00_03bf => return Some(effect("vwaitq".to_owned(), 0, 0)),
         0x3fc if ft < 16 && mask < 4 => (
             "vmtir".to_owned(),
             format!("$vi{ft}, $vf{fs}{fs_component}"),

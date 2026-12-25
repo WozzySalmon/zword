@@ -1445,6 +1445,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => super::abi::MIPS_N64.int_args,
+        CallConvention::R5900Eabi64 => super::abi::R5900_EABI64.int_args,
         // Go's register ABI (`ABIInternal`, Go 1.17 and later): the integer
         // argument registers in assignment order, as the Go internal ABI
         // specification lists them.

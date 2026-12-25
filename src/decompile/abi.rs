@@ -59,19 +59,22 @@ pub enum DataModel {
     Llp64,
     /// 32-bit `long` and pointers.
     Ilp32,
+    /// 32-bit `int` and pointers with 64-bit `long` (PlayStation 2 EE-GCC
+    /// and the Sony SDK headers: `sizeof(long) == 8` on 64-bit GPRs).
+    Ilp32Long64,
 }
 
 impl DataModel {
     pub const fn pointer_bytes(self) -> u8 {
         match self {
             Self::Lp64 | Self::Llp64 => 8,
-            Self::Ilp32 => 4,
+            Self::Ilp32 | Self::Ilp32Long64 => 4,
         }
     }
 
     pub const fn long_bytes(self) -> u8 {
         match self {
-            Self::Lp64 => 8,
+            Self::Lp64 | Self::Ilp32Long64 => 8,
             Self::Llp64 | Self::Ilp32 => 4,
         }
     }
@@ -81,6 +84,7 @@ impl DataModel {
             Self::Lp64 => "lp64",
             Self::Llp64 => "llp64",
             Self::Ilp32 => "ilp32",
+            Self::Ilp32Long64 => "ilp32_long64",
         }
     }
 }
@@ -158,10 +162,12 @@ pub enum AbiId {
     MipsN32,
     /// Scalar subset of MIPS N64 (either byte order).
     MipsN64,
+    /// PlayStation 2 Emotion Engine (R5900) EABI64.
+    R5900Eabi64,
 }
 
 impl AbiId {
-    pub const ALL: [AbiId; 23] = [
+    pub const ALL: [AbiId; 24] = [
         Self::SysvAmd64,
         Self::MicrosoftX64,
         Self::Aapcs64,
@@ -185,6 +191,7 @@ impl AbiId {
         Self::Mips32O32,
         Self::MipsN32,
         Self::MipsN64,
+        Self::R5900Eabi64,
     ];
 
     pub const fn model(self) -> &'static AbiModel {
@@ -212,6 +219,7 @@ impl AbiId {
             Self::Mips32O32 => &MIPS32_O32,
             Self::MipsN32 => &MIPS_N32,
             Self::MipsN64 => &MIPS_N64,
+            Self::R5900Eabi64 => &R5900_EABI64,
         }
     }
 
@@ -248,10 +256,11 @@ impl AbiId {
             ("pe", _) if arm32 => Some(Self::Aapcs32Vfp),
             ("elf" | "macho", _) if arm32 => Some(Self::Aapcs32),
             ("elf" | "ps-x-exe", "mipsel") => Some(Self::MipsO32),
+            ("elf", crate::mips::R5900_ARCHITECTURE) => Some(Self::R5900Eabi64),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64d),
             ("elf", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
             ("elf", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
-            ("elf", crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
+            ("elf" | crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", crate::sparc::SPARC32_ARCHITECTURE) => Some(Self::Sparc32),
             ("elf", crate::sparc::SPARC64_ARCHITECTURE) => Some(Self::Sparc64),
             ("elf", architecture) => {
@@ -767,6 +776,75 @@ pub static MIPS_N64: AbiModel = AbiModel {
     paired_slots: false,
     stack_packing: StackPacking::Slots,
     variadic: VariadicRule::FloatsAsIntegers,
+};
+
+/// PlayStation 2 Emotion Engine (R5900) EABI64: 8 integer argument registers
+/// (`$a0-$a7` = `$4-$11`), 8 single-precision float argument registers
+/// (`$f12-$f19`), `$v0-$v1`/`$f0` return registers, and `$s0-$s7`, `$gp`, `$sp`,
+/// `$fp`, `$f20-$f31` callee-saved.
+pub static R5900_EABI64: AbiModel = AbiModel {
+    id: AbiId::R5900Eabi64,
+    name: "r5900_eabi64",
+    data_model: DataModel::Ilp32Long64,
+    int_args: &[
+        "r5900_r4",
+        "r5900_r5",
+        "r5900_r6",
+        "r5900_r7",
+        "r5900_r8",
+        "r5900_r9",
+        "r5900_r10",
+        "r5900_r11",
+    ],
+    fp_args: &[
+        "r5900_f12",
+        "r5900_f13",
+        "r5900_f14",
+        "r5900_f15",
+        "r5900_f16",
+        "r5900_f17",
+        "r5900_f18",
+        "r5900_f19",
+    ],
+    int_ret: &["r5900_r2", "r5900_r3"],
+    fp_ret: &["r5900_f0"],
+    preserved: &[
+        "r5900_r16",
+        "r5900_r17",
+        "r5900_r18",
+        "r5900_r19",
+        "r5900_r20",
+        "r5900_r21",
+        "r5900_r22",
+        "r5900_r23",
+        "r5900_r28",
+        "r5900_r29",
+        "r5900_r30",
+        "r5900_f20",
+        "r5900_f21",
+        "r5900_f22",
+        "r5900_f23",
+        "r5900_f24",
+        "r5900_f25",
+        "r5900_f26",
+        "r5900_f27",
+        "r5900_f28",
+        "r5900_f29",
+        "r5900_f30",
+        "r5900_f31",
+    ],
+    partially_preserved: &[],
+    indirect_result: None,
+    extra_inputs: &[],
+    stack_pointer: "r5900_r29",
+    return_address_bytes: 0,
+    stack_arg_base: 0,
+    stack_slot: 8,
+    shadow: 0,
+    callee_pops: false,
+    paired_slots: false,
+    stack_packing: StackPacking::Slots,
+    variadic: VariadicRule::SameAsNamed,
 };
 
 /// MIPS N32: N64's registers and slots with 32-bit pointers; the even
@@ -1462,6 +1540,7 @@ pub fn assign(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         AbiId::Sparc32 | AbiId::Sparc64 => sparc(model, shape),
         AbiId::Mips32O32 => mips_o32(model, shape),
         AbiId::MipsN32 | AbiId::MipsN64 => mips_n64(model, shape),
+        AbiId::R5900Eabi64 => r5900_eabi(model, shape),
     };
     let incomplete = out.params.iter().any(|param| {
         !param.certain
@@ -1626,6 +1705,70 @@ fn mips_n64(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         .map(|kind| {
             RetLoc::Regs(RegList::one(match kind {
                 ParamKind::Float { .. } => model.fp_ret[0],
+                _ => model.int_ret[0],
+            }))
+        })
+        .collect();
+    finish(model, params, results, &stack)
+}
+
+/// Scalar arguments of PlayStation 2 R5900 EABI64 (single-float COP1):
+/// integers of up to 8 bytes, 64-bit `double` (passed in GPRs by EE-GCC),
+/// and unnamed variadic arguments consume `$a0..$a7` with their own counter;
+/// named single-precision `float` arguments consume `$f12..$f19` with a
+/// separate counter; overflow uses 8-byte stack slots.
+fn r5900_eabi(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
+    let width = model.data_model.pointer_bytes().max(8);
+    let scalar = |kind: &ParamKind| match kind {
+        ParamKind::Integer { bytes } => (1..=8).contains(bytes),
+        ParamKind::Float { bytes: 4 | 8 } => true,
+        _ => false,
+    };
+    if !shape.params.iter().chain(shape.results).all(scalar) {
+        return unsupported(
+            model.id,
+            shape,
+            "R5900 EABI64 model covers only scalar integers up to 8 bytes, float and double",
+        );
+    }
+    let mut gpr = 0_usize;
+    let mut fpr = 0_usize;
+    let mut stack = Stack::new(model);
+    let params = shape
+        .params
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let named = shape.variadic_from.is_none_or(|first| index < first);
+            let place = match kind {
+                ParamKind::Float { bytes: 4 } if named => {
+                    if fpr < model.fp_args.len() {
+                        let reg = model.fp_args[fpr];
+                        fpr += 1;
+                        Place::Regs(RegList::one(reg))
+                    } else {
+                        Place::Stack(stack.push(u32::from(width), u32::from(width)))
+                    }
+                }
+                _ => {
+                    if gpr < model.int_args.len() {
+                        let reg = model.int_args[gpr];
+                        gpr += 1;
+                        Place::Regs(RegList::one(reg))
+                    } else {
+                        Place::Stack(stack.push(u32::from(width), u32::from(width)))
+                    }
+                }
+            };
+            direct(place, true)
+        })
+        .collect();
+    let results = shape
+        .results
+        .iter()
+        .map(|kind| {
+            RetLoc::Regs(RegList::one(match kind {
+                ParamKind::Float { bytes: 4 } => model.fp_ret[0],
                 _ => model.int_ret[0],
             }))
         })
@@ -2662,7 +2805,7 @@ mod tests {
     use super::*;
     use crate::ir::CallConvention;
 
-    fn ir_pairs() -> [(CallConvention, &'static AbiModel); 15] {
+    fn ir_pairs() -> [(CallConvention, &'static AbiModel); 16] {
         [
             (CallConvention::Sparc32, &SPARC32),
             (CallConvention::Sparc64, &SPARC64),
@@ -2673,6 +2816,7 @@ mod tests {
             (CallConvention::Mips32O32, &MIPS32_O32),
             (CallConvention::MipsN32, &MIPS_N32),
             (CallConvention::MipsN64, &MIPS_N64),
+            (CallConvention::R5900Eabi64, &R5900_EABI64),
             (CallConvention::SysvAmd64, &SYSV_AMD64),
             (CallConvention::MicrosoftX64, &MICROSOFT_X64),
             (CallConvention::Aapcs64, &AAPCS64),
@@ -2731,7 +2875,9 @@ mod tests {
                     .map(|name| format!("{prefix}{}", &name["sparc_".len()..])),
             );
         }
-        for prefix in ["mips32_r", "mips32_f", "mips64_r", "mips64_f"] {
+        for prefix in [
+            "mips32_r", "mips32_f", "mips64_r", "mips64_f", "r5900_r", "r5900_f",
+        ] {
             universe.extend((0..32).map(|n| format!("{prefix}{n}")));
         }
         universe.extend(
@@ -2756,8 +2902,8 @@ mod tests {
     fn every_id_resolves_to_its_own_model() {
         for id in AbiId::ALL {
             assert_eq!(id.model().id, id);
-            // N32: 32-bit pointers in 8-byte argument slots.
-            if id == AbiId::MipsN32 {
+            // N32 and PS2 EABI64: 32-bit pointers in 8-byte argument slots.
+            if matches!(id, AbiId::MipsN32 | AbiId::R5900Eabi64) {
                 continue;
             }
             assert_eq!(
@@ -2817,5 +2963,58 @@ mod tests {
             assert!(matches!(assigned.status, AssignStatus::Unsupported(_)));
             assert_eq!(assigned.params, [ParamLoc::UNKNOWN; 2]);
         }
+    }
+
+    #[test]
+    fn r5900_eabi64_has_32_bit_pointers_and_64_bit_long() {
+        let model = AbiId::R5900Eabi64.model().data_model;
+        assert_eq!(model, DataModel::Ilp32Long64);
+        assert_eq!(model.pointer_bytes(), 4);
+        assert_eq!(model.long_bytes(), 8);
+        assert_eq!(model.name(), "ilp32_long64");
+        use crate::decompile::protos::IntKind;
+        assert_eq!(IntKind::Int.bytes(model), 4);
+        assert_eq!(IntKind::Long.bytes(model), 8);
+        assert_eq!(IntKind::UnsignedLong.bytes(model), 8);
+        assert_eq!(IntKind::LongLong.bytes(model), 8);
+        assert_eq!(IntKind::IntPtr.bytes(model), 4);
+        // Other 32-bit models keep a 32-bit `long`.
+        assert_eq!(DataModel::Ilp32.long_bytes(), 4);
+        assert_eq!(AbiId::MipsO32.model().data_model.long_bytes(), 4);
+    }
+
+    #[test]
+    fn r5900_eabi_uses_separate_gpr_fpr_counters_and_puts_doubles_in_gprs() {
+        let f32_p = ParamKind::Float { bytes: 4 };
+        let f64_p = ParamKind::Float { bytes: 8 };
+        let i32_p = ParamKind::Integer { bytes: 4 };
+        // void f(float x, int a, float y, double d, ... /* float v */) -> float
+        let assigned = assign(
+            &R5900_EABI64,
+            &CallShape {
+                params: &[f32_p, i32_p, f32_p, f64_p, f32_p],
+                results: &[f32_p],
+                variadic_from: Some(4),
+            },
+        );
+        assert_eq!(assigned.status, AssignStatus::Complete);
+        assert_eq!(assigned.params[0].place.registers(), &["r5900_f12"]);
+        assert_eq!(assigned.params[1].place.registers(), &["r5900_r4"]);
+        assert_eq!(assigned.params[2].place.registers(), &["r5900_f13"]);
+        assert_eq!(assigned.params[3].place.registers(), &["r5900_r5"]);
+        assert_eq!(assigned.params[4].place.registers(), &["r5900_r6"]);
+        assert_eq!(assigned.results, [RetLoc::Regs(RegList::one("r5900_f0"))]);
+
+        // Returning double goes in $v0 (r5900_r2), not $f0.
+        let double_ret = assign(
+            &R5900_EABI64,
+            &CallShape {
+                params: &[f64_p],
+                results: &[f64_p],
+                variadic_from: None,
+            },
+        );
+        assert_eq!(double_ret.params[0].place.registers(), &["r5900_r4"]);
+        assert_eq!(double_ret.results, [RetLoc::Regs(RegList::one("r5900_r2"))]);
     }
 }

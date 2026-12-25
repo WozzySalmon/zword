@@ -136,6 +136,7 @@ pub mod img4_decode;
 pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
+mod dol;
 pub mod firmware_base;
 pub mod i64;
 pub mod iboot;
@@ -209,6 +210,7 @@ pub mod pe_resource_links;
 pub mod pe_resources;
 pub mod quick_refs;
 mod r5900;
+mod r5900_jump_table;
 pub mod raw_firmware;
 pub mod raw_firmware_cli;
 #[cfg(test)]
@@ -270,6 +272,7 @@ pub mod debugger;
 // More processors: PowerPC (batch 10b, procs track).
 mod power;
 mod power_ir;
+mod power_jump_table;
 
 // Patching a binary (batch 10b, patch track).
 // Uses FFI the standard library does not cover (SUP-A1).

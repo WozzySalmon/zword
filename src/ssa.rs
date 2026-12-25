@@ -907,6 +907,78 @@ fn effect_access(
                 access.writes = Writes::One(register(&r5900_gpr_slice(*gpr, 128).root));
             }
         }
+        Effect::R5900Float {
+            op,
+            destination,
+            sources,
+        } => {
+            let expected_bits = if op.is_compare() { 1 } else { 32 };
+            if sources.len() != op.arity()
+                || destination.low_bit != 0
+                || destination.bits != expected_bits
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(sources, &mut access.reads, remaining_nodes)?;
+            access.writes = Writes::One(register(&destination.root));
+        }
+        Effect::R5900Vector {
+            op,
+            mask,
+            destination,
+            sources,
+        } => {
+            if schema_version < crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+                || !crate::ir::r5900_vector_valid(*op, *mask, destination, sources)
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(sources, &mut access.reads, remaining_nodes)?;
+            let root = register(&destination.root);
+            if *mask != 15 {
+                // The lanes outside the mask keep their value.
+                access.reads.insert(root.clone());
+            }
+            access.writes = Writes::One(root);
+        }
+        Effect::R5900System {
+            op,
+            immediate,
+            source,
+        } => {
+            if schema_version < crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+                || !op.valid(*immediate, source.as_ref())
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(source.iter(), &mut access.reads, remaining_nodes)?;
+            access.reads.extend(
+                op.argument_registers(*immediate)
+                    .iter()
+                    .map(|root| register(root)),
+            );
+        }
+        Effect::R5900Unaligned {
+            op,
+            address,
+            register: gpr,
+        } => {
+            if *gpr >= 32 || address.address_bits != 32 || address.segment.is_some() {
+                return Err(SsaIssue::SourceSchema);
+            }
+            address_reads(address, &mut access.reads);
+            access.reads.insert(Variable::Memory);
+            if *gpr != 0 {
+                access
+                    .reads
+                    .insert(register(&r5900_gpr_slice(*gpr, 128).root));
+            }
+            if op.is_store() {
+                access.writes = Writes::One(Variable::Memory);
+            } else if *gpr != 0 {
+                access.writes = Writes::One(register(&r5900_gpr_slice(*gpr, 128).root));
+            }
+        }
         Effect::StoreWords32 { address, values } => {
             // ARM32 VFP register lists can store up to 32 words.
             let max_words = if schema_version >= ARM32_TRANSFERS_IR_SCHEMA_VERSION {
@@ -1219,6 +1291,68 @@ fn effect_access(
                 Some(slice) => Writes::Many(Box::new([register(&slice.root), fpsr])),
                 None => Writes::One(fpsr),
             };
+        }
+        Effect::PowerFloat {
+            op,
+            operands,
+            destination,
+            cr_field,
+            duplicate_ps1,
+            ..
+        } => {
+            let valid = operands.len() == op.operand_count()
+                && if op.is_comparison() {
+                    !*duplicate_ps1
+                        && destination.is_none()
+                        && cr_field.is_some_and(|field| field < 8)
+                } else if op.is_store() {
+                    !*duplicate_ps1
+                        && cr_field.is_none()
+                        && matches!(destination, Some(Location::Memory { bits, .. })
+                            if Some(*bits) == op.store_bits())
+                } else {
+                    cr_field.is_none()
+                        && matches!(
+                            destination,
+                            Some(Location::Register { slice })
+                                if slice.low_bit == 0
+                                    && slice.bits == 64
+                                    && crate::power_ir::is_float_root(&slice.root)
+                                    && (!*duplicate_ps1
+                                        || crate::power_ir::ps1_root_for(&slice.root).is_some())
+                        )
+                };
+            if !valid {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(operands, &mut access.reads, remaining_nodes)?;
+            if let Some(dest) = destination {
+                match dest {
+                    Location::Register { slice } => {
+                        if *duplicate_ps1
+                            && let Some(ps1) = crate::power_ir::ps1_root_for(&slice.root)
+                        {
+                            access.writes =
+                                Writes::Many(Box::new([register(&slice.root), register(ps1)]));
+                        } else {
+                            access.writes = Writes::One(register(&slice.root));
+                        }
+                    }
+                    Location::Memory { address, .. } => {
+                        address_reads(address, &mut access.reads);
+                        access.reads.insert(Variable::Memory);
+                        access.writes = Writes::One(Variable::Memory);
+                    }
+                }
+            } else if let Some(field) = cr_field {
+                let base = 4 * usize::from(*field);
+                access.writes = Writes::Many(Box::new([
+                    register(crate::power_ir::CR_BITS[base]),
+                    register(crate::power_ir::CR_BITS[base + 1]),
+                    register(crate::power_ir::CR_BITS[base + 2]),
+                    register(crate::power_ir::CR_BITS[base + 3]),
+                ]));
+            }
         }
         Effect::Aarch64Bti { .. } => {
             if schema_version < AARCH64_SCALAR_FP_IR_SCHEMA_VERSION {

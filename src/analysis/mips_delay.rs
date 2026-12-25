@@ -97,12 +97,15 @@ struct Traversal<'a, S> {
     leaders: BTreeSet<u64>,
     slots: BTreeSet<u64>,
     resumed_syscalls: BTreeSet<u64>,
+    exit_syscalls: BTreeSet<u64>,
     calls: BTreeMap<u64, u64>,
     queue: VecDeque<u64>,
     warnings: Vec<String>,
     partial: bool,
     limits: Limits,
     profile: Profile,
+    tables: &'a [crate::jump_table::Dispatch],
+    tail_jumps: &'a BTreeMap<u64, String>,
 }
 
 pub(super) fn analyze(
@@ -111,6 +114,7 @@ pub(super) fn analyze(
     limits: Limits,
     local_call_evidence: bool,
 ) -> Result<FunctionGraph> {
+    let empty = BTreeMap::new();
     analyze_profile(
         source,
         entry,
@@ -118,6 +122,8 @@ pub(super) fn analyze(
         Profile::MipsI {
             local_call_evidence,
         },
+        &[],
+        &empty,
     )
 }
 
@@ -127,15 +133,28 @@ pub(super) fn analyze_mips(
     limits: Limits,
     variant: crate::mips64::Variant,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::Mips(variant))
+    let empty = BTreeMap::new();
+    analyze_profile(source, entry, limits, Profile::Mips(variant), &[], &empty)
 }
 
+#[cfg(test)]
 pub(super) fn analyze_r5900(
     source: &impl CodeSource,
     entry: u64,
     limits: Limits,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::R5900)
+    let empty = BTreeMap::new();
+    analyze_profile(source, entry, limits, Profile::R5900, &[], &empty)
+}
+
+pub(super) fn analyze_r5900_with_tables(
+    source: &impl CodeSource,
+    entry: u64,
+    limits: Limits,
+    tables: &[crate::jump_table::Dispatch],
+    tail_jumps: &BTreeMap<u64, String>,
+) -> Result<FunctionGraph> {
+    analyze_profile(source, entry, limits, Profile::R5900, tables, tail_jumps)
 }
 
 fn analyze_profile(
@@ -143,6 +162,8 @@ fn analyze_profile(
     entry: u64,
     limits: Limits,
     profile: Profile,
+    tables: &[crate::jump_table::Dispatch],
+    tail_jumps: &BTreeMap<u64, String>,
 ) -> Result<FunctionGraph> {
     let architecture = profile.name();
     if limits.max_instructions == 0
@@ -170,12 +191,15 @@ fn analyze_profile(
         leaders: BTreeSet::from([entry]),
         slots: BTreeSet::new(),
         resumed_syscalls: BTreeSet::new(),
+        exit_syscalls: BTreeSet::new(),
         calls: BTreeMap::new(),
         queue: VecDeque::from([entry]),
         warnings: Vec::new(),
         partial: false,
         limits,
         profile,
+        tables,
+        tail_jumps,
     };
     walk.run()?;
     Ok(finalize(
@@ -309,7 +333,7 @@ impl<S: CodeSource> Traversal<'_, S> {
                         // A BIOS exception/failure path remains unmodeled.
                         self.resumed_syscalls.insert(pc);
                         self.warn(format!(
-                            "R5900 setup syscall {code} at 0x{pc:x} may resume; BIOS effects are unresolved"
+                            "R5900 syscall {code} at 0x{pc:x} may resume; BIOS effects are unresolved"
                         ));
                         let next = self.profile.advance(pc);
                         self.record(pc, raw, Some(decoded), "r5900_syscall_resume", vec![next]);
@@ -317,10 +341,24 @@ impl<S: CodeSource> Traversal<'_, S> {
                         pc = next;
                         continue;
                     }
-                    // A MIPS32/64 trap (`break`, `sdbbp`, `eret`) ends the
-                    // path on purpose; MIPS-I and R5900 exceptions stay
-                    // unresolved.
-                    if !matches!(self.profile, Profile::Mips(_)) {
+                    // A MIPS32/64 trap (`break`, `sdbbp`, `eret`), or an R5900
+                    // `break` (emitted by EE-GCC for division-by-zero checks),
+                    // ends the path on purpose.
+                    let raw_word = u32::from_le_bytes(raw);
+                    let r5900_break = matches!(self.profile, Profile::R5900)
+                        && (raw_word >> 26) == 0
+                        && (raw_word & 63) == 0x0d;
+                    // So does a PS2 kernel call that never returns (`Exit`,
+                    // `ExitThread`, ...) right after its `$v1` setup.
+                    let r5900_exit = matches!(self.profile, Profile::R5900)
+                        && !self.leaders.contains(&pc)
+                        && previous
+                            .and_then(|word| mips::r5900_exit_syscall(word, raw_word))
+                            .is_some();
+                    if r5900_exit {
+                        self.exit_syscalls.insert(pc);
+                    }
+                    if !matches!(self.profile, Profile::Mips(_)) && !r5900_break && !r5900_exit {
                         self.warn(format!("unresolved {architecture} exception at 0x{pc:x}"));
                     }
                     self.record(pc, raw, Some(decoded), "trap", Vec::new());
@@ -361,6 +399,7 @@ impl<S: CodeSource> Traversal<'_, S> {
         let slot_instruction = self.profile.decode(slot, &slot_raw);
         let mut successors = Vec::with_capacity(2);
         let mut transfer_flow = BEFORE_SLOT;
+        let mut jump_table = None;
         if slot_instruction
             .as_ref()
             .is_some_and(|i| i.flow == FlowControl::Next && i.control.is_none())
@@ -403,12 +442,28 @@ impl<S: CodeSource> Traversal<'_, S> {
                         [decoded.target, Some(self.profile.advance(slot))]
                     }
                 }
-                FlowControl::UnconditionalBranch => [decoded.target, None],
+                FlowControl::UnconditionalBranch => {
+                    if let Some(evidence) = self.tail_jumps.get(&slot) {
+                        push_warning(&mut self.warnings, evidence.clone());
+                        [None, None]
+                    } else {
+                        [decoded.target, None]
+                    }
+                }
                 FlowControl::Return => [None, None],
                 _ => {
-                    self.warn(format!(
-                        "unresolved {architecture} indirect transfer at 0x{pc:x}"
-                    ));
+                    if let Some(dispatch) = self.tables.iter().find(|t| t.jump_address == slot) {
+                        for entry in &dispatch.evidence.entries {
+                            if self.enqueue_successor(pc, entry.target_address) {
+                                successors.push(entry.target_address);
+                            }
+                        }
+                        jump_table = Some(dispatch.evidence.clone());
+                    } else {
+                        self.warn(format!(
+                            "unresolved {architecture} indirect transfer at 0x{pc:x}"
+                        ));
+                    }
                     [None, None]
                 }
             };
@@ -425,6 +480,11 @@ impl<S: CodeSource> Traversal<'_, S> {
         }
         self.record(pc, raw, Some(decoded), transfer_flow, vec![slot]);
         self.record(slot, slot_raw, slot_instruction, SLOT_END, successors);
+        if let Some(evidence) = jump_table
+            && let Some(record) = self.records.get_mut(&slot)
+        {
+            record.jump_table = Some(Box::new(evidence));
+        }
         Ok(())
     }
 
@@ -480,7 +540,7 @@ impl<S: CodeSource> Traversal<'_, S> {
     }
 
     fn enqueue_successor(&mut self, pc: u64, target: u64) -> bool {
-        if self.resumed_syscalls.contains(&target) {
+        if self.resumed_syscalls.contains(&target) || self.exit_syscalls.contains(&target) {
             self.warn(format!(
                 "unexplored R5900 successor 0x{target:x} of 0x{pc:x} skips the syscall setup"
             ));
@@ -617,6 +677,57 @@ mod tests {
         }
         assert_eq!(rows[7].flow, "trap");
         assert!(rows[7].successors.is_empty());
+    }
+
+    #[test]
+    fn r5900_exit_syscalls_end_the_path_without_a_warning() {
+        for code in [4_u32, 6, 7, 35, 36, 0x7b] {
+            let graph = graph(&[0x2403_0000 | code, 0x0000_000c, JR_RA, 0]);
+            let rows = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .collect::<Vec<_>>();
+            assert_eq!(graph.status, AnalysisStatus::Complete, "{code}");
+            assert!(graph.warnings.is_empty(), "{code}: {:?}", graph.warnings);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].flow, "trap");
+            assert!(rows[1].successors.is_empty());
+        }
+        // Syscall 5 (`ResumeIntrDispatch`) is not a clean noreturn exit.
+        let graph_5 = graph(&[0x2403_0005, 0x0000_000c, JR_RA, 0]);
+        assert_eq!(graph_5.status, AnalysisStatus::Partial);
+        // A jump straight to the syscall skips the `$v1` setup.
+        let graph_jump = graph(&[0x0800_0404, 0, 0, 0x2403_0004, 0x0000_000c, JR_RA, 0]);
+        assert_eq!(graph_jump.status, AnalysisStatus::Partial);
+        // A branch discovered *after* the exit syscall was walked must still
+        // warn and mark the graph Partial:
+        // 0x1000: beq $a0, $zero, 0x1010 (taken -> 0x1010 li v1, 4; syscall)
+        // 0x1004: nop
+        // 0x1008: beq $zero, $zero, 0x1014 (jumps directly to syscall with v1=0x3c)
+        // 0x100c: addiu $v1, $zero, 0x3c (delay slot)
+        // 0x1010: addiu $v1, $zero, 4
+        // 0x1014: syscall
+        // 0x1018: jr $ra; nop
+        let graph_late = graph(&[
+            0x1080_0003,
+            0x0000_0000,
+            0x1000_0002,
+            0x2403_003c,
+            0x2403_0004,
+            0x0000_000c,
+            JR_RA,
+            0x0000_0000,
+        ]);
+        assert_eq!(graph_late.status, AnalysisStatus::Partial);
+        assert!(
+            graph_late
+                .warnings
+                .iter()
+                .any(|w| w.contains("skips the syscall setup")),
+            "expected skipped-setup warning, got {:?}",
+            graph_late.warnings
+        );
     }
 
     #[test]

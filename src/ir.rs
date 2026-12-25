@@ -16,6 +16,7 @@ use crate::pe_import_calls::PeImportTransfer;
 
 #[path = "r5900_ir.rs"]
 mod r5900_ir;
+pub(crate) use r5900_ir::r5900_defined_domain_partial;
 
 #[path = "aarch64_intrinsic.rs"]
 pub(crate) mod aarch64_intrinsic;
@@ -155,6 +156,15 @@ pub(crate) const ARM32_PC_STORE: &str = "arm_pc_store";
 /// leaves those registers unknown without an opaque statement.
 pub(crate) const ARM32_PROFILING_CLOBBER: &str = "registers a profiling entry may change";
 
+/// PowerPC scalar floating point (`Effect::PowerFloat`: arithmetic,
+/// conversions, compares and single-precision loads and stores), `stmw` as
+/// one `Effect::StoreWords32`, and Gekko/Broadway quantized paired-single
+/// loads and stores with GQR0 (`I = 0`) as memory accesses: semantic row 85
+/// (`POWER_FLOAT_PROFILE`) and sweep profile v129. Earlier schemas keep the
+/// v0.2.0 PowerPC lift, so the artifacts of frozen profiles reproduce. This
+/// fork numbers its schemas from 1000, clear of the ones zword adds.
+pub(crate) const POWER_FLOAT_IR_SCHEMA_VERSION: u32 = 1061;
+
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
 pub(crate) const fn supports_schema(version: u32) -> bool {
@@ -205,6 +215,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
+            | POWER_FLOAT_IR_SCHEMA_VERSION
     )
 }
 
@@ -1172,14 +1183,17 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
         || crate::m68k_ir::is_bit_root(root)
+        || matches!(root, "r5900_fp_cc" | "r5900_latched_fp_cc")
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || root.starts_with("r5900_vi") {
         return 16;
     }
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
+        || root.starts_with("r5900_vf")
+        || root == "r5900_vu_acc"
         || aarch64_vector_index(root).is_some()
     {
         128
@@ -1193,6 +1207,10 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || root == ARM32_PC_STORE
         || root.starts_with("mips_")
         || root.starts_with("r5900_f")
+        || matches!(
+            root,
+            "r5900_acc" | "r5900_vu_q" | "r5900_vu_r" | "r5900_vu_i"
+        )
         || root.starts_with("spu_r")
         || root == "spu_lslr"
         || root.starts_with("ppc32_")
@@ -1852,6 +1870,8 @@ pub enum CallConvention {
     MipsN64,
     /// MIPS N64, big-endian memory.
     MipsN64Be,
+    /// PlayStation 2 Emotion Engine (R5900) EABI64, little-endian.
+    R5900Eabi64,
     GoInternalAmd64,
     GoInternalArm64,
     GoStackI386,
@@ -1910,7 +1930,9 @@ impl CallConvention {
             ("elf" | "pe" | "macho" | "raw_firmware", isa) if crate::aarch64::is_aarch64(isa) => {
                 Some(Self::Aapcs64)
             }
+            ("elf", crate::mips::R5900_ARCHITECTURE) => Some(Self::R5900Eabi64),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64),
+            (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
                 .map(crate::power_ir::convention)
                 .or_else(|| {
@@ -1961,6 +1983,7 @@ impl CallConvention {
             Self::MipsN32Be => "mips_n32_be",
             Self::MipsN64 => "mips_n64",
             Self::MipsN64Be => "mips_n64_be",
+            Self::R5900Eabi64 => "r5900_eabi64",
             Self::GoInternalAmd64 => "go_internal_amd64",
             Self::GoInternalArm64 => "go_internal_arm64",
             Self::GoStackI386 => "go_stack_i386",
@@ -2054,6 +2077,17 @@ impl CallConvention {
                 "mips64_r10",
                 "mips64_r11",
                 "mips64_r25",
+            ],
+            Self::R5900Eabi64 => &[
+                "r5900_r29",
+                "r5900_r4",
+                "r5900_r5",
+                "r5900_r6",
+                "r5900_r7",
+                "r5900_r8",
+                "r5900_r9",
+                "r5900_r10",
+                "r5900_r11",
             ],
             Self::GoInternalAmd64 => &[
                 "rsp", "rax", "rbx", "rcx", "rdi", "rsi", "r8", "r9", "r10", "r11", "rdx", "xmm0",
@@ -2194,15 +2228,19 @@ impl CallConvention {
                 })
             }
             // System V PowerPC: r1, r2 (thread pointer), r13 (small data),
-            // r14-r31 and f14-f31 are nonvolatile.
+            // r14-r31 and f14-f31 are nonvolatile (on Gekko/Broadway both
+            // paired-single slots of f14-f31).
             Self::Ppc32Sysv => {
                 root.strip_prefix("ppc32_r").is_some_and(|number| {
                     number
                         .parse::<u8>()
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
-                }) || root.strip_prefix("ppc_f").is_some_and(|number| {
-                    number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || root
+                    .strip_prefix("ppc_f")
+                    .or_else(|| root.strip_prefix("ppc_ps1_f"))
+                    .is_some_and(|number| {
+                        number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
+                    })
             }
             // SPARC: the window keeps the ins and locals; %sp and the
             // application and system globals are not changed by a callee.
@@ -2266,6 +2304,16 @@ impl CallConvention {
                         .is_ok_and(|n| matches!(n, 16..=23 | 28 | 29 | 30))
                 }) || root.strip_prefix("mips64_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (24..=31).contains(&n))
+                })
+            }
+            // PS2 R5900 EABI64: $s0-$s7, $gp, $sp, $fp and $f20-$f31.
+            Self::R5900Eabi64 => {
+                root.strip_prefix("r5900_r").is_some_and(|number| {
+                    number
+                        .parse::<u8>()
+                        .is_ok_and(|n| matches!(n, 16..=23 | 28 | 29 | 30))
+                }) || root.strip_prefix("r5900_f").is_some_and(|number| {
+                    number.parse::<u8>().is_ok_and(|n| (20..=31).contains(&n))
                 })
             }
             Self::MipsO32 => matches!(
@@ -2865,6 +2913,260 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// The 64-bit double an FPR holds after `lfs` loads the single `word`: the
+/// Power ISA widens without rounding and keeps a signalling NaN signalling.
+pub(crate) fn power_widen_single(word: u32) -> u64 {
+    let exponent = (word >> 23) & 0xff;
+    let fraction = word & 0x7f_ffff;
+    if exponent == 0xff {
+        (u64::from(word & 0x8000_0000) << 32) | (0x7ff_u64 << 52) | (u64::from(fraction) << 29)
+    } else {
+        f64::from(f32::from_bits(word)).to_bits()
+    }
+}
+
+/// The single `stfs` stores for the FPR double `bits`: the Power ISA copies
+/// bits (no rounding, signalling NaN payloads kept) when the exponent is
+/// above 896 (or the value is zero), denormalizes for exponents 874 to 896,
+/// and leaves a signed zero below.
+pub(crate) fn power_narrow_single(bits: u64) -> u32 {
+    let sign = ((bits >> 32) as u32) & 0x8000_0000;
+    let exponent = ((bits >> 52) & 0x7ff) as u32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    if exponent > 896 || (bits & 0x7fff_ffff_ffff_ffff) == 0 {
+        let bit62 = ((exponent >> 10) & 1) << 30;
+        let low_exponent = (exponent & 0x7f) << 23;
+        sign | bit62 | low_exponent | (fraction >> 29) as u32
+    } else if exponent >= 874 {
+        let shift = 897 - exponent;
+        let significand = 0x0080_0000_u32 | ((fraction >> 29) as u32);
+        sign | (significand >> shift)
+    } else {
+        sign
+    }
+}
+
+/// A PowerPC scalar floating-point operation ([`Effect::PowerFloat`]), from
+/// the Power ISA Book I. Every FPR holds a 64-bit IEEE-754 double; when
+/// `single` is set, the operation rounds to single precision and widens back
+/// to double (or stores 32 bits for `stfs*`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerFloatOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    /// `operands[0] * operands[1] + operands[2]` (`fmadd[s]`: `fa * fc + fb`).
+    FusedMultiplyAdd,
+    /// `operands[0] * operands[1] - operands[2]` (`fmsub[s]`: `fa * fc - fb`).
+    FusedMultiplySubtract,
+    /// `-(operands[0] * operands[1] + operands[2])` (`fnmadd[s]`).
+    NegatedFusedMultiplyAdd,
+    /// `-(operands[0] * operands[1] - operands[2])` (`fnmsub[s]`).
+    NegatedFusedMultiplySubtract,
+    SquareRoot,
+    ReciprocalEstimate,
+    ReciprocalSqrtEstimate,
+    /// `operands[0] >= 0.0 ? operands[1] : operands[2]` (`fsel`: `fa >= 0 ? fc : fb`).
+    Select,
+    Negate,
+    Abs,
+    NegateAbs,
+    /// Copy magnitude of `operands[1]` with sign of `operands[0]` (`fcpsgn`).
+    CopySign,
+    /// Round double to single precision and widen back (`frsp`).
+    RoundSingle,
+    /// Convert a 32-bit single-precision load to f64 (`lfs*`).
+    WidenSingle,
+    /// Convert f64 to a 32-bit single-precision value and store to memory (`stfs*`).
+    NarrowSingleStore {
+        big_endian: bool,
+    },
+    /// Gekko/Broadway `psq_st` with GQR0 (`I = 0`, no quantization) and
+    /// `W = 0`: both paired-single halves (`operands[0]` = ps0, the FPR, and
+    /// `operands[1]` = ps1) narrowed like `stfs` to two consecutive 32-bit
+    /// words (`Location::Memory` of 64 bits).
+    PairedSingleStore {
+        big_endian: bool,
+    },
+    RoundNearest,
+    RoundZero,
+    RoundPlusInf,
+    RoundMinusInf,
+    ToInt32 {
+        signed: bool,
+        trunc: bool,
+    },
+    ToInt64 {
+        signed: bool,
+        trunc: bool,
+    },
+    FromInt64 {
+        signed: bool,
+    },
+    CompareUnordered,
+    CompareOrdered,
+}
+
+impl PowerFloatOp {
+    pub(crate) fn operand_count(self) -> usize {
+        match self {
+            Self::FusedMultiplyAdd
+            | Self::FusedMultiplySubtract
+            | Self::NegatedFusedMultiplyAdd
+            | Self::NegatedFusedMultiplySubtract
+            | Self::Select => 3,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::CopySign
+            | Self::PairedSingleStore { .. }
+            | Self::CompareUnordered
+            | Self::CompareOrdered => 2,
+            Self::SquareRoot
+            | Self::ReciprocalEstimate
+            | Self::ReciprocalSqrtEstimate
+            | Self::Negate
+            | Self::Abs
+            | Self::NegateAbs
+            | Self::RoundSingle
+            | Self::WidenSingle
+            | Self::NarrowSingleStore { .. }
+            | Self::RoundNearest
+            | Self::RoundZero
+            | Self::RoundPlusInf
+            | Self::RoundMinusInf
+            | Self::ToInt32 { .. }
+            | Self::ToInt64 { .. }
+            | Self::FromInt64 { .. } => 1,
+        }
+    }
+
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(self, Self::CompareUnordered | Self::CompareOrdered)
+    }
+
+    pub(crate) fn is_store(self) -> bool {
+        matches!(
+            self,
+            Self::NarrowSingleStore { .. } | Self::PairedSingleStore { .. }
+        )
+    }
+
+    /// The bits of the store's memory destination.
+    pub(crate) fn store_bits(self) -> Option<u16> {
+        match self {
+            Self::NarrowSingleStore { .. } => Some(32),
+            Self::PairedSingleStore { .. } => Some(64),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mnemonic(self, single: bool) -> &'static str {
+        match (self, single) {
+            (Self::Add, false) => "fadd",
+            (Self::Add, true) => "fadds",
+            (Self::Subtract, false) => "fsub",
+            (Self::Subtract, true) => "fsubs",
+            (Self::Multiply, false) => "fmul",
+            (Self::Multiply, true) => "fmuls",
+            (Self::Divide, false) => "fdiv",
+            (Self::Divide, true) => "fdivs",
+            (Self::FusedMultiplyAdd, false) => "fmadd",
+            (Self::FusedMultiplyAdd, true) => "fmadds",
+            (Self::FusedMultiplySubtract, false) => "fmsub",
+            (Self::FusedMultiplySubtract, true) => "fmsubs",
+            (Self::NegatedFusedMultiplyAdd, false) => "fnmadd",
+            (Self::NegatedFusedMultiplyAdd, true) => "fnmadds",
+            (Self::NegatedFusedMultiplySubtract, false) => "fnmsub",
+            (Self::NegatedFusedMultiplySubtract, true) => "fnmsubs",
+            (Self::SquareRoot, false) => "fsqrt",
+            (Self::SquareRoot, true) => "fsqrts",
+            (Self::ReciprocalEstimate, false) => "fre",
+            (Self::ReciprocalEstimate, true) => "fres",
+            (Self::ReciprocalSqrtEstimate, false) => "frsqrte",
+            (Self::ReciprocalSqrtEstimate, true) => "frsqrtes",
+            (Self::Select, _) => "fsel",
+            (Self::Negate, _) => "fneg",
+            (Self::Abs, _) => "fabs",
+            (Self::NegateAbs, _) => "fnabs",
+            (Self::CopySign, _) => "fcpsgn",
+            (Self::RoundSingle, _) => "frsp",
+            (Self::WidenSingle, _) => "lfs",
+            (Self::NarrowSingleStore { .. }, _) => "stfs",
+            (Self::PairedSingleStore { .. }, _) => "psq_st",
+            (Self::RoundNearest, _) => "frin",
+            (Self::RoundZero, _) => "friz",
+            (Self::RoundPlusInf, _) => "frip",
+            (Self::RoundMinusInf, _) => "frim",
+            (
+                Self::ToInt32 {
+                    signed: true,
+                    trunc: false,
+                },
+                _,
+            ) => "fctiw",
+            (
+                Self::ToInt32 {
+                    signed: true,
+                    trunc: true,
+                },
+                _,
+            ) => "fctiwz",
+            (
+                Self::ToInt32 {
+                    signed: false,
+                    trunc: false,
+                },
+                _,
+            ) => "fctiwu",
+            (
+                Self::ToInt32 {
+                    signed: false,
+                    trunc: true,
+                },
+                _,
+            ) => "fctiwuz",
+            (
+                Self::ToInt64 {
+                    signed: true,
+                    trunc: false,
+                },
+                _,
+            ) => "fctid",
+            (
+                Self::ToInt64 {
+                    signed: true,
+                    trunc: true,
+                },
+                _,
+            ) => "fctidz",
+            (
+                Self::ToInt64 {
+                    signed: false,
+                    trunc: false,
+                },
+                _,
+            ) => "fctidu",
+            (
+                Self::ToInt64 {
+                    signed: false,
+                    trunc: true,
+                },
+                _,
+            ) => "fctiduz",
+            (Self::FromInt64 { signed: true }, false) => "fcfid",
+            (Self::FromInt64 { signed: true }, true) => "fcfids",
+            (Self::FromInt64 { signed: false }, false) => "fcfidu",
+            (Self::FromInt64 { signed: false }, true) => "fcfidus",
+            (Self::CompareUnordered, _) => "fcmpu",
+            (Self::CompareOrdered, _) => "fcmpo",
+        }
+    }
+}
+
 /// A VFP scalar floating-point operation ([`Effect::Arm32Float`]), as the
 /// Arm ARM (Armv7-A/R and Armv7-M) defines its instruction. `d`, `n` and
 /// `m` are the instruction's Vd, Vn and Vm operands; FPMul, FPAdd, FPMulAdd
@@ -3085,6 +3387,405 @@ pub enum Aarch64BtiTarget {
     CallOrJump,
 }
 
+/// R5900 COP1 single-precision floating-point operations.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    Rsqrt,
+    Abs,
+    Neg,
+    Max,
+    Min,
+    AddA,
+    SubA,
+    MulA,
+    Madd,
+    Msub,
+    MaddA,
+    MsubA,
+    CvtSW,
+    TruncWS,
+    CmpFalse,
+    CmpEq,
+    CmpLt,
+    CmpLe,
+    /// The source unchanged (VU0 `vmove`).
+    Move,
+}
+
+impl R5900FloatOp {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "adds",
+            Self::Sub => "subs",
+            Self::Mul => "muls",
+            Self::Div => "divs",
+            Self::Sqrt => "sqrts",
+            Self::Rsqrt => "rsqrts",
+            Self::Abs => "abss",
+            Self::Neg => "negs",
+            Self::Max => "maxs",
+            Self::Min => "mins",
+            Self::AddA => "addas",
+            Self::SubA => "subas",
+            Self::MulA => "mulas",
+            Self::Madd => "madds",
+            Self::Msub => "msubs",
+            Self::MaddA => "maddas",
+            Self::MsubA => "msubas",
+            Self::CvtSW => "cvtsw",
+            Self::TruncWS => "truncws",
+            Self::CmpFalse => "cfs",
+            Self::CmpEq => "ceqs",
+            Self::CmpLt => "clts",
+            Self::CmpLe => "cles",
+            Self::Move => "movs",
+        }
+    }
+
+    pub(crate) const fn arity(self) -> usize {
+        match self {
+            Self::Sqrt | Self::Abs | Self::Neg | Self::CvtSW | Self::TruncWS | Self::Move => 1,
+            Self::Madd | Self::Msub | Self::MaddA | Self::MsubA => 3,
+            _ => 2,
+        }
+    }
+
+    pub(crate) const fn is_compare(self) -> bool {
+        matches!(
+            self,
+            Self::CmpFalse | Self::CmpEq | Self::CmpLt | Self::CmpLe
+        )
+    }
+
+    /// Evaluate an R5900 single-precision COP1/VU0 operation on raw 32-bit words
+    /// using Emotion Engine FPU semantics: flush denormals to zero, no Inf/NaN
+    /// (exponent 255 is finite; overflow and divide-by-zero clamp to `±0x7f7fffff`),
+    /// round toward zero, and `sqrt`/`rsqrt` operate on `|x|`.
+    pub(crate) fn eval(self, sources: &[u32]) -> Option<u32> {
+        if sources.len() != self.arity() {
+            return None;
+        }
+        // Decode an EE 32-bit float exactly into finite f64 (flushing denormals
+        // to signed zero and treating exponent 255 as an ordinary finite value).
+        let ee_decode = |bits: u32| -> f64 {
+            let exp = (bits >> 23) & 0xff;
+            if exp == 0 {
+                return if bits & 0x8000_0000 != 0 { -0.0 } else { 0.0 };
+            }
+            let sign64 = u64::from(bits & 0x8000_0000) << 32;
+            let exp64 = (u64::from(exp) + 896) << 52;
+            let frac64 = u64::from(bits & 0x7f_ffff) << 29;
+            f64::from_bits(sign64 | exp64 | frac64)
+        };
+        // Encode a finite f64 into an EE 32-bit float, rounding toward zero,
+        // flushing underflow to signed zero and clamping overflow to ±FMAX.
+        let ee_encode_rz = |val: f64| -> u32 {
+            let b = val.to_bits();
+            let sign = ((b >> 63) as u32) << 31;
+            let exp64 = ((b >> 52) & 0x7ff) as i32;
+            let frac64 = b & 0x000f_ffff_ffff_ffff;
+            if exp64 == 0 {
+                return sign;
+            }
+            let exp_unbiased = exp64 - 1023;
+            if exp_unbiased < -126 {
+                return sign;
+            }
+            if exp_unbiased > 127 {
+                return sign | 0x7f7f_ffff;
+            }
+            sign | (((exp_unbiased + 127) as u32) << 23) | ((frac64 >> 29) as u32)
+        };
+        let f = |i: usize| ee_decode(sources[i]);
+        let bits = match self {
+            Self::Add | Self::AddA => ee_encode_rz(f(0) + f(1)),
+            Self::Sub | Self::SubA => ee_encode_rz(f(0) - f(1)),
+            Self::Mul | Self::MulA => ee_encode_rz(f(0) * f(1)),
+            Self::Div => {
+                let den = f(1);
+                if den == 0.0 {
+                    ((sources[0] ^ sources[1]) & 0x8000_0000) | 0x7f7f_ffff
+                } else {
+                    ee_encode_rz(f(0) / den)
+                }
+            }
+            Self::Sqrt => ee_encode_rz(ee_decode(sources[0] & 0x7fff_ffff).sqrt()),
+            Self::Rsqrt => {
+                let den = ee_decode(sources[1] & 0x7fff_ffff);
+                if den == 0.0 {
+                    (sources[0] & 0x8000_0000) | 0x7f7f_ffff
+                } else {
+                    ee_encode_rz(f(0) / den.sqrt())
+                }
+            }
+            Self::Abs => sources[0] & 0x7fff_ffff,
+            Self::Neg => sources[0] ^ 0x8000_0000,
+            Self::Max => {
+                if f(0) >= f(1) {
+                    sources[0]
+                } else {
+                    sources[1]
+                }
+            }
+            Self::Min => {
+                if f(0) <= f(1) {
+                    sources[0]
+                } else {
+                    sources[1]
+                }
+            }
+            Self::Madd | Self::MaddA => {
+                let prod = ee_decode(ee_encode_rz(f(1) * f(2)));
+                ee_encode_rz(f(0) + prod)
+            }
+            Self::Msub | Self::MsubA => {
+                let prod = ee_decode(ee_encode_rz(f(1) * f(2)));
+                ee_encode_rz(f(0) - prod)
+            }
+            Self::CvtSW => ee_encode_rz(f64::from(sources[0] as i32)),
+            Self::TruncWS => {
+                let x = f(0);
+                if x >= 2147483648.0_f64 {
+                    i32::MAX as u32
+                } else if x <= -2147483648.0_f64 {
+                    i32::MIN as u32
+                } else {
+                    (x.trunc() as i32) as u32
+                }
+            }
+            Self::CmpFalse => 0,
+            Self::CmpEq => u32::from(f(0) == f(1)),
+            Self::CmpLt => u32::from(f(0) < f(1)),
+            Self::CmpLe => u32::from(f(0) <= f(1)),
+            Self::Move => sources[0],
+        };
+        Some(bits)
+    }
+}
+
+/// R5900 system effects: side effects the pseudocode keeps, which write no
+/// register the IR tracks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900SystemOp {
+    /// `ctc2 rt, $vi{immediate}` to a VU0 control register other than R, I
+    /// and Q (status, MAC and clip flags, FBRST, VPU-STAT, CMSAR0/1, ...):
+    /// the register receives the low 32 bits of `source`. What the hardware
+    /// does with it (a VU reset, starting a microprogram) is outside this
+    /// effect; the instruction lists those changes in a `BoundedOpaque`.
+    Vu0ControlWrite,
+    /// `syscall` with `$v1 = immediate`, a PS2 kernel call that does not
+    /// return (`Exit`, `LoadExecPS2`, `ExecPS2`, `ExecOSD`, `ExitThread`,
+    /// `ExitDeleteThread`). It reads its arguments from `$a0` upward; the
+    /// instruction's trap effect ends the path.
+    ExitSyscall,
+}
+
+/// The PS2 kernel calls that never return to their caller: name and the
+/// number of `$a0`.. arguments, by `$v1` syscall number (ps2sdk `syscallnr.h`).
+pub(crate) const R5900_EXIT_SYSCALLS: [(u16, &str, u8); 6] = [
+    (4, "Exit", 1),
+    (6, "LoadExecPS2", 3),
+    (7, "ExecPS2", 4),
+    (35, "ExitThread", 0),
+    (36, "ExitDeleteThread", 0),
+    (0x7b, "ExecOSD", 2),
+];
+
+pub(crate) fn r5900_exit_syscall(number: u16) -> Option<(&'static str, u8)> {
+    R5900_EXIT_SYSCALLS
+        .iter()
+        .find(|(code, ..)| *code == number)
+        .map(|&(_, name, arguments)| (name, arguments))
+}
+
+impl R5900SystemOp {
+    /// Whether `immediate` and `source` fit the operation.
+    pub(crate) fn valid(self, immediate: u16, source: Option<&Value>) -> bool {
+        match self {
+            Self::Vu0ControlWrite => {
+                (16..32).contains(&immediate) && !matches!(immediate, 20..=22) && source.is_some()
+            }
+            Self::ExitSyscall => r5900_exit_syscall(immediate).is_some() && source.is_none(),
+        }
+    }
+
+    /// GPR roots the operation reads besides `source`.
+    pub(crate) fn argument_registers(self, immediate: u16) -> &'static [&'static str] {
+        const ARGUMENTS: [&str; 4] = ["r5900_r4", "r5900_r5", "r5900_r6", "r5900_r7"];
+        match self {
+            Self::Vu0ControlWrite => &[],
+            Self::ExitSyscall => r5900_exit_syscall(immediate)
+                .map_or(&[], |(_, count)| &ARGUMENTS[..usize::from(count)]),
+        }
+    }
+
+    /// The name the pseudocode calls it by.
+    pub(crate) fn intrinsic(self, immediate: u16) -> String {
+        match self {
+            Self::Vu0ControlWrite => format!("__r5900_ctc2_vi{immediate}"),
+            Self::ExitSyscall => format!(
+                "__ps2_{}",
+                r5900_exit_syscall(immediate).map_or("syscall", |(name, _)| name)
+            ),
+        }
+    }
+}
+
+/// The VU0 mnemonic of an `Effect::R5900Vector` operation, without `v`.
+pub(crate) const fn r5900_vector_name(op: R5900FloatOp) -> &'static str {
+    match op {
+        R5900FloatOp::Add => "add",
+        R5900FloatOp::Sub => "sub",
+        R5900FloatOp::Mul => "mul",
+        R5900FloatOp::Div => "div",
+        R5900FloatOp::Sqrt => "sqrt",
+        R5900FloatOp::Rsqrt => "rsqrt",
+        R5900FloatOp::Abs => "abs",
+        R5900FloatOp::Neg => "neg",
+        R5900FloatOp::Max => "max",
+        R5900FloatOp::Min => "mini",
+        R5900FloatOp::AddA => "adda",
+        R5900FloatOp::SubA => "suba",
+        R5900FloatOp::MulA => "mula",
+        R5900FloatOp::Madd => "madd",
+        R5900FloatOp::Msub => "msub",
+        R5900FloatOp::MaddA => "madda",
+        R5900FloatOp::MsubA => "msuba",
+        R5900FloatOp::CvtSW => "itof0",
+        R5900FloatOp::TruncWS => "ftoi0",
+        R5900FloatOp::Move => "move",
+        R5900FloatOp::CmpFalse
+        | R5900FloatOp::CmpEq
+        | R5900FloatOp::CmpLt
+        | R5900FloatOp::CmpLe => "invalid",
+    }
+}
+
+/// The `.xyzw` lane mask as text (`xyz`, `w`, ...).
+pub(crate) fn r5900_lane_mask_name(mask: u8) -> String {
+    ['x', 'y', 'z', 'w']
+        .iter()
+        .enumerate()
+        .filter(|&(lane, _)| mask & (8 >> lane) != 0)
+        .map(|(_, &name)| name)
+        .collect()
+}
+
+/// Width of an `Effect::R5900Vector` source: a 128-bit vector, or a 32-bit
+/// scalar that every lane uses.
+pub(crate) fn r5900_vector_source_bits(value: &Value) -> Option<u16> {
+    let bits = match value {
+        Value::Read { location } => match location.as_ref() {
+            Location::Register { slice } => u16::from(slice.bits),
+            Location::Memory { .. } => return None,
+        },
+        Value::Constant { bits, .. } | Value::Binary { bits, .. } => *bits,
+        _ => return None,
+    };
+    matches!(bits, 32 | 128).then_some(bits)
+}
+
+/// Whether an `Effect::R5900Vector` has a vector destination root, a lane
+/// mask, and sources of the operation's arity and supported widths.
+pub(crate) fn r5900_vector_valid(
+    op: R5900FloatOp,
+    mask: u8,
+    destination: &RegisterSlice,
+    sources: &[Value],
+) -> bool {
+    !op.is_compare()
+        && (1..=15).contains(&mask)
+        && destination.low_bit == 0
+        && destination.bits == 128
+        && (destination.root == "r5900_vu_acc"
+            || matches!(
+                r5900_register_index(&destination.root, "r5900_vf"),
+                Some(1..=31)
+            ))
+        && sources.len() == op.arity()
+        && sources
+            .iter()
+            .all(|source| r5900_vector_source_bits(source).is_some())
+}
+
+/// Evaluate an `Effect::R5900Vector` on known values: the destination's
+/// new 128 bits from its old bits and the sources (with their widths).
+pub(crate) fn r5900_vector_eval(
+    op: R5900FloatOp,
+    mask: u8,
+    old: u128,
+    sources: &[(u128, u16)],
+) -> Option<u128> {
+    let mut result = old;
+    for lane in 0..4_u32 {
+        if mask & (8 >> lane) == 0 {
+            continue;
+        }
+        let lane_sources: Vec<u32> = sources
+            .iter()
+            .map(|&(value, bits)| {
+                if bits == 128 {
+                    (value >> (32 * lane)) as u32
+                } else {
+                    value as u32
+                }
+            })
+            .collect();
+        let bits = op.eval(&lane_sources)?;
+        let field = u128::from(u32::MAX) << (32 * lane);
+        result = (result & !field) | (u128::from(bits) << (32 * lane));
+    }
+    Some(result)
+}
+
+/// R5900 little-endian unaligned partial-word / partial-doubleword transfers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900UnalignedOp {
+    Lwl,
+    Lwr,
+    Swl,
+    Swr,
+    Ldl,
+    Ldr,
+    Sdl,
+    Sdr,
+}
+
+impl R5900UnalignedOp {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Lwl => "lwl",
+            Self::Lwr => "lwr",
+            Self::Swl => "swl",
+            Self::Swr => "swr",
+            Self::Ldl => "ldl",
+            Self::Ldr => "ldr",
+            Self::Sdl => "sdl",
+            Self::Sdr => "sdr",
+        }
+    }
+
+    pub(crate) const fn is_store(self) -> bool {
+        matches!(self, Self::Swl | Self::Swr | Self::Sdl | Self::Sdr)
+    }
+
+    pub(crate) const fn is_64(self) -> bool {
+        matches!(self, Self::Ldl | Self::Ldr | Self::Sdl | Self::Sdr)
+    }
+
+    pub(crate) const fn is_left(self) -> bool {
+        matches!(self, Self::Lwl | Self::Swl | Self::Ldl | Self::Sdl)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
@@ -3130,6 +3831,43 @@ pub enum Effect {
         address: Box<Value>,
         register: u8,
         store: bool,
+    },
+    /// R5900 COP1 single-precision floating-point arithmetic, conversion, or
+    /// comparison. Every operation writes a single scalar destination register
+    /// (`r5900_f*`, `r5900_acc`, or 1-bit `r5900_fp_cc`) from its explicit
+    /// source operands.
+    R5900Float {
+        op: R5900FloatOp,
+        destination: RegisterSlice,
+        sources: Vec<Value>,
+    },
+    /// R5900 VU0 macro-mode floating-point arithmetic on the four 32-bit
+    /// lanes (x = bits 0..32, y, z, w = bits 96..128) of a 128-bit
+    /// destination (`r5900_vf1`..`r5900_vf31` or `r5900_vu_acc`). Each lane
+    /// whose bit is set in `mask` (x = 8, y = 4, z = 2, w = 1, as the
+    /// instruction's `.xyzw` field) receives `op` of the sources' same lane;
+    /// a 32-bit source (a broadcast lane, Q or I) gives every lane the same
+    /// value. Other lanes keep their value. Sources use the pre-instruction
+    /// state. MAC, status and clip flags are outside this IR.
+    R5900Vector {
+        op: R5900FloatOp,
+        mask: u8,
+        destination: RegisterSlice,
+        sources: Vec<Value>,
+    },
+    /// R5900 system effects that the pseudocode keeps (see `R5900SystemOp`).
+    R5900System {
+        op: R5900SystemOp,
+        immediate: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Value>,
+    },
+    /// Little-endian R5900 unaligned partial-word or partial-doubleword load
+    /// or store (`lwl`, `lwr`, `swl`, `swr`, `ldl`, `ldr`, `sdl`, `sdr`).
+    R5900Unaligned {
+        op: R5900UnalignedOp,
+        address: EffectiveAddress,
+        register: u8,
     },
     /// Store consecutive little-endian 32-bit words from pre-instruction
     /// values, adding four to the 32-bit address after each word. Models a
@@ -3291,6 +4029,21 @@ pub enum Effect {
         fraction_bits: Option<u8>,
         operands: Vec<Value>,
         destination: Option<RegisterSlice>,
+    },
+    /// PowerPC scalar IEEE-754 floating-point operation on the successful
+    /// execution path. Register destinations write a 64-bit FPR (`ppc_f0..31`),
+    /// `NarrowSingleStore` writes 4 bytes to memory (`Location::Memory`), and
+    /// comparisons write the four condition-register bits of `cr_field`.
+    PowerFloat {
+        op: PowerFloatOp,
+        single: bool,
+        operands: Vec<Value>,
+        destination: Option<Location>,
+        cr_field: Option<u8>,
+        /// On Gekko/Broadway (`HID2[PSE]=1`), `lfs*` and single-precision
+        /// arithmetic fill both ps0 (`ppc_f{n}`) and ps1 (`ppc_ps1_f{n}`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        duplicate_ps1: bool,
     },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.
@@ -4294,6 +5047,174 @@ pub(crate) fn r5900_float_memory_partial(instruction: &InstructionIr) -> bool {
     }
 }
 
+/// A successful R5900 scalar memory access (`lh`, `lhu`, `lw`, `lwu`, `ld`,
+/// `sh`, `sw`, `sd`) or `lwc1`/`swc1` in an indirect-call delay slot has only
+/// the recorded memory transfer (and optional latched indirect-call target).
+/// The partial status keeps its unmodeled alignment-fault path visible.
+pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
+    if instruction.status != LiftStatus::Partial || instruction.size != 4 {
+        return false;
+    }
+    let is_latched_target = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::Write {
+                destination: Location::Register { slice },
+                zero_extend_upper: false,
+                ..
+            } if slice.root == "r5900_latched_target"
+        )
+    };
+    let transfer = match instruction.effects.as_slice() {
+        [transfer]
+        | [
+            transfer,
+            Effect::Branch {
+                target: ControlTarget::Direct { .. },
+                condition: None,
+            },
+        ] => transfer,
+        [latch, transfer] if is_latched_target(latch) => transfer,
+        [
+            Effect::MipsDelaySlot { transfer_address },
+            transfer,
+            Effect::Branch {
+                condition: None, ..
+            }
+            | Effect::MipsBranch { .. }
+            | Effect::MipsReturn { .. },
+        ] if transfer_address.checked_add(4) == Some(instruction.address) => transfer,
+        _ => return false,
+    };
+    let is_r5900_address = |address: &EffectiveAddress| {
+        address.address_bits == 32
+            && address.linear_bits.is_none()
+            && address.segment.is_none()
+            && address.index.is_none()
+            && !address.index_signed
+            && address.scale == 1
+            && match (&address.base, address.absolute) {
+                (None, Some(_)) => address.displacement == 0,
+                (Some(slice), None) => {
+                    slice.low_bit == 0
+                        && slice.bits == 32
+                        && matches!(r5900_register_index(&slice.root, "r5900_r"), Some(1..=31))
+                }
+                _ => false,
+            }
+    };
+    match transfer {
+        Effect::DiscardLoad { address, bits } => {
+            matches!(*bits, 16 | 32 | 64 | 128) && is_r5900_address(address)
+        }
+        Effect::Write {
+            destination: Location::Memory { address, bits },
+            value,
+            zero_extend_upper: false,
+        } => {
+            matches!(*bits, 16 | 32 | 64 | 128)
+                && is_r5900_address(address)
+                && match value {
+                    Value::Constant { value: 0, .. } => true,
+                    // `sqc2 $vf0` stores the constant vector (0, 0, 0, 1.0f).
+                    Value::Binary {
+                        op: BinaryOp::ShiftLeft,
+                        bits: 128,
+                        ..
+                    } if *bits == 128 => true,
+                    Value::Read { location } => matches!(
+                        location.as_ref(),
+                        Location::Register { slice }
+                            if slice.low_bit == 0
+                                && (r5900_register_index(&slice.root, "r5900_r").is_some()
+                                    || r5900_register_index(&slice.root, "r5900_f").is_some()
+                                    || r5900_register_index(&slice.root, "r5900_vf").is_some())
+                    ),
+                    _ => false,
+                }
+        }
+        Effect::Write {
+            destination: Location::Register { slice },
+            value,
+            zero_extend_upper: false,
+        } => {
+            let is_gpr = slice.low_bit == 0
+                && slice.bits == 64
+                && matches!(r5900_register_index(&slice.root, "r5900_r"), Some(1..=31));
+            let is_fpr = slice.low_bit == 0
+                && slice.bits == 32
+                && r5900_register_index(&slice.root, "r5900_f").is_some();
+            let is_vfr = slice.low_bit == 0
+                && slice.bits == 128
+                && matches!(r5900_register_index(&slice.root, "r5900_vf"), Some(1..=31));
+            if !is_gpr && !is_fpr && !is_vfr {
+                return false;
+            }
+            let inner = match value {
+                Value::Extend {
+                    value, bits: 64, ..
+                } if is_gpr => value.as_ref(),
+                other => other,
+            };
+            matches!(
+                inner,
+                Value::Read { location }
+                    if matches!(
+                        location.as_ref(),
+                        Location::Memory { address, bits }
+                            if matches!(*bits, 16 | 32 | 64 | 128) && is_r5900_address(address)
+                    )
+            ) || (is_gpr
+                && matches!(
+                    inner,
+                    Value::Binary {
+                        op: BinaryOp::Add | BinaryOp::Subtract,
+                        bits: 32 | 64,
+                        ..
+                    }
+                ))
+        }
+        _ => false,
+    }
+}
+
+/// A Gekko/Broadway quantized load or store under GQR0 (IR schema 61,
+/// `power_ir`'s `paired_memory`): `partial` only for the assumption that
+/// GQR0 holds 0 (single-precision floats, no scaling). Its effects are the
+/// exact accesses and conversions of that case, so a consumer may use them.
+pub(crate) fn power_paired_memory_partial(instruction: &InstructionIr) -> bool {
+    instruction.status == LiftStatus::Partial
+        && instruction.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::PowerFloat {
+                    op: PowerFloatOp::WidenSingle
+                        | PowerFloatOp::NarrowSingleStore { .. }
+                        | PowerFloatOp::PairedSingleStore { .. },
+                    ..
+                }
+            )
+        })
+        && instruction.effects.iter().all(|effect| match effect {
+            Effect::PowerFloat {
+                op:
+                    PowerFloatOp::WidenSingle
+                    | PowerFloatOp::NarrowSingleStore { .. }
+                    | PowerFloatOp::PairedSingleStore { .. },
+                ..
+            } => true,
+            // The slot-1 constant of `W = 1` and the update of `rA`.
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } => {
+                crate::power_ir::PS1_FPRS.contains(&slice.root.as_str())
+                    || slice.root.starts_with("ppc32_r")
+            }
+            _ => false,
+        })
+}
+
 /// A division models both destinations on the qualified arithmetic domain.
 /// A partial lift here does not imply other registers become unknown.
 /// A PowerPC instruction whose single register result is exact on the
@@ -4321,6 +5242,16 @@ pub(crate) fn power_defined_domain_partial(instruction: &InstructionIr) -> bool 
                 ..
             },
         ] => power_root(&slice.root),
+        [
+            Effect::PowerFloat {
+                op:
+                    PowerFloatOp::ToInt32 { .. }
+                    | PowerFloatOp::ReciprocalEstimate
+                    | PowerFloatOp::ReciprocalSqrtEstimate,
+                destination: Some(Location::Register { slice }),
+                ..
+            },
+        ] => slice.root.starts_with("ppc_f"),
         _ => false,
     }
 }
@@ -4329,8 +5260,27 @@ pub(crate) fn mips_divide_partial(instruction: &InstructionIr) -> bool {
     if instruction.status != LiftStatus::Partial {
         return false;
     }
+    let is_latched_target = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::Write {
+                destination: Location::Register { slice },
+                zero_extend_upper: false,
+                ..
+            } if slice.root == "r5900_latched_target"
+        )
+    };
     let [lo, hi] = match instruction.effects.as_slice() {
-        [lo, hi] => [lo, hi],
+        [lo, hi]
+        | [
+            lo,
+            hi,
+            Effect::Branch {
+                target: ControlTarget::Direct { .. },
+                condition: None,
+            },
+        ] => [lo, hi],
+        [latch, lo, hi] if is_latched_target(latch) => [lo, hi],
         [
             Effect::MipsDelaySlot { transfer_address },
             lo,
@@ -4354,25 +5304,66 @@ pub(crate) fn mips_divide_partial(instruction: &InstructionIr) -> bool {
     quotient == remainder
 }
 
-fn mips_divide_destination(effect: &Effect, high: bool) -> Option<(&Value, &Value, bool)> {
-    match effect {
-        Effect::Write {
-            destination: Location::Register { slice },
-            value:
-                Value::MipsDivide {
-                    left,
-                    right,
-                    signed,
-                    remainder,
-                },
-            zero_extend_upper: false,
-        } if *remainder == high
-            && slice.bits == 32
-            && slice.low_bit == 0
-            && slice.root == if high { "mips_hi" } else { "mips_lo" } =>
-        {
-            Some((left, right, *signed))
-        }
+fn mips_divide_destination(effect: &Effect, high: bool) -> Option<(u8, &Value, &Value, bool)> {
+    let Effect::Write {
+        destination: Location::Register { slice },
+        value,
+        zero_extend_upper: false,
+    } = effect
+    else {
+        return None;
+    };
+    if slice.low_bit != 0 {
+        return None;
+    }
+    let (pipe, inner) = match (slice.root.as_str(), slice.bits, value) {
+        ("mips_lo", 32, value) if !high => (0, value),
+        ("mips_hi", 32, value) if high => (0, value),
+        (
+            "r5900_lo",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if !high => (1, value.as_ref()),
+        (
+            "r5900_hi",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if high => (1, value.as_ref()),
+        (
+            "r5900_lo1",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if !high => (2, value.as_ref()),
+        (
+            "r5900_hi1",
+            64,
+            Value::Extend {
+                value,
+                bits: 64,
+                signed: true,
+            },
+        ) if high => (2, value.as_ref()),
+        _ => return None,
+    };
+    match inner {
+        Value::MipsDivide {
+            left,
+            right,
+            signed,
+            remainder,
+        } if *remainder == high => Some((pipe, left, right, *signed)),
         _ => None,
     }
 }
@@ -4964,6 +5955,12 @@ fn lift_function_with_layers(
                     | crate::mips64::MIPS64LE_ARCHITECTURE
             );
     let mut coverage = std::collections::BTreeMap::<&'static str, [usize; 3]>::new();
+    // R5900: partial lifts that model their success path exactly (see
+    // `r5900_ir::r5900_defined_domain_partial`) do not make the function's
+    // IR coverage partial.
+    let r5900_defined_domain = schema_version >= R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION
+        && graph.architecture == crate::mips::R5900_ARCHITECTURE;
+    let mut defined_domain_count = 0_usize;
     // MIPS32/64: the entry whose `$t9` is the function's address, unless
     // some edge re-enters the entry block (then `$t9` may hold anything).
     let mips64_entry = if graph
@@ -4992,9 +5989,20 @@ fn lift_function_with_layers(
                 .filter(|_| graph.format == "elf")
                 .map(|xlen| crate::riscv_ir::lift_block(block, xlen).into_iter());
             let mut power = crate::power::Variant::for_architecture(&graph.architecture)
-                .filter(|_| graph.format == "elf")
+                .and_then(|variant| {
+                    if graph.format == "elf" {
+                        Some(variant)
+                    } else if graph.format == crate::dol::FORMAT
+                        && variant == crate::power::Variant::Ppc32
+                    {
+                        Some(crate::power::Variant::Ppc32Gekko)
+                    } else {
+                        None
+                    }
+                })
                 .map(|variant| {
-                    crate::power_ir::lift_block(block, variant, graph.entry).into_iter()
+                    crate::power_ir::lift_block(block, variant, graph.entry, schema_version)
+                        .into_iter()
                 });
             let mut sparc = crate::sparc::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
@@ -5213,7 +6221,14 @@ fn lift_function_with_layers(
                     }
                     match lifted.status {
                         LiftStatus::Exact => exact_count += 1,
-                        LiftStatus::Partial => partial_count += 1,
+                        LiftStatus::Partial => {
+                            partial_count += 1;
+                            if r5900_defined_domain
+                                && r5900_ir::r5900_defined_domain_partial(&lifted)
+                            {
+                                defined_domain_count += 1;
+                            }
+                        }
                         LiftStatus::Opaque => opaque_count += 1,
                     }
                     if track_coverage {
@@ -5238,6 +6253,10 @@ fn lift_function_with_layers(
             }
         })
         .collect();
+    if r5900_defined_domain {
+        // Unaligned pairs merge across blocks that run straight through.
+        r5900_ir::merge_unaligned_chains(&graph.blocks, graph.entry, &mut blocks);
+    }
     if schema_version >= I386_ABI_IR_SCHEMA_VERSION && graph.architecture == "i386" {
         // Calls to frame helpers become exact composed effects.
         let exact = crate::x86_32_abi::model_calls(graph, &mut blocks, schema_version);
@@ -5249,7 +6268,7 @@ fn lift_function_with_layers(
         source_schema_version: graph.schema_version,
         entry: graph.entry,
         status: if graph.status == AnalysisStatus::Complete
-            && partial_count == 0
+            && partial_count == defined_domain_count
             && opaque_count == 0
         {
             AnalysisStatus::Complete

@@ -916,6 +916,57 @@ fn render_instructions(
                         assignment(binding, format!("load128({memory}, {address})"))
                     }
                 }
+                Effect::R5900Float { op, sources, .. } => {
+                    let args: Vec<String> = sources.iter().map(|s| expression.value(s)).collect();
+                    assignment(binding, format!("r5900_{}({})", op.name(), args.join(", ")))
+                }
+                Effect::R5900Vector {
+                    op,
+                    mask,
+                    destination,
+                    sources,
+                } => {
+                    let mut args: Vec<String> =
+                        sources.iter().map(|s| expression.value(s)).collect();
+                    if *mask != 15 {
+                        args.push(expression.slice(destination));
+                    }
+                    assignment(
+                        binding,
+                        format!("r5900_v{}_{mask:x}({})", op.name(), args.join(", ")),
+                    )
+                }
+                Effect::R5900System {
+                    op,
+                    immediate,
+                    source,
+                } => {
+                    let mut args: Vec<String> =
+                        source.iter().map(|s| expression.value(s)).collect();
+                    args.extend(op.argument_registers(*immediate).iter().map(|root| {
+                        expression.read(&Variable::Register {
+                            root: (*root).into(),
+                        })
+                    }));
+                    format!("{}({});", op.intrinsic(*immediate), args.join(", "))
+                }
+                Effect::R5900Unaligned {
+                    op,
+                    address,
+                    register,
+                } => {
+                    let memory = expression.read(&Variable::Memory);
+                    let address = expression.address(address);
+                    let value = if *register == 0 {
+                        "0".to_owned()
+                    } else {
+                        expression.slice(&crate::ir::r5900_gpr_slice(*register, 64))
+                    };
+                    assignment(
+                        binding,
+                        format!("r5900_{}({memory}, {address}, {value})", op.name()),
+                    )
+                }
                 Effect::StoreWords32 { address, values } => {
                     use std::fmt::Write as _;
 
@@ -1144,6 +1195,46 @@ fn render_instructions(
                         _ => {
                             expression.missing_outputs = true;
                             "unknown_effects();".to_owned()
+                        }
+                    }
+                }
+                Effect::PowerFloat {
+                    op,
+                    single,
+                    operands,
+                    destination,
+                    duplicate_ps1,
+                    ..
+                } => {
+                    let args: Vec<_> = operands
+                        .iter()
+                        .map(|operand| expression.value(operand))
+                        .collect();
+                    let name = format!("ppc_{}", op.mnemonic(*single));
+                    match destination {
+                        Some(Location::Memory { address, .. }) => {
+                            let memory = expression.read(&Variable::Memory);
+                            let addr = expression.address(address);
+                            assignment(
+                                binding,
+                                format!("{name}({memory}, {addr}, {})", args.join(", ")),
+                            )
+                        }
+                        _ => {
+                            let rhs = format!("{name}({})", args.join(", "));
+                            match binding.writes.as_slice() {
+                                [single_write] => format!("d{single_write} = {rhs};"),
+                                [ps0, ps1] if *duplicate_ps1 => {
+                                    format!("(d{ps0}, d{ps1}) = {rhs};")
+                                }
+                                [lt, gt, eq, so] if op.is_comparison() => {
+                                    format!("(d{lt}, d{gt}, d{eq}, d{so}) = {rhs};")
+                                }
+                                _ => {
+                                    expression.missing_outputs = true;
+                                    "unknown_effects();".to_owned()
+                                }
+                            }
                         }
                     }
                 }
