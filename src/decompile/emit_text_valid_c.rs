@@ -42,6 +42,38 @@ impl Printer<'_> {
         written.iter().map(|name| format!("__{name}")).collect()
     }
 
+    /// [`Self::valid_c_suffix`] for a PowerPC or R5900 intrinsic. The one
+    /// result of an arithmetic operation goes without saying, so its register
+    /// is left out (an R5900 comparison's name has its condition); a PowerPC
+    /// comparison names the condition it answers (`__ppc_fcmpu__lt(a, b)`),
+    /// and several results are all named.
+    pub(super) fn console_suffix(&self, written: &[String]) -> String {
+        if !self.valid_c {
+            return String::new();
+        }
+        let numbered = |name: &str| {
+            ["ppc_f", "ppc_ps1_f"]
+                .iter()
+                .filter_map(|prefix| name.strip_prefix(prefix))
+                .any(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+        };
+        if let [only] = written
+            && (numbered(only) || only.starts_with("r5900_"))
+        {
+            return String::new();
+        }
+        written
+            .iter()
+            .map(|name| {
+                let condition = name
+                    .strip_prefix("ppc_cr")
+                    .and_then(|rest| rest.split_once('_'))
+                    .map_or(name.as_str(), |(_, condition)| condition);
+                format!("__{condition}")
+            })
+            .collect()
+    }
+
     /// The input of `reads` that is register `root`, by its value.
     fn input_of(
         &self,

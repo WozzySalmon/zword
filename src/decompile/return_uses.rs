@@ -437,6 +437,9 @@ pub struct CallerIndex {
     /// sorted and without the parts a function runs in another's frame:
     /// where a caller that hands a result on starts.
     functions: Vec<(u64, u64)>,
+    /// The index of an R5900 or 32-bit PowerPC image, which answers in
+    /// place of the x86-64 fields above (`console`).
+    console: Option<Box<console::ConsoleIndex>>,
 }
 
 /// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
@@ -1359,6 +1362,12 @@ impl CallerIndex {
                 ..Self::default()
             });
         }
+        if let Some(console) = console::ConsoleIndex::build(image) {
+            return Some(Self {
+                console: Some(Box::new(console)),
+                ..Self::default()
+            });
+        }
         if image.info.architecture != "x86_64" {
             return None;
         }
@@ -1696,6 +1705,9 @@ impl CallerIndex {
     }
 
     fn unread_result_with(&self, entry: u64, floats: bool) -> Option<UnreadResult> {
+        if let Some(console) = &self.console {
+            return console.unread_result(entry);
+        }
         if let Some(arm32) = &self.arm32 {
             let at = arm32
                 .handlers
@@ -3023,6 +3035,7 @@ impl CodeScan {
             readers: Mutex::default(),
             arm32: None,
             functions: Vec::new(),
+            console: None,
         }
     }
 }
@@ -3968,6 +3981,9 @@ pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
                 )
         })
 }
+
+#[path = "return_uses_console.rs"]
+mod console;
 
 #[cfg(test)]
 #[path = "return_uses_tests.rs"]

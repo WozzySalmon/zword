@@ -965,6 +965,8 @@ pub struct CalleeNames {
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
+    mips_gp: Option<u64>,
+    power_small_data: (Option<u64>, Option<u64>),
 }
 
 /// Bytes of constant data kept per image.
@@ -4062,6 +4064,14 @@ impl CalleeSource for CalleeNames {
         Some(self)
     }
 
+    fn mips_gp(&self) -> Option<u64> {
+        self.mips_gp
+    }
+
+    fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+        self.power_small_data
+    }
+
     fn address_name(&self, address: u64) -> Option<super::names::AddressName> {
         self.names_layer_address(address)
     }
@@ -6766,6 +6776,8 @@ impl Builder {
             address_book: super::names::AddressBook::default(),
             import_pointers: InputMap::default(),
             constant_data: ConstantData::default(),
+            mips_gp: image.mips_gp(),
+            power_small_data: image.power_small_data_bases(),
         }
     }
 }

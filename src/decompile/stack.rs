@@ -127,12 +127,67 @@ impl<'a> Resolver<'a> {
                     &mut accesses,
                 );
             }
+            Effect::R5900Quadword { address, store, .. } => {
+                if let Value::Binary {
+                    op: BinaryOp::And,
+                    left,
+                    right,
+                    bits: 32,
+                } = address.as_ref()
+                    && matches!(
+                        right.as_ref(),
+                        Value::Constant {
+                            value: 0xffff_fff0,
+                            bits: 32
+                        }
+                    )
+                    && let Value::Address { address: ea, .. } = left.as_ref()
+                {
+                    let kind = if *store { Write } else { Read };
+                    let before = accesses.len();
+                    self.observe(ea, binding, 128, kind, 1, &mut accesses);
+                    if accesses
+                        .get(before)
+                        .is_some_and(|access| access.displacement.rem_euclid(16) != 0)
+                    {
+                        accesses.truncate(before);
+                    }
+                }
+            }
+            Effect::R5900Unaligned { op, address, .. } => {
+                let width: i64 = if op.is_64() { 8 } else { 4 };
+                let kind = if op.is_store() { Write } else { Read };
+                let before = accesses.len();
+                self.observe(address, binding, (width * 8) as u16, kind, 1, &mut accesses);
+                if let Some(access) = accesses.get_mut(before) {
+                    let k = access.displacement.rem_euclid(width);
+                    let (start, bytes) = if op.is_left() {
+                        (access.displacement - k, k + 1)
+                    } else {
+                        (access.displacement, width - k)
+                    };
+                    access.displacement = start;
+                    access.width_bits = (bytes * 8) as u16;
+                }
+            }
             Effect::StoreWords32 { address, values } => {
                 for value in values {
                     self.observe_value(value, binding, &mut accesses);
                 }
                 let count = u16::try_from(values.len()).unwrap_or(0);
                 self.observe(address, binding, 32, Write, count, &mut accesses);
+            }
+            Effect::PowerFloat {
+                operands,
+                destination,
+                ..
+            } => {
+                for operand in operands {
+                    self.observe_value(operand, binding, &mut accesses);
+                }
+                if let Some(Location::Memory { address, bits }) = destination {
+                    self.observe(address, binding, *bits, Write, 1, &mut accesses);
+                }
             }
             Effect::DiscardLoad { address, bits } => {
                 self.observe(address, binding, *bits, Read, 1, &mut accesses);

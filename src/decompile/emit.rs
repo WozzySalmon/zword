@@ -433,6 +433,155 @@ pub fn printed_operands(
     }
 }
 
+/// Whether `id` is an R5900 128-bit low-64 `Op::Insert` whose upper 64 bits
+/// are never observed anywhere in `function`, so only its low 64-bit `v`
+/// operand is shown.
+pub(super) fn r5900_low64_insert(
+    function: &Function,
+    upper_observed: &[bool],
+    id: ValueId,
+) -> Option<ValueId> {
+    if upper_observed.is_empty() {
+        return None;
+    }
+    let value = function.value(id);
+    if value.bits != 128 || upper_observed.get(id as usize).copied().unwrap_or(true) {
+        return None;
+    }
+    match value.op {
+        Op::Insert { lo: 0, v, .. } if function.value(v).bits == 64 => Some(v),
+        _ => None,
+    }
+}
+
+/// Like [`printed_operands`], omitting the untouched upper-64-bit `into`
+/// operand of an R5900 128-bit low-64 `Op::Insert` when nothing in `function`
+/// ever observes bits `64..128` of that value.
+pub(super) fn printed_operands_with_r5900(
+    function: &Function,
+    calls: &CallTable,
+    upper_observed: &[bool],
+    id: ValueId,
+    out: &mut Vec<ValueId>,
+) {
+    if let Some(low) = r5900_low64_insert(function, upper_observed, id) {
+        out.clear();
+        out.push(low);
+        return;
+    }
+    printed_operands(function, calls, id, out);
+}
+
+/// Whether any 128-bit value in an R5900 function has its upper 64 bits
+/// observed (quadword store, high extract, 128-bit arithmetic/compare, or
+/// non-scalar intrinsic). Returns `(has_r5900_gpr, observed_per_value)`.
+pub(super) fn r5900_upper_observed_map(function: &Function) -> (bool, Vec<bool>) {
+    let has_r5900 = function.vars.iter().any(|var| {
+        matches!(
+            &var.variable,
+            crate::ssa::Variable::Register { root } if root.starts_with("r5900_r")
+        )
+    });
+    if !has_r5900 {
+        return (false, Vec::new());
+    }
+    let mut observed = vec![false; function.values.len()];
+    let mut worklist: Vec<ValueId> = Vec::new();
+    let mark = |id: ValueId, observed: &mut [bool], worklist: &mut Vec<ValueId>| {
+        if let Some(slot) = observed.get_mut(id as usize)
+            && !*slot
+        {
+            *slot = true;
+            worklist.push(id);
+        }
+    };
+    let source_reads_upper64 = |source: &crate::ir::Value| -> bool {
+        matches!(
+            source,
+            crate::ir::Value::Read { location }
+                if matches!(
+                    location.as_ref(),
+                    crate::ir::Location::Register { slice }
+                        if u16::from(slice.low_bit) + u16::from(slice.bits) > 64
+                )
+        )
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Store { v, .. } if function.value(*v).bits > 64 => {
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Extract { v, lo } if u16::from(*lo) + value.bits > 64 => {
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Bin(_, a, b) if value.bits > 64 => {
+                mark(*a, &mut observed, &mut worklist);
+                mark(*b, &mut observed, &mut worklist);
+            }
+            Op::Cmp { a, b, .. }
+                if function.value(*a).bits > 64 || function.value(*b).bits > 64 =>
+            {
+                mark(*a, &mut observed, &mut worklist);
+                mark(*b, &mut observed, &mut worklist);
+            }
+            Op::Not(a) | Op::Neg(a) if value.bits > 64 => {
+                mark(*a, &mut observed, &mut worklist);
+            }
+            Op::Intrinsic { name, args } => {
+                let is_scalar_r5900 =
+                    function
+                        .intrinsics
+                        .get(*name as usize)
+                        .is_some_and(|intrinsic| {
+                            matches!(
+                                intrinsic,
+                                IntrinsicDef::Effect { effect, .. }
+                                    if match effect.as_ref() {
+                                        Effect::R5900Unaligned { .. }
+                                        | Effect::R5900System { .. } => true,
+                                        Effect::R5900Float { sources, .. } => {
+                                            !sources.iter().any(source_reads_upper64)
+                                        }
+                                        _ => false,
+                                    }
+                            )
+                        });
+                if !is_scalar_r5900 {
+                    for &arg in args {
+                        if function.value(arg).bits > 64 {
+                            mark(arg, &mut observed, &mut worklist);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        let Some(value) = function.values.get(id as usize) else {
+            continue;
+        };
+        match &value.op {
+            Op::Phi { inputs, .. } => {
+                for &(_, arg) in inputs {
+                    mark(arg, &mut observed, &mut worklist);
+                }
+            }
+            Op::Insert { into, lo: 0, .. } => mark(*into, &mut observed, &mut worklist),
+            Op::Insert { into, v, .. } => {
+                mark(*into, &mut observed, &mut worklist);
+                mark(*v, &mut observed, &mut worklist);
+            }
+            Op::Select { t, f, .. } => {
+                mark(*t, &mut observed, &mut worklist);
+                mark(*f, &mut observed, &mut worklist);
+            }
+            _ => {}
+        }
+    }
+    (true, observed)
+}
+
 /// The operands of a block's terminator that the output shows.
 pub fn terminator_operands(
     function: &Function,
@@ -505,6 +654,133 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
     returned_at(function, values).map(|(_, value)| value)
 }
 
+/// Whether `target` is an operand of a value, or of a terminator other
+/// than a return.
+fn has_non_return_reader(function: &Function, target: ValueId) -> bool {
+    function.values.iter().any(|value| {
+        let mut read = false;
+        value
+            .op
+            .for_each_operand(|operand| read |= operand == target);
+        read
+    }) || function.blocks.iter().any(|block| {
+        let mut read = false;
+        if !matches!(block.term, Terminator::Return { .. }) {
+            block
+                .term
+                .for_each_operand(|operand| read |= operand == target);
+        }
+        read
+    })
+}
+
+/// Whether `id` is the register result of a PowerPC floating-point
+/// operation (`Effect::PowerFloat` other than a store or a compare).
+fn power_float_result(function: &Function, id: ValueId) -> bool {
+    let Op::Result { of, .. } = function.value(id).op else {
+        return false;
+    };
+    let Op::Intrinsic { name, .. } = function.value(of).op else {
+        return false;
+    };
+    matches!(
+        function.intrinsics.get(name as usize),
+        Some(IntrinsicDef::Effect { effect, .. })
+            if matches!(effect.as_ref(), Effect::PowerFloat { op, .. }
+                if !op.is_store() && !op.is_comparison())
+    )
+}
+
+/// Whether the value F1 holds at a PowerPC return is the function's
+/// floating-point result (the PowerPC profile layer). The PowerPC ABIs return `float`
+/// and `double` alike in F1, in double format (a `float` result is a double
+/// rounded to single precision), so the value is always shown as the
+/// 64-bit `double` lane.
+///
+/// On every path into the return F1 must hold a value the function put
+/// there: the result of a floating-point operation, a constant, another
+/// register moved in (`fmr`), or a value loaded from memory. What a call
+/// left in F1 (or an unknown) is no result. A computed result is returned
+/// even when the function also stores or compares it. A value that was only
+/// loaded is returned only when nothing else reads it: a copy helper
+/// (`lfs f1, 0(r3); stfs f1, 0(r4)`) loads F1 to store it, not to return it.
+fn power_f1_returned(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![(value, 0_u8)];
+    let mut loaded = false;
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            Op::Phi { .. } | Op::CallResult { .. } | Op::Unknown { .. } => return false,
+            Op::LiveIn(_) | Op::Const(_) => {}
+            _ if power_float_result(function, id) => {}
+            _ => loaded = true,
+        }
+    }
+    !loaded
+        || (!super::calls::leftover(function, value, true)
+            && !has_non_return_reader(function, value))
+}
+
+/// Whether `id` is the register result of an R5900 floating-point or VU0
+/// scalar/vector operation (`R5900Float`, `R5900Vector`).
+fn r5900_float_result(function: &Function, id: ValueId) -> bool {
+    let mut current = id;
+    for _ in 0..4 {
+        match function.value(current).op {
+            Op::Extract { v, .. } | Op::Ext { v, .. } => current = v,
+            Op::Result { of, .. } => {
+                let Op::Intrinsic { name, .. } = function.value(of).op else {
+                    return false;
+                };
+                return matches!(
+                    function.intrinsics.get(name as usize),
+                    Some(IntrinsicDef::Effect { effect, .. })
+                        if matches!(
+                            effect.as_ref(),
+                            Effect::R5900Float { .. } | Effect::R5900Vector { .. }
+                        )
+                );
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether the value `$f0` holds at an R5900 return is the function's
+/// floating-point result: computed float/VU0 results (even if also stored or
+/// compared) or constants/entry moves, plus loads that are not copied away.
+fn r5900_f0_returned(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![(value, 0_u8)];
+    let mut loaded = false;
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            Op::Phi { .. } | Op::CallResult { .. } | Op::Unknown { .. } => return false,
+            Op::LiveIn(_) | Op::Const(_) => {}
+            _ if r5900_float_result(function, id) => {}
+            _ => loaded = true,
+        }
+    }
+    !loaded
+        || (!super::calls::leftover(function, value, true)
+            && !has_non_return_reader(function, value))
+}
+
 /// [`returned`] with the register that holds the value.
 ///
 /// A return observes a floating-point return register only where a value
@@ -555,15 +831,21 @@ fn returned_under(
         _ => None,
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(var)
-            if (function.var_is(var, "xmm0")
+        RetLoc::Vector(var) if returned_value(function, var, value) => {
+            if function.var_is(var, "ppc_f1") {
+                power_f1_returned(function, value).then_some((loc, value))
+            } else if function.var_is(var, "r5900_f0") {
+                r5900_f0_returned(function, value).then_some((loc, value))
+            } else if function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
-                || function.var_is(var, "arm_d0"))
-                && returned_value(function, var, value) =>
-        {
-            // The lane itself where the register holds it zero-extended;
-            // nothing where it holds a vector.
-            vector_lane(function, var, value).map(|(shown, _)| (loc, shown))
+                || function.var_is(var, "arm_d0")
+            {
+                // The lane itself where the register holds it zero-extended;
+                // nothing where it holds a vector.
+                vector_lane(function, var, value).map(|(shown, _)| (loc, shown))
+            } else {
+                None
+            }
         }
         _ => None,
     });
@@ -739,6 +1021,12 @@ pub fn float_returned_lane(
 ) -> Option<super::calls::FloatLane> {
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::Vector(var) if function.var_is(var, "ppc_f1") => {
+            Some(super::calls::FloatLane::Double)
+        }
+        RetLoc::Vector(var) if function.var_is(var, "r5900_f0") => {
+            Some(super::calls::FloatLane::Float)
+        }
         RetLoc::Vector(var) => vector_lane(function, var, value).map(|(_, lane)| lane),
         _ => None,
     })
@@ -1204,6 +1492,7 @@ struct Plan {
     binds: IdMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
     hidden_pushes: Vec<String>,
+    r5900_upper_observed: Vec<bool>,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -1223,6 +1512,47 @@ pub(crate) fn whole_byte_swap(function: &Function, id: ValueId) -> Option<ValueI
         [arg] if *lane_bits == value.bits => Some(*arg),
         _ => None,
     }
+}
+
+/// Values whose every reader is a store of that value (not its address and
+/// not a join, a terminator or any other operation).
+fn read_only_as_stored_values(function: &Function) -> Vec<bool> {
+    let count = function.values.len();
+    let mut stored = vec![false; count];
+    let mut other = vec![false; count];
+    for block in &function.blocks {
+        for &phi in &block.phis {
+            function
+                .value(phi)
+                .op
+                .for_each_operand(|operand| other[operand as usize] = true);
+        }
+        for &id in &block.body {
+            let op = &function.value(id).op;
+            match op {
+                Op::Store { v, .. } => {
+                    let mut seen = false;
+                    op.for_each_operand(|operand| {
+                        if operand == *v && !seen {
+                            seen = true;
+                        } else {
+                            other[operand as usize] = true;
+                        }
+                    });
+                    stored[*v as usize] = true;
+                }
+                _ => op.for_each_operand(|operand| other[operand as usize] = true),
+            }
+        }
+        block
+            .term
+            .for_each_operand(|operand| other[operand as usize] = true);
+    }
+    stored
+        .iter()
+        .zip(&other)
+        .map(|(&stored, &other)| stored && !other)
+        .collect()
 }
 
 /// Code whose memory is big-endian (32-bit and big-endian 64-bit PowerPC,
@@ -1279,6 +1609,33 @@ pub struct FrameSaves {
     /// The values recovered calls take as stack arguments: a push of one
     /// of them may pass it, and is no alignment push.
     pub stack_arguments: Vec<ValueId>,
+}
+
+/// Whether the PowerPC rules of the PowerPC profile layer apply: the function was
+/// lifted with IR schema 1061 (`POWER_FLOAT_IR_SCHEMA_VERSION`) or later.
+pub(crate) fn power_float_rules(function: &Function) -> bool {
+    function.source_schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+}
+
+/// The operand of a PowerPC single-precision conversion (`widen`: `lfs`'s
+/// single to double; otherwise `stfs`'s double to single).
+pub(crate) fn power_single_operand(
+    function: &Function,
+    id: ValueId,
+    widen: bool,
+) -> Option<ValueId> {
+    let Op::Intrinsic { name, ref args } = function.value(id).op else {
+        return None;
+    };
+    match (function.intrinsics.get(name as usize), args.as_ref()) {
+        (
+            Some(IntrinsicDef::Value {
+                op: super::hir::ValueOp::PowerSingle { widen: found },
+            }),
+            [operand],
+        ) if *found == widen => Some(*operand),
+        _ => None,
+    }
 }
 
 /// `home_spills` is the use-types layer: under Microsoft x64 a spill of a
@@ -1354,13 +1711,32 @@ fn hide_saves(
                 continue;
             };
             // A big-endian store writes the swapped register value; the
-            // swap is then part of the save.
+            // swap is then part of the save. On R5900 EABI64, `sd` saves the
+            // low 64-bit slice of a 128-bit GPR root.
             let stored = v;
+            let r5900 = convention == CallConvention::R5900Eabi64;
             let (v, swap) = match big_endian_memory(Some(convention))
                 .then(|| whole_byte_swap(function, v))
                 .flatten()
             {
                 Some(inner) => (inner, Some(stored)),
+                None if r5900 => match function.value(v) {
+                    val if val.bits == 64 => match val.op {
+                        Op::Extract { v: inner, lo: 0 } => (inner, Some(stored)),
+                        _ => (v, None),
+                    },
+                    _ => (v, None),
+                },
+                None => (v, None),
+            };
+            // A Gekko/Broadway `psq_st` save (IR schema 1061 on) stores each
+            // paired-single slot narrowed to a single: the narrowing is
+            // part of the save.
+            let (v, narrow) = match power_float_rules(function)
+                .then(|| power_single_operand(function, v, false))
+                .flatten()
+            {
+                Some(inner) => (inner, Some(v)),
                 None => (v, None),
             };
             // The word an APCS frame push stores for the PC (`arm32_apcs_ir`)
@@ -1387,14 +1763,36 @@ fn hide_saves(
                 CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
-            let width: u16 = if convention == CallConvention::Ppc32Sysv
+            let stored_bits = function.value(stored).bits;
+            let power_fpr =
+                power && power_float_rules(function) && crate::power_ir::is_float_root(root);
+            // A narrowed store is a save only of a floating-point register
+            // (a `psq_st` slot, next to the `stfd` that saves the double),
+            // and like every save only where nothing reads the slot back.
+            if narrow.is_some() && !power_fpr {
+                continue;
+            }
+            let width: u16 = if narrow.is_some() {
+                32
+            } else if power_fpr {
+                64
+            } else if r5900 {
+                if root.starts_with("r5900_f") {
+                    32
+                } else if matches!(stored_bits, 64 | 128) {
+                    stored_bits
+                } else {
+                    64
+                }
+            } else if convention == CallConvention::Ppc32Sysv
                 || matches!(
                     convention,
                     CallConvention::I386(_)
                         | CallConvention::Aapcs32
                         | CallConvention::Aapcs32Vfp
                         | CallConvention::M68kGcc
-                ) {
+                )
+            {
                 32
             } else if let Some(variant) = mips {
                 u16::from(variant.gpr_bits())
@@ -1415,7 +1813,8 @@ fn hide_saves(
                 || (matches!(
                     convention,
                     CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
-                ) && root == "arm_r14");
+                ) && root == "arm_r14")
+                || (r5900 && root == "r5900_r31");
             // PowerPC's back chain: the entry stack pointer stored at the
             // new stack pointer by `stdu`/`stwu`, read only by unwinders.
             let back_chain = power && var == sp;
@@ -1488,8 +1887,13 @@ fn hide_saves(
                 }
                 continue;
             }
+            let compared_bits = if narrow.is_some() || r5900 {
+                stored_bits
+            } else {
+                bits
+            };
             if (var == sp && !back_chain)
-                || (bits != width && !frame_spill)
+                || (compared_bits != width && !frame_spill)
                 || !(convention.preserves_register(root)
                     || link
                     || home_spill
@@ -1505,17 +1909,17 @@ fn hide_saves(
             kind[id as usize] = Kind::HiddenSave;
             // The swap a big-endian save stores is printed nowhere else
             // when the save is its only reader.
-            if let Some(swap) = swap {
+            for part in [swap, narrow].into_iter().flatten() {
                 let mut readers = 0_usize;
                 for value in &function.values {
                     value.op.for_each_operand(|operand| {
-                        if operand == swap {
+                        if operand == part {
                             readers += 1;
                         }
                     });
                 }
                 if readers == 1 {
-                    kind[swap as usize] = Kind::Skip;
+                    kind[part as usize] = Kind::Skip;
                 }
             }
             // The saves named are registers of the function's caller.
@@ -1553,6 +1957,7 @@ fn plan(
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
     let count = function.values.len();
+    let (_, r5900_upper_observed) = r5900_upper_observed_map(function);
     let positions = Positions::new(function);
     let mut marked = vec![false; count];
     let mut uses = vec![0u32; count];
@@ -1625,7 +2030,13 @@ fn plan(
                 }
             }
             _ => {
-                printed_operands(function, calls, id, &mut operands);
+                printed_operands_with_r5900(
+                    function,
+                    calls,
+                    &r5900_upper_observed,
+                    id,
+                    &mut operands,
+                );
                 let block = positions.block[id as usize];
                 for &operand in &operands {
                     read(
@@ -1712,7 +2123,15 @@ fn plan(
         &mut vars,
         budget,
     )?;
-    inline_conversions(function, graph, &mut kind, &mut var_of, &vars, budget)?;
+    inline_conversions(
+        function,
+        graph,
+        &r5900_upper_observed,
+        &mut kind,
+        &mut var_of,
+        &vars,
+        budget,
+    )?;
     super::condense_inline::inline_single_use(
         function,
         &graph.dom.rpo,
@@ -1744,6 +2163,9 @@ fn plan(
         read_once,
         budget,
     )?;
+    if convention == Some(CallConvention::R5900Eabi64) {
+        drop_unread_pure_values(function, calls, switches, &r5900_upper_observed, &mut kind);
+    }
     Ok(Plan {
         kind,
         var_of,
@@ -1751,7 +2173,85 @@ fn plan(
         binds,
         hidden_saves,
         hidden_pushes,
+        r5900_upper_observed,
     })
+}
+
+/// R5900: a pure value folded into, or computed only for, a register save
+/// the text hides (`Kind::HiddenSave`) has no reader left to print it in,
+/// and would otherwise be printed on its own (`uint32_t v2 = r5900_r29 -
+/// 0x10;`, the address of the `$ra` save). Such values, and then the pure
+/// operands only they read, print nothing.
+fn drop_unread_pure_values(
+    function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
+    r5900_upper_observed: &[bool],
+    kind: &mut [Kind],
+) {
+    let pure = |id: ValueId| {
+        matches!(
+            function.value(id).op,
+            Op::Bin(..) | Op::Ext { .. } | Op::Extract { .. } | Op::Insert { .. }
+        )
+    };
+    let mut readers = vec![0_u32; function.values.len()];
+    let mut operands = Vec::new();
+    for (number, block) in function.blocks.iter().enumerate() {
+        match switches.get(&(number as u32)) {
+            Some(switch) => readers[switch.sel as usize] += 1,
+            None => {
+                terminator_operands(function, calls, number as u32, &mut operands);
+                for &operand in &operands {
+                    readers[operand as usize] += 1;
+                }
+            }
+        }
+        for &id in block.phis.iter().chain(&block.body) {
+            if matches!(kind[id as usize], Kind::Skip | Kind::HiddenSave) {
+                continue;
+            }
+            if let Op::Phi { inputs, .. } = &function.value(id).op {
+                for &(_, input) in inputs.iter() {
+                    readers[input as usize] += 1;
+                }
+                continue;
+            }
+            printed_operands_with_r5900(function, calls, r5900_upper_observed, id, &mut operands);
+            for &operand in &operands {
+                readers[operand as usize] += 1;
+            }
+        }
+    }
+    for call in calls.calls.iter().filter(|call| call.hide_arguments) {
+        for arg in &call.args {
+            readers[arg.value as usize] += 1;
+        }
+    }
+    let mut work: Vec<ValueId> = (0..function.values.len() as ValueId)
+        .filter(|&id| {
+            readers[id as usize] == 0
+                && matches!(kind[id as usize], Kind::Fold | Kind::Trivial)
+                && pure(id)
+        })
+        .collect();
+    while let Some(id) = work.pop() {
+        if kind[id as usize] == Kind::Skip {
+            continue;
+        }
+        kind[id as usize] = Kind::Skip;
+        printed_operands_with_r5900(function, calls, r5900_upper_observed, id, &mut operands);
+        for &operand in &operands {
+            let slot = operand as usize;
+            readers[slot] = readers[slot].saturating_sub(1);
+            if readers[slot] == 0
+                && matches!(kind[slot], Kind::Fold | Kind::Trivial)
+                && pure(operand)
+            {
+                work.push(operand);
+            }
+        }
+    }
 }
 
 /// Nodes of an expression printed again at each reader.
@@ -1769,6 +2269,7 @@ const MAX_INLINE_NODES: u8 = 4;
 fn inline_conversions(
     function: &Function,
     graph: &Graph,
+    r5900_upper_observed: &[bool],
     kind: &mut [Kind],
     var_of: &mut [u32],
     vars: &[VarInfo],
@@ -1784,6 +2285,11 @@ fn inline_conversions(
     };
     // Nodes each inlined expression prints, so that inlining stays small.
     let mut size = vec![1u8; function.values.len()];
+    let only_stored = if power_float_rules(function) {
+        read_only_as_stored_values(function)
+    } else {
+        Vec::new()
+    };
     // Operands before their readers.
     for &block in &graph.dom.rpo {
         for &id in &function.blocks[block as usize].body {
@@ -1795,6 +2301,9 @@ fn inline_conversions(
             }
             let (operand, constant) = match &function.value(id).op {
                 Op::Ext { v, .. } | Op::Extract { v, .. } => (*v, false),
+                _ if let Some(low) = r5900_low64_insert(function, r5900_upper_observed, id) => {
+                    (low, false)
+                }
                 Op::Bin(
                     BinaryOp::Add
                     | BinaryOp::Subtract
@@ -1805,6 +2314,35 @@ fn inline_conversions(
                     a,
                     b,
                 ) if matches!(function.value(*b).op, Op::Const(_)) => (*a, true),
+                _ if power_float_rules(function)
+                    && let Some(inner) = whole_byte_swap(function, id)
+                    && !matches!(function.value(inner).op, Op::Load { .. }) =>
+                {
+                    if fixed(inner, kind, var_of) {
+                        kind[slot] = Kind::Trivial;
+                        var_of[slot] = NONE;
+                    } else if kind[inner as usize] == Kind::Fold
+                        && function.value(inner).class == Class::Int
+                    {
+                        // Move the variable from the unwrapped ByteSwap to
+                        // its inner value so big-endian stores print the
+                        // variable once without a dead ByteSwap temporary or
+                        // duplicated loads. Never touch `ByteSwap(Op::Load)`,
+                        // which `emit_text` prints directly as a big-endian
+                        // dereference only while the Load has no variable.
+                        kind[inner as usize] = Kind::Var;
+                        var_of[inner as usize] = var;
+                        kind[slot] = Kind::Trivial;
+                        var_of[slot] = NONE;
+                    } else if only_stored.get(slot).copied().unwrap_or(false) {
+                        // Only big-endian stores read the swap, and they
+                        // print its operand: a variable for it would be a
+                        // dead `vN = __byte_swap(...)` line.
+                        kind[slot] = Kind::Trivial;
+                        var_of[slot] = NONE;
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let total = size[operand as usize]
@@ -2518,7 +3056,13 @@ impl Builder<'_> {
                 continue;
             }
             let mut operands = std::mem::take(&mut self.scratch);
-            printed_operands(function, self.calls, id, &mut operands);
+            printed_operands_with_r5900(
+                function,
+                self.calls,
+                &self.plan.r5900_upper_observed,
+                id,
+                &mut operands,
+            );
             let mut reads = Reads {
                 size: 1,
                 loads: TreeLoads::new(),
@@ -3598,8 +4142,8 @@ impl Builder<'_> {
         out: &mut Vec<Node>,
     ) -> Result<Flow, EmitError> {
         let function = self.function;
-        if let Some((dispatch, default)) = self.folded_guard(block) {
-            return self.switch_(dispatch, follow, out, Some((block, default)));
+        if let Some((dispatch, default, intermediates)) = self.folded_guard(block) {
+            return self.switch_(dispatch, follow, out, Some((block, default, intermediates)));
         }
         if self.switches.contains_key(&block) {
             return self.switch_(block, follow, out, None);
@@ -4300,38 +4844,81 @@ impl Builder<'_> {
     /// dispatch prints nothing of its own and the other arm is not where
     /// the innermost loop continues or ends, which only the loop's own
     /// `continue` or `break` reaches.
-    fn folded_guard(&self, guard: BlockId) -> Option<(BlockId, BlockId)> {
+    fn folded_guard(&self, guard: BlockId) -> Option<(BlockId, BlockId, Vec<BlockId>)> {
         let Terminator::Branch { then_, else_, .. } = self.function.blocks[guard as usize].term
         else {
             return None;
         };
-        let (dispatch, default) =
-            [(then_, else_), (else_, then_)]
-                .into_iter()
-                .find(|&(dispatch, _)| {
-                    self.switches
-                        .get(&dispatch)
+        let is_quiet = |bid: BlockId| {
+            let source = &self.function.blocks[bid as usize];
+            // The dispatch's own read of the selector (unoptimized switches)
+            // prints in the switch's head, not as a statement of its own.
+            let sel = self.switches.get(&bid).map(|switch| switch.sel);
+            source.phis.is_empty()
+                && source.body.iter().all(|&id| {
+                    Some(id) == sel
+                        || matches!(
+                            self.plan.kind[id as usize],
+                            Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
+                        )
+                })
+        };
+        let allow_linear_hops = self.function.vars.iter().any(|var| {
+            matches!(
+                &var.variable,
+                crate::ssa::Variable::Register { root } if root.starts_with("r5900_")
+            )
+        });
+        let (dispatch, default, intermediates) = [(then_, else_), (else_, then_)]
+            .into_iter()
+            .find_map(|(arm, default)| {
+                if self
+                    .switches
+                    .get(&arm)
+                    .is_some_and(|switch| switch.guard == guard)
+                {
+                    return Some((arm, default, Vec::new()));
+                }
+                if !allow_linear_hops {
+                    return None;
+                }
+                let mut cur = arm;
+                let mut mids = Vec::new();
+                for _ in 0..4 {
+                    if cur == default
+                        || self.emitted[cur as usize]
+                        || self.reserved[cur as usize] != 0
+                        || self.function.blocks[cur as usize].preds.len() != 1
+                        || !is_quiet(cur)
+                    {
+                        return None;
+                    }
+                    let Terminator::Jump(next) = self.function.blocks[cur as usize].term else {
+                        return None;
+                    };
+                    mids.push(cur);
+                    if self
+                        .switches
+                        .get(&next)
                         .is_some_and(|switch| switch.guard == guard)
-                })?;
+                    {
+                        return Some((next, default, mids));
+                    }
+                    if mids.contains(&next) {
+                        return None;
+                    }
+                    cur = next;
+                }
+                None
+            })?;
         if dispatch == default || self.emitted[dispatch as usize] {
             return None;
         }
-        let source = &self.function.blocks[dispatch as usize];
-        // The dispatch's own read of the selector (unoptimized switches)
-        // prints in the switch's head, not as a statement of its own.
-        let sel = self.switches.get(&dispatch).map(|switch| switch.sel);
-        let quiet = source.phis.is_empty()
-            && source.body.iter().all(|&id| {
-                Some(id) == sel
-                    || matches!(
-                        self.plan.kind[id as usize],
-                        Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
-                    )
-            });
+        let quiet = is_quiet(dispatch);
         let loop_edge = self.loops.last().is_some_and(|ctx| {
             ctx.exit == Some(default) || (ctx.continue_ok && ctx.header == default)
         });
-        (quiet && !loop_edge).then_some((dispatch, default))
+        (quiet && !loop_edge).then_some((dispatch, default, intermediates))
     }
 
     /// Lay out the jump table dispatch that ends `block` as a `switch`.
@@ -4350,7 +4937,7 @@ impl Builder<'_> {
         block: BlockId,
         follow: Option<BlockId>,
         out: &mut Vec<Node>,
-        guard: Option<(BlockId, BlockId)>,
+        guard: Option<(BlockId, BlockId, Vec<BlockId>)>,
     ) -> Result<Flow, EmitError> {
         let Some(switch) = self.switches.get(&block) else {
             return Err(EmitError::Internal("a switch without its dispatch"));
@@ -4358,7 +4945,7 @@ impl Builder<'_> {
         let sel = switch.sel;
         // With the guard taken over, values that go where the guard sends
         // the others are the default's too.
-        let fallback = guard.map(|(_, default)| default);
+        let fallback = guard.as_ref().map(|&(_, default, _)| default);
         let mut groups: Vec<(BlockId, Vec<u64>)> = Vec::new();
         for &(value, target) in &switch.cases {
             if fallback == Some(target) {
@@ -4371,9 +4958,9 @@ impl Builder<'_> {
         }
         groups.sort_by_key(|&(target, _)| (self.function.blocks[target as usize].start, target));
         // The paths meet where the guard's do, when the switch stands for it.
-        let from = guard.map_or(block, |(guard, _)| guard);
-        if let Some((guard, _)) = guard {
-            let Terminator::Branch { cond, .. } = self.function.blocks[guard as usize].term else {
+        let from = guard.as_ref().map_or(block, |&(guard, _, _)| guard);
+        if let Some((guard, _, intermediates)) = guard.as_ref() {
+            let Terminator::Branch { cond, .. } = self.function.blocks[*guard as usize].term else {
                 return Err(EmitError::Internal("a guard without its test"));
             };
             // The test is the switch's choice of the default: not printed.
@@ -4384,6 +4971,11 @@ impl Builder<'_> {
                 out.extend(dropped);
             }
             self.flush_all(out);
+            for &mid in intermediates {
+                self.emitted[mid as usize] = true;
+                out.push(Node::Label(mid));
+                self.block_statements(mid, out)?;
+            }
             self.emitted[block as usize] = true;
             out.push(Node::Label(block));
             self.block_statements(block, out)?;
@@ -4394,13 +4986,17 @@ impl Builder<'_> {
         for &(target, _) in &groups {
             copies.push(self.edge_copies(block, target)?);
         }
-        let default_copies = match guard {
-            Some((guard, default)) => Some(self.edge_copies(guard, default)?),
+        let default_copies = match guard.as_ref() {
+            Some(&(guard, default, _)) => Some(self.edge_copies(guard, default)?),
             None => None,
         };
         self.flush_all(out);
         let mut join = self.join_of(from, follow);
-        if join == block {
+        if join == block
+            || guard
+                .as_ref()
+                .is_some_and(|(_, _, intermediates)| intermediates.contains(&join))
+        {
             // The guard's other arm only leaves: the paths of the guard meet
             // nowhere before the dispatch, whose own paths meet further on.
             join = self.join_of(block, follow);
@@ -4464,7 +5060,7 @@ impl Builder<'_> {
         }
         // The guard's other arm, last: falling off its end leaves the switch.
         let default = match (guard, default_copies) {
-            (Some((guard, default)), Some(arm)) => {
+            (Some((guard, default, _)), Some(arm)) => {
                 self.release(default);
                 let mut body = arm;
                 if result.is_ok() {

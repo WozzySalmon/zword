@@ -40,7 +40,10 @@
 //! order: a folded call runs before the line that reads it.
 
 use super::calls::{CallTable, Frame, entry_stack_offset, stack_pointer};
-use super::emit::{Kind, Node, Stmt, Tree, VarIx, printed_operands, terminator_operands};
+use super::emit::{
+    Kind, Node, Stmt, Tree, VarIx, printed_operands_with_r5900, r5900_upper_observed_map,
+    terminator_operands,
+};
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, VarId,
 };
@@ -173,6 +176,7 @@ struct Planner<'a> {
     /// The lane-loads layer (`PassSet::LANE_LOADS`): a vector lane load
     /// reads memory as a load does.
     lane_loads: bool,
+    r5900_upper_observed: Vec<bool>,
 }
 
 /// The exclusive-ors of a frame address with another value that serve only
@@ -220,6 +224,7 @@ pub fn plan(
         folding: None,
         reader_call: None,
         into_call: vec![false; count],
+        r5900_upper_observed: r5900_upper_observed_map(function).1,
     };
     planner.quiet_checks(convention);
     planner.quiet_probes();
@@ -246,7 +251,13 @@ impl Planner<'_> {
 
     fn operands(&mut self, id: ValueId) -> Vec<ValueId> {
         let mut out = self.scratch.pop().unwrap_or_default();
-        printed_operands(self.function, self.calls, id, &mut out);
+        printed_operands_with_r5900(
+            self.function,
+            self.calls,
+            &self.r5900_upper_observed,
+            id,
+            &mut out,
+        );
         out
     }
 
@@ -542,7 +553,13 @@ impl Planner<'_> {
                             _ => None,
                         };
                         let mut operands = self.scratch.pop().unwrap_or_default();
-                        printed_operands(self.function, self.calls, *value, &mut operands);
+                        printed_operands_with_r5900(
+                            self.function,
+                            self.calls,
+                            &self.r5900_upper_observed,
+                            *value,
+                            &mut operands,
+                        );
                         let calls = self.calls;
                         let found =
                             self.scan_arguments(calls.of_value(*value), &operands, pointer, var);
@@ -1162,6 +1179,15 @@ impl Planner<'_> {
                 else {
                     continue;
                 };
+                // A big-endian PowerPC store writes the byte swap of the
+                // value the call shows (`calls::arguments`).
+                let stored = if super::emit::big_endian_memory(site.convention)
+                    && super::emit::power_float_rules(function)
+                {
+                    super::emit::whole_byte_swap(function, v).unwrap_or(v)
+                } else {
+                    v
+                };
                 // The very slot the argument is read from, with the value
                 // stored there: a store of the same value elsewhere in the
                 // frame is not what the call shows.
@@ -1174,7 +1200,7 @@ impl Planner<'_> {
                                 super::calls::ArgPlace::Stack { offset: place } => {
                                     // 68000 family: the store writes the
                                     // swap of the argument the call shows.
-                                    (arg.value == v
+                                    (arg.value == stored
                                         || (convention == Some(CallConvention::M68kGcc)
                                             && super::emit::whole_byte_swap(function, v)
                                                 == Some(arg.value)))

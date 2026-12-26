@@ -101,6 +101,14 @@ pub struct GraphSideInfo {
     /// `analysis::function_end_calls`). The graph is partial for each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_ends: Vec<u64>,
+    /// Known `$gp` constant for MIPS/R5900 images (`_gp` or `.reginfo`
+    /// `ri_gp_value`), when the image provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mips_gp: Option<u64>,
+    /// GameCube/Wii DOL small-data bases `(r13, r2)` the entry sets up
+    /// (`CalleeSource::power_small_data`), under the PowerPC profile layer.
+    #[serde(default, skip_serializing_if = "power_small_data_unknown")]
+    pub power_small_data: (Option<u64>, Option<u64>),
     /// Where the function needs a floating-point value its text would not
     /// show (semantic row 74). Derived from the IR by `xmm_results::sites`
     /// for the build at hand, and not stored.
@@ -165,6 +173,10 @@ fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
             }))
 }
 
+fn power_small_data_unknown(bases: &(Option<u64>, Option<u64>)) -> bool {
+    *bases == (None, None)
+}
+
 impl GraphSideInfo {
     pub fn from_graph(graph: &FunctionGraph) -> Self {
         Self {
@@ -219,6 +231,8 @@ impl GraphSideInfo {
                 .collect(),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
+            mips_gp: None,
+            power_small_data: (None, None),
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -270,6 +284,12 @@ impl GraphSideInfo {
                 && graph.architecture == "arm"
                 && graph.arm_mode.is_some()
                 && callees.arm32_vfp_arguments();
+            if graph.architecture == crate::mips::R5900_ARCHITECTURE {
+                side.mips_gp = callees.mips_gp();
+            }
+            if profile::has_power_float(profile.id) && graph.format == crate::dol::FORMAT {
+                side.power_small_data = callees.power_small_data();
+            }
             if profile::has_darwin_stack_check(profile.id) {
                 side.darwin_stack_checks =
                     super::darwin_stack_check::verified_calls(graph, callees);
@@ -1497,7 +1517,13 @@ fn run_lifted_forked(
         };
     }
     debug_assert!(profile.passes.contains(PassSet::PRUNED_SSA));
-    let options = build_options(profile);
+    let options = BuildOptions {
+        mips_gp: side.as_ref().and_then(|side| side.mips_gp),
+        power_small_data: side
+            .as_ref()
+            .map_or((None, None), |side| side.power_small_data),
+        ..build_options(profile)
+    };
     let mut output = match fork {
         Some(fork) => native_forked(ir, side, profile, &options, callees, Some(fork)),
         None => native(ir, side, profile, &options, callees),

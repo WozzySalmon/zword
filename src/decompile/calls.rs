@@ -306,6 +306,19 @@ pub trait CalleeSource {
         None
     }
 
+    /// Known `$gp` constant for MIPS/R5900 images (`_gp` or `.reginfo`
+    /// `ri_gp_value`), used to resolve `$gp`-relative small-data globals.
+    fn mips_gp(&self) -> Option<u64> {
+        None
+    }
+
+    /// GameCube/Wii DOL small-data bases `(r13, r2)` (`_SDA_BASE_`,
+    /// `_SDA2_BASE_`) the entry code sets up, used to resolve small-data
+    /// globals and constants (the PowerPC profile layer).
+    fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+        (None, None)
+    }
+
     /// A Control Flow Guard dispatch the load configuration does not name
     /// starts at `address`: a routine that is `jmp rax`, or a `jmp [slot]`
     /// thunk through a [`guard_dispatch_slot`](Self::guard_dispatch_slot).
@@ -919,7 +932,9 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
         ("elf" | "pe" | "macho", isa) if crate::aarch64::is_aarch64(isa) => {
             Some(CallConvention::Aapcs64)
         }
+        ("elf", crate::mips::R5900_ARCHITECTURE) => Some(CallConvention::R5900Eabi64),
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
+        (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(CallConvention::Ppc32Sysv),
         ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
             .map(crate::power_ir::convention)
             .or_else(|| {
@@ -1495,6 +1510,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => Some("mips64_r29"),
+        CallConvention::R5900Eabi64 => Some("r5900_r29"),
         CallConvention::I386(_) => Some("esp"),
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r13"),
         _ => None,
@@ -1529,7 +1545,8 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsN32
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
-        | CallConvention::MipsN64Be => Some(0),
+        | CallConvention::MipsN64Be
+        | CallConvention::R5900Eabi64 => Some(0),
         // i386: the arguments start at the stack pointer of the call.
         CallConvention::I386(_) => Some(0),
         // 68000 family: likewise.
@@ -1569,7 +1586,8 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsN32
         | CallConvention::MipsN32Be
         | CallConvention::MipsN64
-        | CallConvention::MipsN64Be => Some(0),
+        | CallConvention::MipsN64Be
+        | CallConvention::R5900Eabi64 => Some(0),
         // i386: above the four-byte return address.
         CallConvention::I386(_) => Some(4),
         // 68000 family: likewise.
@@ -1934,6 +1952,10 @@ pub(super) fn read_by_an_instruction(function: &Function, value: ValueId) -> boo
 /// return, what an earlier call left in the return register and the entry
 /// stack pointer (`mov rax, rsp` of a prologue) are leftovers.
 pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> bool {
+    let check_phi_reads = super::emit::power_float_rules(function)
+        || function.vars.iter().any(|var| {
+            matches!(&var.variable, Variable::Register { root } if root.starts_with("r5900_"))
+        });
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {
@@ -1943,6 +1965,9 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
         seen.push(id);
         match &function.value(id).op {
             Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                if check_phi_reads && read_by_an_instruction(function, id) {
+                    continue;
+                }
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }
             Op::Phi { .. } => return false,
@@ -2543,6 +2568,13 @@ pub fn prepare_with(
         let mut inputs: Vec<VarId> = convention
             .input_registers()
             .iter()
+            .chain(
+                super::ssa_build::console_float_arguments(
+                    convention,
+                    function.source_schema_version,
+                )
+                .iter(),
+            )
             .filter_map(|root| register(function, root))
             .collect();
         // A jump to a Go function may enter the write barrier's common
@@ -2596,7 +2628,7 @@ pub fn prepare_with(
                         Variable::Register {
                             root: (*root).into(),
                         },
-                        64,
+                        super::eval::root_bits(root),
                         Class::Int,
                     );
                     if !values.iter().any(|(loc, _)| loc.var() == var) {
@@ -3062,6 +3094,7 @@ const MAX_STACK_CHAIN: usize = 256;
 /// at function entry: a chain of additions and subtractions of constants
 /// (pushes, pops, frame allocation and release) ending at the entry value.
 pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option<i64> {
+    let wide_r5900_sp = function.var_name(sp) == "r5900_r29";
     let mut offset: i64 = 0;
     for _ in 0..MAX_STACK_CHAIN {
         let current = function.values.get(value as usize)?;
@@ -3075,6 +3108,11 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
         };
         match current.op {
             Op::LiveIn(var) if var == sp => return Some(offset),
+            Op::Ext { v, .. } | Op::Extract { lo: 0, v } | Op::Insert { lo: 0, v, .. }
+                if wide_r5900_sp =>
+            {
+                value = v;
+            }
             Op::Bin(BinaryOp::Add, a, b) => match (constant(a), constant(b)) {
                 (None, Some(c)) => {
                     offset = offset.checked_add(c)?;
@@ -3098,29 +3136,87 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
 
 /// `value` as an offset from the stack pointer at function entry.
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    let value = function.values.get(value as usize)?;
-    let leaf = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
-        Some(Op::LiveIn(var)) if *var == sp => Some(None),
-        Some(Op::Const(constant)) => Some(Some(constant.get())),
-        _ => None,
+    // Unwrap zero-offset width conversions (`Ext`, `Extract`, `Insert`) that
+    // wrap 32/64-bit stack offsets inside wider register roots (e.g. 128-bit
+    // R5900 GPRs).
+    let mut value_id = value;
+    let mut quadword_aligned = false;
+    for _ in 0..4 {
+        let current = function.values.get(value_id as usize)?;
+        match current.op {
+            Op::Bin(BinaryOp::And, a, b) if current.bits == 32 && !quadword_aligned => {
+                let is_qmask = |id: ValueId| {
+                    matches!(
+                        function.values.get(id as usize).map(|v| &v.op),
+                        Some(Op::Const(c)) if c.get() == 0xffff_fff0
+                    )
+                };
+                if is_qmask(b) {
+                    value_id = a;
+                    quadword_aligned = true;
+                } else if is_qmask(a) {
+                    value_id = b;
+                    quadword_aligned = true;
+                } else {
+                    break;
+                }
+            }
+            Op::Ext { v, .. } | Op::Extract { v, lo: 0 } | Op::Insert { v, lo: 0, .. } if !matches!(current.op, Op::Extract { .. } if matches!(function.values.get(v as usize).map(|inner| &inner.op), Some(Op::LiveIn(var)) if *var == sp)) =>
+            {
+                value_id = v;
+            }
+            _ => break,
+        }
+    }
+    let value = function.values.get(value_id as usize)?;
+    let is_sp = |id: ValueId| match function.values.get(id as usize) {
+        Some(v) if matches!(v.op, Op::LiveIn(var) if var == sp) => true,
+        // Wide register roots (such as 128-bit R5900 GPRs) address memory
+        // through their low 32- or 64-bit slice.
+        Some(v) if matches!(v.bits, 32 | 64) => match v.op {
+            Op::Extract { v: inner, lo: 0 } => matches!(
+                function.values.get(inner as usize).map(|inner| &inner.op),
+                Some(Op::LiveIn(var)) if *var == sp
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+    let leaf = |id: ValueId| {
+        if is_sp(id) {
+            Some(None)
+        } else if let Some(Op::Const(constant)) =
+            function.values.get(id as usize).map(|value| &value.op)
+        {
+            Some(Some(constant.get()))
+        } else {
+            None
+        }
     };
     let signed = |constant: u128| match value.bits {
         64 => Some(constant as u64 as i64),
         32 => Some(i64::from(constant as u32 as i32)),
         _ => None,
     };
-    match &value.op {
-        Op::LiveIn(var) if *var == sp => Some(0),
-        Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) | (Some(constant), None) => signed(constant),
-            _ => None,
-        },
-        Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) => signed(constant).and_then(i64::checked_neg),
-            _ => None,
-        },
-        _ => None,
+    let offset = if is_sp(value_id) {
+        0
+    } else {
+        match &value.op {
+            Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
+                (None, Some(constant)) | (Some(constant), None) => signed(constant)?,
+                _ => return None,
+            },
+            Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
+                (None, Some(constant)) => signed(constant).and_then(i64::checked_neg)?,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    };
+    if quadword_aligned && offset % 16 != 0 {
+        return None;
     }
+    Some(offset)
 }
 
 /// Stack bytes the function itself reads back or whose address it uses as
@@ -3178,10 +3274,14 @@ impl Frame {
                         }
                     }
                 }
-                // The parts of a stack address are not uses of it.
+                // The parts of a stack address (and width-reshaping wrappers
+                // around them) are not uses of it; any consumer that stores or
+                // passes the wrapped value marks it escaped via
+                // `entry_stack_offset`.
                 Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                     if matches!(function.value(*b).op, Op::Const(_))
                         || matches!(function.value(*a).op, Op::Const(_)) => {}
+                Op::Ext { .. } | Op::Extract { lo: 0, .. } | Op::Insert { lo: 0, .. } => {}
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
         }
@@ -3436,6 +3536,7 @@ fn reads_are_asked(convention: CallConvention) -> bool {
             | CallConvention::MipsN64Be
             | CallConvention::Aapcs32
             | CallConvention::Aapcs32Vfp
+            | CallConvention::R5900Eabi64
     )
 }
 
@@ -3459,6 +3560,11 @@ fn read_arguments(
         return None;
     }
     let mask = callees.argument_reads(address, convention)?;
+    // A callee read whole that takes no register argument: the call shows
+    // none, as `()`.
+    if mask == super::callee_reads::NO_ARGUMENTS {
+        return Some(Vec::new());
+    }
     let count = (32 - mask.leading_zeros()) as usize;
     if count == 0 || count > state.len() {
         return None;
@@ -3959,6 +4065,51 @@ fn arguments(
             },
         });
     }
+    // PS2 R5900 (`$f12-$f19`) and schema-61+ PowerPC (`f1-f8`) pass floating-
+    // point arguments in a separate register class. Append any float argument
+    // registers up to the last one the caller computed specifically for this
+    // call (not a leftover temporary already read by another instruction).
+    let console_floats =
+        super::ssa_build::console_float_arguments(convention, function.source_schema_version);
+    if !console_floats.is_empty() && source == Source::Heuristic {
+        let lane = if convention == CallConvention::R5900Eabi64 {
+            FloatLane::Float
+        } else {
+            FloatLane::Double
+        };
+        let fp_state: Vec<Option<(&Arg, Held, bool)>> = console_floats
+            .iter()
+            .map(|root| {
+                let var = register(function, root)?;
+                let arg = site
+                    .args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(var))?;
+                let h = held(function, arg);
+                if h == Held::Unknown {
+                    return None;
+                }
+                let set_for_call = h == Held::Set && !leftover(function, arg.value, false);
+                Some((arg, h, set_for_call))
+            })
+            .collect();
+        let fp_count = fp_state
+            .iter()
+            .rposition(|entry| entry.is_some_and(|(_, _, set_for_call)| set_for_call))
+            .map_or(0, |last| last + 1);
+        for entry in fp_state.iter().take(fp_count) {
+            let Some((arg, _, _)) = entry else {
+                break;
+            };
+            let ArgLoc::Register(var) = arg.loc;
+            args.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value: arg.value,
+                confidence: Confidence::Medium,
+                float: Some(lane),
+            });
+        }
+    }
     // A Go call whose further results the function reads (in `x4`, say)
     // may take every register below as an argument: the convention passes
     // and returns in the same registers, and no signature says how many
@@ -4199,6 +4350,8 @@ fn outgoing_slots(
     let mut slots: Vec<Option<ValueId>> = vec![None; wanted.min(MAX_STACK_ARGUMENTS)];
     let slot_bytes = stack_argument_slot_bytes(convention);
     let max_offset = slot_bytes * slots.len() as i64;
+    let big_endian_power = super::emit::big_endian_memory(Some(convention))
+        && super::emit::power_float_rules(function);
     let mut memory = site.mem;
     let evidence = check_overlap && stack.lookup.is_some();
     let mut candidates = 0u32;
@@ -4291,7 +4444,14 @@ fn outgoing_slots(
                     && slots[slot].is_none()
                     && frame.is_outgoing(offset, slot_bytes)
                 {
-                    slots[slot] = Some(*v);
+                    // A big-endian PowerPC store writes the byte swap of its
+                    // value; the callee's big-endian load reads the value.
+                    let value = if big_endian_power {
+                        super::emit::whole_byte_swap(function, *v).unwrap_or(*v)
+                    } else {
+                        *v
+                    };
+                    slots[slot] = Some(value);
                 }
             }
         } else if evidence {
@@ -5564,7 +5724,16 @@ fn constant_arguments(
         if index == 1 && selector.is_some() {
             continue;
         }
-        let Op::Const(constant) = function.value(arg.value).op else {
+        // On wide-register ISAs (such as 128-bit R5900 GPRs), scalar address
+        // constants are carried in the low 64-bit slice via `Insert(lo=0)`.
+        let mut arg_val = arg.value;
+        for _ in 0..2 {
+            match function.value(arg_val).op {
+                Op::Insert { lo: 0, v, .. } => arg_val = v,
+                _ => break,
+            }
+        }
+        let Op::Const(constant) = function.value(arg_val).op else {
             continue;
         };
         let Ok(address) = u64::try_from(constant.get()) else {

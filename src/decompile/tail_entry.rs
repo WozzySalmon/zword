@@ -110,6 +110,15 @@ impl<'a> EntryState<'a> {
     /// the caller's, where it is a register (X30, LR): the register holds
     /// its entry value.
     pub(crate) fn link_kept(&self, values: &[(RetLoc, ValueId)]) -> bool {
+        // An R5900 register is 128 bits and `ld $ra` reloads its low 64: the
+        // walk below follows whole registers only.
+        if self.convention == CallConvention::R5900Eabi64 {
+            return super::structure_tail::link_is_the_callers(
+                self.function,
+                values,
+                self.convention,
+            );
+        }
         let Some(link) =
             link_register(self.convention).and_then(|root| register(self.function, root))
         else {
@@ -211,6 +220,13 @@ impl<'a> EntryState<'a> {
         };
         match &current.op {
             Op::LiveIn(same) => *same == var,
+            // A console image has one value of its small-data base
+            // register, which the builder puts in place of the entry value
+            // (`BuildOptions::mips_gp`, `BuildOptions::power_small_data`).
+            Op::Const(_) => matches!(
+                self.function.var_name(var).as_str(),
+                "r5900_r28" | "ppc32_r13" | "ppc32_r2"
+            ),
             Op::Phi { inputs, .. } => {
                 // A join met again is as good as its other inputs.
                 if joins.contains(&value) {

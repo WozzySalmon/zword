@@ -604,7 +604,10 @@ pub fn infer(
         let sp = (0..function.vars.len())
             .filter_map(|index| VarId::try_from(index).ok())
             .find(|&var| {
-                ["rsp", "sp", "esp"]
+                // `r5900_r29`: the PS2 R5900 stack pointer, whose frame
+                // addresses `calls::entry_stack_offset` reads through the
+                // 128-bit register's 32-bit address.
+                ["rsp", "sp", "esp", "r5900_r29"]
                     .iter()
                     .any(|name| function.var_is(var, name))
                     || (arm32 && function.var_is(var, "arm_r13"))
@@ -688,6 +691,7 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
 impl Pass<'_> {
     fn index(&mut self, calls: &CallTable) {
         let function = self.function;
+        let (_, upper_observed) = emit::r5900_upper_observed_map(function);
         let push = |users: &mut Readers, operand: ValueId, user: User| users.push(operand, user);
         let mut operands = Vec::new();
         for (index, block) in function.blocks.iter().enumerate() {
@@ -702,7 +706,13 @@ impl Pass<'_> {
                         push(&mut self.printed, input, User::Value(id));
                     }
                 } else {
-                    emit::printed_operands(function, calls, id, &mut operands);
+                    emit::printed_operands_with_r5900(
+                        function,
+                        calls,
+                        &upper_observed,
+                        id,
+                        &mut operands,
+                    );
                     for &operand in &operands {
                         push(&mut self.users, operand, User::Value(id));
                         push(&mut self.printed, operand, User::Value(id));

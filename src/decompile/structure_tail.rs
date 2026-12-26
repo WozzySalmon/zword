@@ -46,6 +46,7 @@ pub(super) fn link_register(convention: CallConvention) -> Option<&'static str> 
     match convention {
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x30"),
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r14"),
+        CallConvention::R5900Eabi64 => Some("r5900_r31"),
         _ => None,
     }
 }

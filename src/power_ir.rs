@@ -148,7 +148,7 @@ pub(crate) const NAMES32: Names = Names {
 };
 
 pub(crate) const FPRS: [&str; 32] = gprs!("ppc_f");
-/// Gekko/Broadway paired-single slot 1 of each FPR (IR schema 61 on): the
+/// Gekko/Broadway paired-single slot 1 of each FPR (IR schema 1061 on): the
 /// FPR root holds ps0. Only quantized loads and stores (`psq_l`, `psq_st`)
 /// name these roots; the paired-single arithmetic that writes them is a
 /// bounded opaque effect that lists them.
@@ -1373,7 +1373,7 @@ impl Lifter {
     }
 
     /// Gekko/Broadway quantized loads and stores with GQR0 (`I = 0`), IR
-    /// schema 61 on: the FPR holds paired-single slot 0 and `PS1_FPRS` slot
+    /// schema 1061 on: the FPR holds paired-single slot 0 and `PS1_FPRS` slot
     /// 1. GQR0 is assumed to hold its conventional value 0 (single-precision
     /// floats, no scaling), which the OS sets before `main` and compilers
     /// rely on for spills and FPR saves; so the lift is `partial`
@@ -2670,7 +2670,8 @@ mod tests {
             ],
         );
         assert!(
-            fadds_text.contains("&ppc_ps1_f0=")
+            fadds_text.contains("__ppc_fadds__ppc_f0__ppc_ps1_f0(ppc_f1, ppc_f2, &v1, &v2);")
+                && fadds_text.contains("(ppc32_r3 + 4) = __ppc_double_to_single(v2)")
                 && !fadds_text.contains("__ppc_double_to_single(ppc_ps1_f0)")
                 && !fadds_text.contains("__ppc_double_to_single(ppc_f0)"),
             "fadds must fill both ps0 and ps1 on Gekko:\n{fadds_text}"
@@ -3028,7 +3029,7 @@ mod tests {
             assert_eq!(lifted[0].status, LiftStatus::Partial);
             if expected_mnemonic.starts_with("psq_") {
                 // Quantized loads and stores (GQR0, unscaled floats) are
-                // memory accesses under schema 61.
+                // memory accesses under schema 1061.
                 assert!(crate::ir::power_paired_memory_partial(&lifted[0]));
             } else {
                 assert!(matches!(

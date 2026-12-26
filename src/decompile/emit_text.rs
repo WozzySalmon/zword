@@ -724,6 +724,18 @@ struct Printer<'a> {
     goto_counts: Vec<u32>,
     merged_jumps: Vec<u32>,
     entered: Vec<bool>,
+    /// True when the function uses R5900 128-bit GPRs.
+    r5900_has_gpr: bool,
+    /// The PowerPC rules (`profile::has_power_float`): a 32-bit addend from 0x8000_0000
+    /// to 0xf000_0000 is an address (GameCube/Wii MEM1 is 0x8000_0000 on)
+    /// and prints as itself, `x + 0x80004000`, not as `x - 0x7fffc000`.
+    /// A larger one still prints as a subtraction (`r1 - 0x18`).
+    positive_addresses: bool,
+    /// Per-value flag: whether bits 64..128 of this 128-bit R5900 value are
+    /// ever observed (e.g. by a 128-bit store, high-half extract, or 128-bit
+    /// bitwise op). Values with `false` print 64-into-128 low inserts as their
+    /// 64-bit scalar value.
+    r5900_upper_observed: &'a [bool],
 }
 
 /// A statement an unoptimized frame runs between two tests of one
@@ -1355,6 +1367,29 @@ impl Printer<'_> {
                     .effects
                     .iter()
                     .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            })
+    }
+
+    /// Whether the block ends at a PS2 kernel call that never returns: its
+    /// intrinsic line already shows where the path ends.
+    fn ends_in_r5900_exit(&self, block: BlockId) -> bool {
+        let block = &self.function.blocks[block as usize];
+        block.insn_count > 0
+            && super::original_instruction(
+                self.ir,
+                self.function,
+                block.first_insn + block.insn_count - 1,
+            )
+            .is_some_and(|instruction| {
+                instruction.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::R5900System {
+                            op: crate::ir::R5900SystemOp::ExitSyscall,
+                            ..
+                        }
+                    )
+                })
             })
     }
 
@@ -2464,7 +2499,11 @@ impl Printer<'_> {
         // `x + 0xff..f8` reads better as `x - 8`, and is the same value.
         let half = 1u128 << (bits - 1);
         match (op, count) {
-            (BinaryOp::Add, Some(constant)) if bits >= 8 && constant >= half => {
+            (BinaryOp::Add, Some(constant))
+                if bits >= 8
+                    && constant >= half
+                    && !(self.positive_addresses && bits == 32 && constant <= 0xf000_0000) =>
+            {
                 let value = self.function.value(id);
                 let negated = (mask(bits) - constant + 1) & mask(bits);
                 if low {
@@ -2838,6 +2877,18 @@ impl Printer<'_> {
                     if parens {
                         line.text.push(')');
                     }
+                } else if self.r5900_has_gpr
+                    && bits == 128
+                    && width == 64
+                    && *lo == 0
+                    && !self
+                        .r5900_upper_observed
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    self.cite(line, id);
+                    self.operand(line, *v, min);
                 } else {
                     let name = format!("__insert{width}_into{bits}_at{lo}");
                     self.call_like(line, id, &name, &[*into, *v]);
@@ -2983,6 +3034,14 @@ impl Printer<'_> {
                         Some(IntrinsicDef::Value {
                             op: super::hir::ValueOp::Aarch64Intrinsic { op },
                         }) => format!("__aarch64_{}", op.name()),
+                        Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::PowerSingle { widen },
+                        }) => if *widen {
+                            "__ppc_single_to_double"
+                        } else {
+                            "__ppc_double_to_single"
+                        }
+                        .to_owned(),
                         Some(IntrinsicDef::Value { op }) => format!("__{}_{bits}", label(op)),
                         _ => "__invalid_intrinsic".to_owned(),
                     };
@@ -3039,10 +3098,16 @@ impl Printer<'_> {
             if !std::mem::replace(&mut self.unknown_seen[id as usize], true) {
                 self.stats.live_unknowns += 1;
             }
-            let name = if divide.remainder {
-                "__unmodeled_mips_remainder"
-            } else {
-                "__unmodeled_mips_quotient"
+            // The same rendering serves PowerPC `divw`/`divwu`, whose
+            // result for these inputs is undefined too.
+            let power = self.function.vars.iter().any(|var| {
+                matches!(&var.variable, crate::ssa::Variable::Register { root } if root.starts_with("ppc"))
+            });
+            let name = match (power, divide.remainder) {
+                (false, true) => "__unmodeled_mips_remainder",
+                (false, false) => "__unmodeled_mips_quotient",
+                (true, true) => "__unmodeled_ppc_remainder",
+                (true, false) => "__unmodeled_ppc_quotient",
             };
             self.token(line, name, TokenKind::Unknown, value.origin, Basis::Unknown);
             line.text.push('(');
@@ -4457,6 +4522,7 @@ impl Printer<'_> {
             return;
         }
         let suffix = self.valid_c_suffix(&names);
+        let console_suffix = self.console_suffix(&names);
         let mut first = true;
         if let Effect::Aarch64LoadTag {
             base,
@@ -4574,6 +4640,202 @@ impl Printer<'_> {
             if self.source_operand(line, source, source_bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::PowerFloat {
+            op,
+            single,
+            operands,
+            destination,
+            ..
+        } = effect.as_ref()
+        {
+            let text = format!("__ppc_{}{console_suffix}", op.mnemonic(*single));
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            let read_of = |root: &str| {
+                reads.iter().zip(args.iter()).find_map(|(&variable, &arg)| {
+                    match &function.vars.get(usize::from(variable))?.variable {
+                        Variable::Register { root: input } if input == root => Some(arg),
+                        _ => None,
+                    }
+                })
+            };
+            let emit_ea = |this: &mut Self, line: &mut Line, ea: &crate::ir::EffectiveAddress| {
+                let mut wrote = false;
+                if let Some(base) = &ea.base
+                    && let Some(arg) = read_of(&base.root)
+                {
+                    this.operand(line, arg, ADD + 1);
+                    wrote = true;
+                }
+                if let Some(index) = &ea.index
+                    && let Some(arg) = read_of(&index.root)
+                {
+                    if wrote {
+                        line.text.push_str(" + ");
+                    }
+                    this.operand(line, arg, ADD + 1);
+                    wrote = true;
+                }
+                if ea.displacement != 0 || !wrote {
+                    if wrote {
+                        if ea.displacement < 0 {
+                            let _ = write!(line.text, " - {:#x}", ea.displacement.unsigned_abs());
+                        } else {
+                            let _ = write!(line.text, " + {:#x}", ea.displacement);
+                        }
+                    } else if let Some(abs) = ea.absolute {
+                        let _ = write!(line.text, "{abs:#x}");
+                    } else {
+                        let _ = write!(line.text, "{:#x}", ea.displacement);
+                    }
+                }
+            };
+            let mut printed_any = false;
+            if let Some(Location::Memory { address, .. }) = destination {
+                emit_ea(self, line, address);
+                printed_any = true;
+            }
+            for operand in operands {
+                let inner = match operand {
+                    IrValue::ByteSwap { value, .. } => value.as_ref(),
+                    other => other,
+                };
+                if let IrValue::Read { location } = inner {
+                    match location.as_ref() {
+                        Location::Register { slice } => {
+                            if let Some(arg) = read_of(&slice.root) {
+                                if printed_any {
+                                    line.text.push_str(", ");
+                                }
+                                self.operand(line, arg, TERNARY + 1);
+                                printed_any = true;
+                            }
+                        }
+                        Location::Memory { address, .. } => {
+                            if printed_any {
+                                line.text.push_str(", ");
+                            }
+                            emit_ea(self, line, address);
+                            printed_any = true;
+                        }
+                    }
+                }
+            }
+            first = !printed_any;
+        } else if let Effect::R5900Vector {
+            op,
+            mask,
+            destination,
+            sources,
+        } = effect.as_ref()
+        {
+            let text = format!(
+                "__r5900_v{}_{}{console_suffix}",
+                crate::ir::r5900_vector_name(*op),
+                crate::ir::r5900_lane_mask_name(*mask)
+            );
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            for source in sources {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                self.r5900_float_source(line, source, reads, args);
+            }
+            if *mask != 15 {
+                // The lanes outside the mask keep the destination's value.
+                line.text.push_str(", keep=");
+                self.r5900_float_source(
+                    line,
+                    &IrValue::Read {
+                        location: Box::new(Location::Register {
+                            slice: destination.clone(),
+                        }),
+                    },
+                    reads,
+                    args,
+                );
+            }
+        } else if let Effect::R5900System {
+            op,
+            immediate,
+            source,
+        } = effect.as_ref()
+        {
+            let text = format!("{}{console_suffix}", op.intrinsic(*immediate));
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            if let Some(source) = source {
+                first = false;
+                self.r5900_float_source(line, source, reads, args);
+            }
+            for root in op.argument_registers(*immediate) {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                self.r5900_float_source(
+                    line,
+                    &IrValue::Read {
+                        location: Box::new(Location::Register {
+                            slice: crate::ir::RegisterSlice {
+                                root: (*root).into(),
+                                low_bit: 0,
+                                bits: 64,
+                            },
+                        }),
+                    },
+                    reads,
+                    args,
+                );
+            }
+        } else if let Effect::R5900Float { op, sources, .. } = effect.as_ref() {
+            let text = format!("__r5900_{}{console_suffix}", op.name());
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            for source in sources {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                self.r5900_float_source(line, source, reads, args);
+            }
+        } else if let Effect::R5900Unaligned {
+            op,
+            address,
+            register,
+        } = effect.as_ref()
+        {
+            let text = format!("__r5900_{}{console_suffix}", op.name());
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            let read_of = |root: &str| {
+                reads
+                    .iter()
+                    .zip(args.iter())
+                    .find_map(|(&var, &arg)| (function.var_name(var) == root).then_some(arg))
+            };
+            if let Some(absolute) = address.absolute {
+                let _ = write!(line.text, "{absolute:#x}");
+            } else if let Some(base) = &address.base
+                && let Some(arg) = read_of(&base.root)
+            {
+                self.operand(line, arg, TERNARY + 1);
+                if address.displacement > 0 {
+                    let _ = write!(line.text, " + {:#x}", address.displacement);
+                } else if address.displacement < 0 {
+                    let _ = write!(line.text, " - {:#x}", address.displacement.unsigned_abs());
+                }
+            } else {
+                line.text.push_str("__invalid_intrinsic()");
+            }
+            line.text.push_str(", ");
+            if *register == 0 {
+                line.text.push('0');
+            } else if let Some(arg) = read_of(&format!("r5900_r{register}")) {
+                self.operand(line, arg, TERNARY + 1);
+            } else {
+                line.text.push_str("__invalid_intrinsic()");
+            }
+            first = false;
         } else if self.explicit_operands
             && let Some((source, bits, reads_rdx)) = wide_operand(effect.as_ref())
         {
@@ -4785,6 +5047,53 @@ impl Printer<'_> {
             if let Some(&(bind, _)) = results.first() {
                 let _ = write!(line.text, ".{}", written(bind));
             }
+        }
+    }
+
+    /// One source of an R5900 COP1 or VU0 intrinsic: a literal, the vector
+    /// constant of `$vf0`, or a register (a lane of a vector register is
+    /// shifted down; a wider value is narrowed to the slice).
+    fn r5900_float_source(
+        &mut self,
+        line: &mut Line,
+        source: &IrValue,
+        reads: &[super::hir::VarId],
+        args: &[ValueId],
+    ) {
+        let function = self.function;
+        match source {
+            IrValue::Constant { value, .. } => {
+                let _ = write!(line.text, "{value:#x}");
+            }
+            // `$vf0`: (0.0, 0.0, 0.0, 1.0f).
+            IrValue::Binary {
+                op: BinaryOp::ShiftLeft,
+                bits: 128,
+                ..
+            } => {
+                let _ = write!(line.text, "{:#x}", 0x3f80_0000_u128 << 96);
+            }
+            IrValue::Read { location } => {
+                if let Location::Register { slice } = location.as_ref()
+                    && let Some(arg) = reads.iter().zip(args.iter()).find_map(|(&var, &arg)| {
+                        (function.var_name(var) == slice.root).then_some(arg)
+                    })
+                {
+                    if slice.low_bit != 0 {
+                        let _ = write!(line.text, "(uint{}_t)(", slice.bits);
+                        self.operand(line, arg, SHIFT);
+                        let _ = write!(line.text, " >> {})", slice.low_bit);
+                    } else if function.value(arg).bits > u16::from(slice.bits) {
+                        let _ = write!(line.text, "(uint{}_t)", slice.bits);
+                        self.operand(line, arg, UNARY);
+                    } else {
+                        self.operand(line, arg, TERNARY + 1);
+                    }
+                } else {
+                    line.text.push_str("__invalid_intrinsic()");
+                }
+            }
+            _ => line.text.push_str("__invalid_intrinsic()"),
         }
     }
 
@@ -5959,6 +6268,9 @@ impl Printer<'_> {
                 );
                 line.text.push_str("(); /* inferred after call */");
             }
+            Terminator::NoReturn if self.ends_in_r5900_exit(block) => {
+                line.text.push_str("/* does not return */");
+            }
             Terminator::NoReturn => {
                 self.token(line, "__trap", TokenKind::Keyword, origin, Basis::Derived);
                 line.text.push_str("();");
@@ -6112,7 +6424,13 @@ impl Printer<'_> {
             return 0;
         }
         let mut operands = Vec::new();
-        emit::printed_operands(self.function, self.calls, id, &mut operands);
+        emit::printed_operands_with_r5900(
+            self.function,
+            self.calls,
+            self.r5900_upper_observed,
+            id,
+            &mut operands,
+        );
         operands
             .iter()
             .map(|&operand| self.reads(operand, var, depth + 1))
@@ -8683,11 +9001,25 @@ impl Printer<'_> {
                     .summary
                     .convention
                     .and_then(super::xmm_results::FloatConvention::of)
-                    .map_or("xmm0", |convention| convention.return_register());
+                    .map_or_else(
+                        || {
+                            function
+                                .blocks
+                                .iter()
+                                .find_map(|block| match &block.term {
+                                    Terminator::Return { values, .. } => {
+                                        emit::float_returned_register(function, values)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "xmm0".to_owned())
+                        },
+                        |convention| convention.return_register().to_owned(),
+                    );
                 if let Some(plan) = self.scalar {
                     plan.ty()
                 } else {
-                    self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
+                    self.float_label(&mut line, lane, &register, EMPTY_ORIGIN, None);
                     match lane {
                         FloatLane::Float => "uint32_t",
                         FloatLane::Double => "uint64_t",
@@ -8830,7 +9162,11 @@ impl Printer<'_> {
                     .push_str(if float && param.name.starts_with("arm_d") {
                         "uint64_t"
                     } else if float {
-                        "uint128_t"
+                        match super::eval::root_bits(&param.name) {
+                            32 => "uint32_t",
+                            64 => "uint64_t",
+                            _ => "uint128_t",
+                        }
                     } else {
                         typed
                             .or(inferred.as_deref())
@@ -10523,6 +10859,7 @@ fn emit_with(
     } else {
         Vec::new()
     };
+    let (r5900_has_gpr, r5900_upper_observed) = emit::r5900_upper_observed_map(function);
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
         let mut printer = Printer {
             ir,
@@ -10640,6 +10977,9 @@ fn emit_with(
             goto_counts: Vec::new(),
             merged_jumps: Vec::new(),
             entered: Vec::new(),
+            r5900_has_gpr,
+            r5900_upper_observed: &r5900_upper_observed,
+            positive_addresses: super::profile::has_power_float(profile.id),
         };
         if printer.source_shape {
             printer.count_gotos();

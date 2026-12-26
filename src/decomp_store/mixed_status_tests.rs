@@ -98,7 +98,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             PREVIOUS | STATUS_BIT
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_console().id,
             PREVIOUS
                 | STATUS_BIT
                 | (1 << 93)

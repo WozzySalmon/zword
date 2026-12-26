@@ -27,7 +27,10 @@ use crate::ir::{
 use crate::ssa::Variable;
 
 use super::calls::{ArgPlace, CallTable, RecoveredCall};
-use super::emit::{Cond, Node, Stmt, Tree, VarIx, printed_operands, returned_at};
+use super::emit::{
+    Cond, Node, Stmt, Tree, VarIx, printed_operands_with_r5900, r5900_low64_insert,
+    r5900_upper_observed_map, returned_at,
+};
 use super::hir::{
     self, BlockId, BlockKind, Class, CondCode, Flag, IntrinsicDef, Op, Pred, Target, Terminator,
     ValueId, X86Cc,
@@ -1480,6 +1483,134 @@ impl Machine {
                     }
                 }
             }
+            Effect::R5900Float {
+                op,
+                destination,
+                sources,
+            } => {
+                let mut evaluated = Vec::with_capacity(sources.len());
+                let mut all_known = true;
+                for source in sources {
+                    match self.value(source)? {
+                        Some(v) => evaluated.push(v as u32),
+                        None => {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                }
+                let result = if all_known {
+                    op.eval(&evaluated).map(u128::from)
+                } else {
+                    None
+                };
+                self.stage_register(staged, index, destination, result, false)?;
+            }
+            Effect::R5900Unaligned {
+                op,
+                address,
+                register,
+            } => {
+                if *register >= 32 || address.address_bits != 32 {
+                    return unmodeled("malformed R5900 unaligned transfer");
+                }
+                let ea = self.address(address)?;
+                let width: usize = if op.is_64() { 8 } else { 4 };
+                if op.is_store() {
+                    let source = if *register == 0 {
+                        Some(0_u64)
+                    } else {
+                        self.slice(&r5900_gpr_slice(*register, 64))?
+                            .map(|v| v as u64)
+                    };
+                    if let Some(ea) = ea {
+                        let ea = (ea as u32) as u64;
+                        let k = (ea & (width as u64 - 1)) as usize;
+                        let aligned = ea & !(width as u64 - 1);
+                        let reg_bytes = source.map(u64::to_le_bytes);
+                        if op.is_left() {
+                            let count = k + 1;
+                            for i in 0..count {
+                                let byte = reg_bytes.map(|b| u128::from(b[width - count + i]));
+                                self.stage_store(
+                                    staged,
+                                    index,
+                                    Some(u128::from(aligned + i as u64)),
+                                    8,
+                                    byte,
+                                )?;
+                            }
+                        } else {
+                            let count = width - k;
+                            for i in 0..count {
+                                let byte = reg_bytes.map(|b| u128::from(b[i]));
+                                self.stage_store(
+                                    staged,
+                                    index,
+                                    Some(u128::from(ea + i as u64)),
+                                    8,
+                                    byte,
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.stage_store(staged, index, None, (width * 8) as u16, None)?;
+                    }
+                } else if *register != 0 {
+                    let prev = self
+                        .slice(&r5900_gpr_slice(*register, 64))?
+                        .map(|v| v as u64);
+                    let result = match (ea, prev) {
+                        (Some(ea), Some(prev)) => {
+                            let ea = (ea as u32) as u64;
+                            let k = (ea & (width as u64 - 1)) as usize;
+                            let aligned = ea & !(width as u64 - 1);
+                            let mut bytes = prev.to_le_bytes();
+                            let mut ok = true;
+                            if op.is_left() {
+                                let count = k + 1;
+                                for i in 0..count {
+                                    match self.load(aligned + i as u64, 8) {
+                                        Some(b) => bytes[width - count + i] = b as u8,
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let count = width - k;
+                                for i in 0..count {
+                                    match self.load(ea + i as u64, 8) {
+                                        Some(b) => bytes[i] = b as u8,
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            ok.then(|| {
+                                let merged = u64::from_le_bytes(bytes);
+                                let final_val = if !op.is_64() && (op.is_left() || k == 0) {
+                                    (merged as u32 as i32 as i64) as u64
+                                } else {
+                                    merged
+                                };
+                                u128::from(final_val)
+                            })
+                        }
+                        _ => None,
+                    };
+                    self.stage_register(
+                        staged,
+                        index,
+                        &r5900_gpr_slice(*register, 64),
+                        result,
+                        false,
+                    )?;
+                }
+            }
             Effect::StoreWords32 { address, values } => {
                 if address.address_bits != 32 {
                     return unmodeled("word store address width");
@@ -1781,14 +1912,16 @@ impl Machine {
                 let scalar_result = super::ssa_build::integer_return_register(*convention);
                 let carried_result = scalar_result.iter().filter(|root| {
                     *convention != CallConvention::MipsO32
+                        && *convention != CallConvention::R5900Eabi64
                         && !convention.input_registers().contains(root)
                 });
                 // The Microsoft x64 convention passes floating-point
-                // arguments in XMM0 to XMM3 (semantic row 73 shows them).
+                // arguments in XMM0 to XMM3 (semantic row 73 shows them),
+                // and R5900 / schema-61+ PowerPC observe touched float args.
                 let float_arguments: &[&str] = if *convention == CallConvention::MicrosoftX64 {
                     &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
                 } else {
-                    &[]
+                    super::ssa_build::console_float_arguments(*convention, schema_version)
                 };
                 let args = if *convention == CallConvention::MipsO32 && !after_slot {
                     Vec::new()
@@ -2145,6 +2278,48 @@ impl Machine {
                 }
                 if op.writes_memory() {
                     staged.bounded.push(Key::Memory);
+                }
+            }
+            Effect::R5900Vector {
+                op,
+                mask: lanes,
+                destination,
+                sources,
+            } => {
+                if !crate::ir::r5900_vector_valid(*op, *lanes, destination, sources) {
+                    return unmodeled("malformed R5900 vector effect");
+                }
+                let mut known = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let bits = crate::ir::r5900_vector_source_bits(source).unwrap_or(128);
+                    known.push(self.value(source)?.map(|value| (value & mask(bits), bits)));
+                }
+                let old = if *lanes == 15 {
+                    Some(0)
+                } else {
+                    self.slice(destination)?
+                };
+                let result = match (old, known.into_iter().collect::<Option<Vec<_>>>()) {
+                    (Some(old), Some(sources)) => {
+                        crate::ir::r5900_vector_eval(*op, *lanes, old, &sources)
+                    }
+                    _ => None,
+                };
+                self.stage_register(staged, index, destination, result, false)?;
+            }
+            // A kept side effect: the value written to a VU0 control register
+            // or a kernel call's arguments. It writes no tracked state; a
+            // `BoundedOpaque` or trap beside it says what else happens.
+            Effect::R5900System {
+                op,
+                immediate,
+                source,
+            } => {
+                if !op.valid(*immediate, source.as_ref()) {
+                    return unmodeled("malformed R5900 system effect");
+                }
+                if let Some(source) = source {
+                    self.value(source)?;
                 }
             }
             other => return unmodeled(effect_name(other)),
@@ -2541,6 +2716,13 @@ fn value_op(
             Some(value) => Some(packed_shift_left(value, bits, *lane_bits, *amount)?),
             None => None,
         },
+        ValueOp::PowerSingle { widen } => one()?.map(|value| {
+            if *widen {
+                u128::from(crate::ir::power_widen_single(value as u32))
+            } else {
+                u128::from(crate::ir::power_narrow_single(value as u64))
+            }
+        }),
         ValueOp::Aarch64Aes { op } => aarch64_aes(*op, operands, bits)?,
         ValueOp::Aarch64Intrinsic { op } => aarch64_intrinsic(*op, operands)?,
         ValueOp::PackedBinary {
@@ -4569,6 +4751,7 @@ struct TreeRun<'a> {
     variables: Vec<Option<V>>,
     named_calls: Vec<usize>,
     scratch: Vec<Vec<ValueId>>,
+    r5900_upper_observed: Vec<bool>,
 }
 
 impl TreeRun<'_> {
@@ -4596,8 +4779,20 @@ impl TreeRun<'_> {
         if depth > 256 {
             return invalid("expression nesting exceeds the emitter's bound");
         }
+        if let Some(low) = r5900_low64_insert(self.run.function, &self.r5900_upper_observed, id) {
+            self.operand(low, depth + 1)?;
+            let value = V::Int(self.run.int(low)?);
+            self.run.values[id as usize] = Some(value);
+            return Ok(());
+        }
         let mut operands = self.scratch.pop().unwrap_or_default();
-        printed_operands(self.run.function, self.calls, id, &mut operands);
+        printed_operands_with_r5900(
+            self.run.function,
+            self.calls,
+            &self.r5900_upper_observed,
+            id,
+            &mut operands,
+        );
         let mut result = Ok(());
         for &operand in &operands {
             result = self.operand(operand, depth + 1);
@@ -4746,6 +4941,7 @@ pub fn run_tree(
         variables: vec![None; tree.vars.len()],
         named_calls: Vec::new(),
         scratch: Vec::new(),
+        r5900_upper_observed: r5900_upper_observed_map(function).1,
     };
     let label = |compiled: &Compiled<'_>, block: BlockId| {
         compiled
@@ -4961,6 +5157,7 @@ impl<'a> TreeDriver<'a> {
                 variables: vec![None; tree.vars.len()],
                 named_calls: Vec::new(),
                 scratch: Vec::new(),
+                r5900_upper_observed: r5900_upper_observed_map(function).1,
             },
             calls,
             observed: Vec::new(),
@@ -5071,7 +5268,15 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
                     && (tree.named_calls.contains(&index) || scalar_refines(*target, *tree_target))
                     && tree_args.iter().all(|(name, value)| {
                         args.iter().any(|(known, expected)| {
-                            known == name && scalar_refines(*expected, *value)
+                            known == name
+                                && (scalar_refines(*expected, *value)
+                                    || (known.starts_with("r5900_r")
+                                        && matches!(
+                                            (*expected, *value),
+                                            (Some(e), Some(v))
+                                                if v <= u128::from(u64::MAX)
+                                                    && (e & u128::from(u64::MAX)) == v
+                                        )))
                         })
                     })
             }

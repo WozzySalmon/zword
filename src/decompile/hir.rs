@@ -445,6 +445,12 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
+    /// A PowerPC single-precision conversion of raw bits, exact as the
+    /// Power ISA defines it: `widen` turns the 32-bit single a load reads
+    /// into the 64-bit double an FPR holds (`lfs`, signalling NaNs kept);
+    /// otherwise the FPR's double is narrowed to the 32-bit single a store
+    /// writes (`stfs`, without rounding). The argument is the operand.
+    PowerSingle { widen: bool },
 }
 
 /// An operation without a first-class `Op`. LDG retains its known input

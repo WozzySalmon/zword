@@ -17,14 +17,14 @@ use crate::ir::{
     AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, ARM32_INDIRECT_IR_SCHEMA_VERSION,
     I386_ABI_IR_SCHEMA_VERSION, IR_SCHEMA_VERSION, LEGACY_IR_SCHEMA_VERSION,
     MIPS_HI_LO_IR_SCHEMA_VERSION, MIPS_I_IR_SCHEMA_VERSION, MIPS_O32_IR_SCHEMA_VERSION,
-    NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
-    R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
-    R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
-    X86_PACKED_CONVERT_IR_SCHEMA_VERSION, X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into,
-    graph_has_aarch64_aes, graph_has_aarch64_pe_gaps, graph_has_aarch64_system,
-    graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo, graph_has_modeled_dit,
-    graph_has_x86_packed_convert, graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write,
-    supports_schema,
+    NATIVE_COVERAGE_IR_SCHEMA_VERSION, POWER_FLOAT_IR_SCHEMA_VERSION,
+    PPU_CONDITION_IR_SCHEMA_VERSION, R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION,
+    R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+    SPU_LOCAL_STORE_IR_SCHEMA_VERSION, X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
+    X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes,
+    graph_has_aarch64_pe_gaps, graph_has_aarch64_system, graph_has_aarch64_vector_compare_add,
+    graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_packed_convert,
+    graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write, supports_schema,
 };
 use crate::ssa::SSA_SCHEMA_VERSION;
 
@@ -753,7 +753,7 @@ impl SemanticProfile {
     /// argument register the body does not also read as the integer
     /// register of its position.
     pub const fn renders_float_parameters(&self) -> bool {
-        self.renders_float_returns()
+        self.renders_float_returns() || has_console_rules(self.id)
     }
 
     /// Whether the library-types layer may type a pointer the text steps
@@ -1831,6 +1831,20 @@ pub(crate) const X64_LOCAL_TYPE_OFFSETS: ProfileId = FRAME_LOCAL_NAMES_PROFILE_O
 const X64_ARGUMENT_OFFSETS: ProfileId =
     FRAME_CURSORS_PROFILE_OFFSET | PROTOTYPE_WIDTHS_PROFILE_OFFSET | CALL_POINTERS_PROFILE_OFFSET;
 
+/// Bit 89, of this fork: the console rules. A request with it asks for them;
+/// a graph's own profile has it only for PlayStation 2 R5900 code and for
+/// PowerPC code (ELF, and GameCube/Wii DOL), so every other graph keeps the
+/// profile it has without this bit.
+const CONSOLE_PROFILE_OFFSET: ProfileId = 1 << 89;
+/// Bit 60, of this fork: the PowerPC part of the console rules, on PowerPC
+/// graphs only. It lifts with `POWER_FLOAT_IR_SCHEMA_VERSION` (scalar
+/// floating point, `stmw` as one store, quantized paired-single memory) and
+/// turns on the PowerPC rules that came with it: `f14`-`f31` callee-saved
+/// saves hidden (`stfd`, `psq_st`), the `f1` floating-point return value, the
+/// small-data bases `r13` and `r2` of a DOL, and switch tables.
+const POWER_FLOAT_PROFILE_OFFSET: ProfileId = 1 << 60;
+const CONSOLE_OFFSETS: ProfileId = CONSOLE_PROFILE_OFFSET | POWER_FLOAT_PROFILE_OFFSET;
+
 /// The rendering layers before the ARM operand layers, bits 77 to 79.
 const EXPRESSION_OFFSETS: ProfileId = CODE_ADDRESSES_PROFILE_OFFSET
     | FRAME_POINTER_LOADS_PROFILE_OFFSET
@@ -1942,6 +1956,7 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | SIMD_CONVERSIONS_PROFILE_OFFSET
     | STACK_STORE_COVERAGE_PROFILE_OFFSET
     | X64_CALL_EVIDENCE_PROFILE_OFFSET
+    | CONSOLE_OFFSETS
     | RENDERING_OFFSETS;
 /// The twin offsets whose rows are made individually by `lazy_twin`.
 /// Each would double the number of combinations in `twins`. Each applies to
@@ -2361,6 +2376,9 @@ fn lazy_twin_shared(
     *made.entry(id).or_insert_with(|| {
         let mut twin = *row;
         twin.id = id;
+        if lazy & POWER_FLOAT_PROFILE_OFFSET != 0 {
+            twin.ir_schema = POWER_FLOAT_IR_SCHEMA_VERSION;
+        }
         if lazy & OBJC_MESSAGES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::OBJC_MESSAGES);
         }
@@ -3917,6 +3935,18 @@ pub(crate) fn with_slot_calls_for_graph(
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_console(before_console())
+}
+
+/// `current()` as the console sweeps ask for it (v1000, v1001). The
+/// explicit-returns layer is for ARM graphs only: without it the request
+/// selects the same profiles for R5900 and PowerPC graphs.
+pub(crate) fn console_sweep() -> &'static SemanticProfile {
+    with_offsets(current(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+}
+
+/// `current()` without the console rules of this fork: upstream's `current()`.
+pub(crate) fn before_console() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
     // Only v200 fileset sweep keys request bit 109. Targeted requests keep
     // their text and profile IDs.
@@ -4279,7 +4309,7 @@ pub(crate) fn before_call_pointers() -> &'static SemanticProfile {
 /// The current profile without bit 124.
 #[cfg(test)]
 pub(crate) fn before_call_widths() -> &'static SemanticProfile {
-    with_offsets(current(), 0, CALL_WIDTHS_PROFILE_OFFSET)
+    with_offsets(before_console(), 0, CALL_WIDTHS_PROFILE_OFFSET)
 }
 
 /// Both layers of argument evidence across x86-64 calls.
@@ -4475,7 +4505,7 @@ pub(crate) fn before_itanium_names() -> &'static SemanticProfile {
 /// `return;`.
 #[cfg(test)]
 pub(crate) fn before_explicit_returns() -> &'static SemanticProfile {
-    with_offsets(current(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+    with_offsets(before_console(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
 }
 
 #[cfg(test)]
@@ -4491,6 +4521,45 @@ pub(crate) fn assert_status_layer(prior: &SemanticProfile, fresh: &SemanticProfi
 
 fn without_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RENDERING_OFFSETS)
+}
+
+/// The console rules over `base`, as a request: `for_graph` keeps them for
+/// R5900 and PowerPC graphs only.
+pub(crate) fn with_console(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, CONSOLE_PROFILE_OFFSET, 0)
+}
+
+fn without_console(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, CONSOLE_OFFSETS)
+}
+
+/// Whether a graph is PowerPC code (ELF or DOL).
+pub(crate) fn graph_is_power(graph: &crate::analysis::FunctionGraph) -> bool {
+    crate::power::Variant::for_architecture(&graph.architecture).is_some()
+        && (graph.format == "elf" || graph.format == crate::dol::FORMAT)
+}
+
+fn with_console_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if graph_is_power(graph) {
+        with_offsets(base, CONSOLE_OFFSETS, 0)
+    } else if graph.architecture == crate::mips::R5900_ARCHITECTURE {
+        with_console(base)
+    } else {
+        base
+    }
+}
+
+/// Whether a profile has the console rules (`CONSOLE_PROFILE_OFFSET`).
+pub(crate) const fn has_console_rules(id: ProfileId) -> bool {
+    base_profile_id(id) != id && id & CONSOLE_PROFILE_OFFSET != 0
+}
+
+/// Whether a profile has the PowerPC rules (`POWER_FLOAT_PROFILE_OFFSET`).
+pub(crate) const fn has_power_float(id: ProfileId) -> bool {
+    base_profile_id(id) != id && id & POWER_FLOAT_PROFILE_OFFSET != 0
 }
 
 /// AArch64 and ARM32 graphs: the ones the ARM operand layers change.
@@ -4855,7 +4924,7 @@ pub(crate) const fn fileset_ldg_overlay(id: ProfileId) -> bool {
 
 #[cfg(test)]
 pub(crate) fn before_aarch64_ldg() -> &'static SemanticProfile {
-    with_offsets(current(), 0, AARCH64_LDG_PROFILE_OFFSET)
+    with_offsets(before_console(), 0, AARCH64_LDG_PROFILE_OFFSET)
 }
 
 /// Request the tag read only where the old lift left LDG unknown.
@@ -5666,6 +5735,10 @@ fn select_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.id & CONSOLE_OFFSETS != 0 {
+        let base = for_graph_with_callees(without_console(requested), graph, callees);
+        return with_console_for_graph(base, graph);
+    }
     if requested.id & RENDERING_OFFSETS != 0 {
         let base = for_graph_with_callees(without_rendering(requested), graph, callees);
         return select_rendering(base, requested.rendering_request(), graph);
@@ -6295,6 +6368,10 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id & CONSOLE_OFFSETS != 0 {
+        let base = for_graph(without_console(requested), graph);
+        return with_console_for_graph(base, graph);
+    }
     if requested.id & RENDERING_OFFSETS != 0 {
         let base = for_graph(without_rendering(requested), graph);
         return select_rendering(base, requested.rendering_request(), graph);
@@ -6663,6 +6740,40 @@ pub(crate) fn for_graph(
 mod tests {
     use super::*;
 
+    /// The console rules are kept only for R5900 and PowerPC graphs; every
+    /// other graph keeps the profile upstream's dispatcher selects.
+    #[test]
+    fn console_rules_select_r5900_and_powerpc_graphs_only() {
+        use crate::x86_32_abi::tests::{block, graph};
+        assert!(has_console_rules(current().id) && !has_power_float(current().id));
+        assert_eq!(current().ir_schema, before_console().ir_schema);
+        let mut power = graph(vec![block(0x1000, &[0x4e, 0x80, 0x00, 0x20], &[])]);
+        power.architecture = crate::power::PPC32_ARCHITECTURE.to_owned();
+        for format in ["elf", crate::dol::FORMAT] {
+            power.format = format.to_owned();
+            let selected = for_graph(current(), &power);
+            assert!(has_power_float(selected.id), "{format}");
+            assert_eq!(selected.ir_schema, POWER_FLOAT_IR_SCHEMA_VERSION);
+            // A saved profile selects itself again.
+            assert_eq!(for_graph(selected, &power), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            let before = for_graph(before_console(), &power);
+            assert!(!has_console_rules(before.id) && !has_power_float(before.id));
+        }
+        let mut ps2 = graph(vec![block(0x1000, &[0x08, 0, 0xe0, 0x03], &[])]);
+        ps2.architecture = crate::mips::R5900_ARCHITECTURE.to_owned();
+        ps2.format = "elf".to_owned();
+        let selected = for_graph(current(), &ps2);
+        assert!(has_console_rules(selected.id) && !has_power_float(selected.id));
+        assert_eq!(for_graph(selected, &ps2), selected);
+        // call 0x401010; ret in PE i386.
+        let calls = graph(vec![block(0x401000, &[0xe8, 0x0b, 0, 0, 0, 0xc3], &[])]);
+        assert_eq!(
+            for_graph(current(), &calls),
+            for_graph(before_console(), &calls)
+        );
+    }
+
     #[test]
     fn fileset_ldg_overlay_requires_a_tag_that_survives_tail_trimming() {
         use crate::decompile::calls::CalleeSource;
@@ -7022,12 +7133,12 @@ mod tests {
         assert_eq!(bit, 1 << 99);
         assert_eq!(PassSet::EXPLICIT_RETURNS, PassSet(1 << 111));
         let prior = before_explicit_returns();
-        assert_eq!(current().id, prior.id | bit);
-        assert_explicit_return_layer(prior, current(), true);
+        assert_eq!(before_console().id, prior.id | bit);
+        assert_explicit_return_layer(prior, before_console(), true);
         // A caller that took the bit and one that did not read their
         // callees under one profile, the one the profile before read
         // them under.
-        assert_eq!(callee_reader(current()), without_callee_types(prior));
+        assert_eq!(callee_reader(before_console()), without_callee_types(prior));
         assert_eq!(callee_reader(prior), without_callee_types(prior));
         assert_ne!(without_callee_types(current()), without_callee_types(prior));
         assert!(!callee_reader(current()).has_explicit_returns());
@@ -7465,7 +7576,7 @@ mod tests {
             super::super::callees::source_digest_for_profile(current().id),
             super::super::callees::source_digest_for_profile(named.id)
         );
-        assert_eq!(callee_reader(current()), without_callee_types(named));
+        assert_eq!(callee_reader(before_console()), without_callee_types(named));
         assert!(callee_reader(current()).has_itanium_names());
         let body = block(
             "elf",
@@ -7994,7 +8105,7 @@ mod tests {
         assert_eq!(wide, framed | (1 << 97));
         let returned = before_explicit_returns().id;
         assert_eq!(returned, wide | (1 << 98));
-        assert_eq!(current().id, returned | (1 << 99));
+        assert_eq!(before_console().id, returned | (1 << 99));
         assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
         assert_eq!(profile(forwarded | 1 << 88), None);
         assert_eq!(id_json(forwarded), format!("\"{forwarded}\""));
@@ -8941,7 +9052,7 @@ mod tests {
             before_explicit_returns().passes,
             before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
         );
-        assert_explicit_return_layer(before_explicit_returns(), current(), true);
+        assert_explicit_return_layer(before_explicit_returns(), before_console(), true);
         assert!(before_itanium_names().has_qualified_abi_header());
         assert!(before_itanium_names().has_objc_arc_contracts());
         assert!(before_itanium_names().has_terminal_noreturn_abi());
@@ -9782,6 +9893,9 @@ mod tests {
             ARM32_APCS_FRAMES_PROFILE_OFFSET,
             ITANIUM_NAMES_PROFILE_OFFSET,
             EXPLICIT_RETURNS_PROFILE_OFFSET,
+            // This fork's.
+            CONSOLE_PROFILE_OFFSET,
+            POWER_FLOAT_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -9834,7 +9948,12 @@ mod tests {
             | SIMD_CONVERSIONS_PROFILE_OFFSET
             | STACK_STORE_COVERAGE_PROFILE_OFFSET
             | X64_CALL_EVIDENCE_PROFILE_OFFSET;
-        let high = LAZY_OFFSETS & !special & !0xffff_ffff & !newest & !RENDERING_OFFSETS;
+        let high = LAZY_OFFSETS
+            & !special
+            & !0xffff_ffff
+            & !newest
+            & !RENDERING_OFFSETS
+            & !CONSOLE_OFFSETS;
         let subsets = |mask: ProfileId| {
             let mut all = Vec::new();
             let mut subset = mask;
@@ -9865,6 +9984,19 @@ mod tests {
         }
         for layers in subsets(special) {
             combinations.extend([layers, layers | low, layers | newest]);
+        }
+        // This fork's console bits, each subset alone and over each group,
+        // rather than doubling the subsets of the high layers.
+        for console in subsets(CONSOLE_OFFSETS) {
+            combinations.extend([
+                console,
+                console | low,
+                console | high,
+                console | newest,
+                console | special,
+                console | RENDERING_OFFSETS,
+                console | LAZY_OFFSETS,
+            ]);
         }
         let before_reach = EXPRESSION_OFFSETS | X64_TYPE_OFFSETS;
         for layers in subsets(before_reach) {
@@ -10190,7 +10322,16 @@ mod tests {
                 assert_eq!(base_profile_id(twin.id), base_profile_id(row.id));
                 assert_eq!(
                     (twin.ir_schema, twin.ssa_schema, twin.decompilation_schema),
-                    (row.ir_schema, row.ssa_schema, row.decompilation_schema)
+                    (
+                        // The PowerPC rules lift with their own schema.
+                        if lazy & POWER_FLOAT_PROFILE_OFFSET != 0 {
+                            POWER_FLOAT_IR_SCHEMA_VERSION
+                        } else {
+                            row.ir_schema
+                        },
+                        row.ssa_schema,
+                        row.decompilation_schema
+                    )
                 );
                 assert_eq!(
                     twin.renders_objc_messages(),
@@ -11372,7 +11513,10 @@ mod tests {
             before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
         );
         assert_eq!(profile(returned.id), Some(returned));
-        assert_eq!(current().id, returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET);
+        assert_eq!(
+            before_console().id,
+            returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET
+        );
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             words.passes,
@@ -11618,7 +11762,7 @@ mod tests {
             returned.passes,
             before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
         );
-        assert_explicit_return_layer(returned, current(), true);
+        assert_explicit_return_layer(returned, before_console(), true);
         assert_eq!(
             current().passes,
             returned.passes.union(PassSet::EXPLICIT_RETURNS)
@@ -11633,7 +11777,7 @@ mod tests {
         assert!(!with_frame_effect_operands(before_code_addresses()).has_string_slots());
         assert!(!with_prototype_widths(before_code_addresses()).has_string_slots());
         let narrow = before_call_widths();
-        assert_eq!(current().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
+        assert_eq!(before_console().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
         assert_eq!(current().passes, narrow.passes.union(PassSet::CALL_WIDTHS));
         assert!(!linux.has_simd_conversions());
         assert!(before_itanium_names().has_simd_conversions());

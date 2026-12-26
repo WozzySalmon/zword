@@ -683,6 +683,14 @@ impl LiteralSource for ItaniumNames<'_> {
 }
 
 impl CalleeSource for ItaniumNames<'_> {
+    fn mips_gp(&self) -> Option<u64> {
+        self.inner.mips_gp()
+    }
+
+    fn power_small_data(&self) -> (Option<u64>, Option<u64>) {
+        self.inner.power_small_data()
+    }
+
     fn arm32_vfp_arguments(&self) -> bool {
         self.inner.arm32_vfp_arguments()
     }

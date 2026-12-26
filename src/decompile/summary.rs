@@ -20,7 +20,7 @@ use super::calls::{
     CallTable, argument_registers, entry_stack_offset, incoming_stack_base, stack_pointer,
 };
 use super::confidence::Confidence;
-use super::emit::{printed_operands, terminator_operands};
+use super::emit::{printed_operands_with_r5900, r5900_upper_observed_map, terminator_operands};
 use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId};
 
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
@@ -104,7 +104,15 @@ impl FunctionSummary {
         let Some(float) = self
             .convention
             .and_then(super::xmm_results::FloatConvention::of)
-            .filter(|float| *float != super::xmm_results::FloatConvention::MicrosoftX64)
+            .filter(|float| {
+                !matches!(
+                    float,
+                    super::xmm_results::FloatConvention::MicrosoftX64
+                        | super::xmm_results::FloatConvention::R5900Eabi64
+                        | super::xmm_results::FloatConvention::Ppc32Sysv
+                        | super::xmm_results::FloatConvention::Ppc64
+                )
+            })
         else {
             return false;
         };
@@ -288,6 +296,7 @@ pub(super) fn real_uses(
             mark(*target, &mut used, &mut work);
         }
     }
+    let (_, upper_observed) = r5900_upper_observed_map(function);
     while let Some(id) = work.pop() {
         match &function.value(id).op {
             Op::Phi { inputs, .. } => {
@@ -299,7 +308,7 @@ pub(super) fn real_uses(
                 mark(*of, &mut used, &mut work);
             }
             _ => {
-                printed_operands(function, calls, id, &mut operands);
+                printed_operands_with_r5900(function, calls, &upper_observed, id, &mut operands);
                 if call_boundaries && let Some(call) = calls.of_value(id) {
                     let passed = |arg: &super::calls::RecoveredArg| {
                         arg.confidence == Confidence::Low

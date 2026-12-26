@@ -159,8 +159,8 @@ pub(crate) const ARM32_PROFILING_CLOBBER: &str = "registers a profiling entry ma
 /// PowerPC scalar floating point (`Effect::PowerFloat`: arithmetic,
 /// conversions, compares and single-precision loads and stores), `stmw` as
 /// one `Effect::StoreWords32`, and Gekko/Broadway quantized paired-single
-/// loads and stores with GQR0 (`I = 0`) as memory accesses: semantic row 85
-/// (`POWER_FLOAT_PROFILE`) and sweep profile v129. Earlier schemas keep the
+/// loads and stores with GQR0 (`I = 0`) as memory accesses: the PowerPC
+/// profile layer (`profile::has_power_float`). Earlier schemas keep the
 /// v0.2.0 PowerPC lift, so the artifacts of frozen profiles reproduce. This
 /// fork numbers its schemas from 1000, clear of the ones zword adds.
 pub(crate) const POWER_FLOAT_IR_SCHEMA_VERSION: u32 = 1061;
@@ -5178,7 +5178,7 @@ pub(crate) fn r5900_scalar_memory_partial(instruction: &InstructionIr) -> bool {
     }
 }
 
-/// A Gekko/Broadway quantized load or store under GQR0 (IR schema 61,
+/// A Gekko/Broadway quantized load or store under GQR0 (IR schema 1061,
 /// `power_ir`'s `paired_memory`): `partial` only for the assumption that
 /// GQR0 holds 0 (single-precision floats, no scaling). Its effects are the
 /// exact accesses and conversions of that case, so a consumer may use them.
