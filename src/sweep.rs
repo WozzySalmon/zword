@@ -230,6 +230,24 @@ const COFF_X64_OBJECT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image
 /// keep their keys, ids and text.
 const MACHO_X64_DISPATCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v206");
 
+/// From v1000, of this fork (its sweep numbers start at 1000, clear of the
+/// ones zword adds): new sweeps of little-endian ELF32 R5900 executables
+/// (v81 before). Discovery is v81's with the starts R5900 code gives
+/// (`DiscoveryPolicy::r5900_frames`), graphs are made under
+/// `AnalysisProfile::Current`, and the key is the request of a one-function
+/// command (`semantic_profiles::console_sweep`), so a sweep gives a function the
+/// text `decompile` does. It takes the place of the fork's v130, v132, v134
+/// and v136. v81 plans keep their keys and ids.
+const R5900_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1000");
+/// From v1001, of this fork: new sweeps of PowerPC ELF images (v104 before)
+/// and of Nintendo GameCube/Wii DOL executables, with the PowerPC prologue
+/// scan and the DOL data-pointer seeds in discovery
+/// (`DiscoveryPolicy::power_seeds`), graphs made under
+/// `AnalysisProfile::Current`, and the request of a one-function command as
+/// for v1000. It takes the place of the fork's v129, v131, v133 and v135.
+/// v104 plans keep their keys, ids, candidates and graphs.
+const POWER_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1001");
+
 /// The sweep profile whose `profile()` key each of v204 to v206 starts
 /// from, under its own name.
 fn one_function_model(name: &str) -> Option<&'static str> {
@@ -237,6 +255,8 @@ fn one_function_model(name: &str) -> Option<&'static str> {
         PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE => Some(PE_AARCH64_SWEEP_PROFILE),
         COFF_X64_OBJECT_SWEEP_PROFILE => Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
         MACHO_X64_DISPATCH_SWEEP_PROFILE => Some(SWEEP_PROFILE),
+        R5900_CONSOLE_SWEEP_PROFILE => Some(R5900_QUADWORD_MEMORY_SWEEP_PROFILE),
+        POWER_CONSOLE_SWEEP_PROFILE => Some(POWER_SWEEP_PROFILE),
         _ => None,
     }
 }
@@ -262,6 +282,17 @@ fn one_function_key(name: &str) -> Option<ProfileKey> {
                 semantic_profile_of(Some(&key)),
             ));
             key.semantic_profile = semantic.id;
+            key.callee_sources =
+                Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+            key
+        }
+        R5900_CONSOLE_SWEEP_PROFILE | POWER_CONSOLE_SWEEP_PROFILE => {
+            let mut key = profile(one_function_model(name)?);
+            let semantic = semantic_profiles::console_sweep();
+            key.semantic_profile = semantic.id;
+            key.ir_schema_version = semantic.ir_schema;
+            key.ssa_schema_version = semantic.ssa_schema;
+            key.decompilation_schema_version = semantic.decompilation_schema;
             key.callee_sources =
                 Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
             key
@@ -929,6 +960,8 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
             | COFF_X64_OBJECT_SWEEP_PROFILE
             | MACHO_X64_DISPATCH_SWEEP_PROFILE
+            | R5900_CONSOLE_SWEEP_PROFILE
+            | POWER_CONSOLE_SWEEP_PROFILE
             | MACHO_VIEW_SWEEP_PROFILE
             | MACHO_SLICE_SWEEP_PROFILE
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
@@ -1269,6 +1302,8 @@ impl Manifest {
                     | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
                     | COFF_X64_OBJECT_SWEEP_PROFILE
                     | MACHO_X64_DISPATCH_SWEEP_PROFILE
+                    | R5900_CONSOLE_SWEEP_PROFILE
+                    | POWER_CONSOLE_SWEEP_PROFILE
                     | MACHO_VIEW_SWEEP_PROFILE
                     | MACHO_SLICE_SWEEP_PROFILE
                     | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
@@ -5542,6 +5577,8 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
         profile(COFF_X64_OBJECT_SWEEP_PROFILE),
         profile(MACHO_X64_DISPATCH_SWEEP_PROFILE),
+        profile(R5900_CONSOLE_SWEEP_PROFILE),
+        profile(POWER_CONSOLE_SWEEP_PROFILE),
         profile(RAW_ARM32_INDIRECT_SWEEP_PROFILE),
         profile(RAW_ARM32_TABLES_SWEEP_PROFILE),
         profile(RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE),
@@ -6139,13 +6176,13 @@ fn snapshot_sweep_profile_for_id(
             return ordinary(profile);
         }
         if crate::mips::is_r5900_elf_header(&header) {
-            return ordinary(R5900_QUADWORD_MEMORY_SWEEP_PROFILE);
+            return ordinary(R5900_CONSOLE_SWEEP_PROFILE);
         }
         if header[5] == 1 && header[18..20] == crate::riscv::EM_RISCV.to_le_bytes() {
             return ordinary(RISCV_SWEEP_PROFILE);
         }
         if crate::power::Variant::for_elf_header(&header).is_some() {
-            return ordinary(POWER_SWEEP_PROFILE);
+            return ordinary(POWER_CONSOLE_SWEEP_PROFILE);
         }
         if crate::mips64::Variant::for_elf_file(path).is_some() {
             return ordinary(MIPS_SWEEP_PROFILE);
@@ -6198,6 +6235,9 @@ fn snapshot_sweep_profile_for_id(
             return ordinary(ARM32_ELF_CORE_SWEEP_PROFILE);
         }
     }
+    if header[..4] == [0, 0, 1, 0] && snapshot_is_dol(&mut file) {
+        return ordinary(POWER_CONSOLE_SWEEP_PROFILE);
+    }
     let thin_intel =
         header[..4] == MH_MAGIC_64.to_le_bytes() && header[4..8] == CPU_TYPE_X86_64.0.to_le_bytes();
     let thin_intel_executable = thin_intel
@@ -6213,6 +6253,16 @@ fn snapshot_sweep_profile_for_id(
         )
     } else {
         (SWEEP_PROFILE, false, SnapshotCpu::Other)
+    })
+}
+
+/// Whether a stored input is a GameCube/Wii DOL.
+fn snapshot_is_dol(file: &mut fs::File) -> bool {
+    let mut header = [0_u8; crate::dol::HEADER_SIZE];
+    file.metadata().is_ok_and(|meta| {
+        file.seek(SeekFrom::Start(0)).is_ok()
+            && file.read_exact(&mut header).is_ok()
+            && crate::dol::probe(&header, meta.len()).is_some()
     })
 }
 
@@ -6417,7 +6467,7 @@ fn prepare_sweep_plan<'a, T>(
                     elf_unwind_row_interiors: false,
                     // The sweeps zword 0.2.4 plans for PowerPC (v104) keep
                     // their candidates.
-                    power_seeds: false,
+                    power_seeds: profile.name == POWER_CONSOLE_SWEEP_PROFILE,
                     user_starts: definitions.starts.clone(),
                     pe_any_size_runtime_table: profile.name
                         == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE,
@@ -6537,6 +6587,7 @@ fn prepare_sweep_plan<'a, T>(
                             | R5900_CONDITIONAL_MOVE_SWEEP_PROFILE
                             | R5900_FLOAT_MEMORY_SWEEP_PROFILE
                             | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
+                            | R5900_CONSOLE_SWEEP_PROFILE
                     ),
                 },
             ),
@@ -7879,7 +7930,6 @@ impl SweepRunner {
                 | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
                 | CELL_SWEEP_PROFILE
                 | RISCV_SWEEP_PROFILE
-                | POWER_SWEEP_PROFILE
                 | MIPS_SWEEP_PROFILE
                 | SPARC_SWEEP_PROFILE
                 | AVR_SWEEP_PROFILE
@@ -7934,7 +7984,7 @@ impl SweepRunner {
             Some(
                 PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
                 | COFF_X64_OBJECT_SWEEP_PROFILE
-                | MACHO_X64_DISPATCH_SWEEP_PROFILE,
+                | MACHO_X64_DISPATCH_SWEEP_PROFILE | R5900_CONSOLE_SWEEP_PROFILE | POWER_CONSOLE_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // v144 and v145 predate sign extension for shifted dispatches.
             Some(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE) => {
@@ -7961,7 +8011,9 @@ impl SweepRunner {
                 | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
                 | PE_AARCH64_SWEEP_PROFILE
                 | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
-                | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
+                | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
+                // PowerPC ELF before switch-table recovery (v1001).
+                | POWER_SWEEP_PROFILE,
             ) => AnalysisProfile::PrePeUnwindInCode,
             Some(PE_X64_HANDLER_KIND_SWEEP_PROFILE) => AnalysisProfile::PrePeFh4Rethrows,
             Some(PE_I386_ABI_SWEEP_PROFILE | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE) => {
@@ -23806,4 +23858,508 @@ user-definitions
     }
 
     mod fileset_cssc;
+
+    /// A small GameCube DOL: `__start` calls `__init_registers` (which sets
+    /// r13 and r2) and a switch on an absolute table; a second switch uses
+    /// a table-relative table addressed from r2; a function that only a
+    /// data word names reads through r13.
+    fn dol_fixture() -> Vec<u8> {
+        let mut file = vec![0_u8; 0x240];
+        let put = |file: &mut Vec<u8>, at: usize, value: u32| {
+            file[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        // .text0: file 0x100, 0x80003100, 0x100 bytes.
+        put(&mut file, 0x00, 0x100);
+        put(&mut file, 0x48, 0x8000_3100);
+        put(&mut file, 0x90, 0x100);
+        // .data0: file 0x200, 0x80004000, 0x40 bytes.
+        put(&mut file, 0x1c, 0x200);
+        put(&mut file, 0x64, 0x8000_4000);
+        put(&mut file, 0xac, 0x40);
+        // .bss and the entry.
+        put(&mut file, 0xd8, 0x8000_5000);
+        put(&mut file, 0xdc, 0x1000);
+        put(&mut file, 0xe0, 0x8000_3100);
+        let text: &[(u32, &[u32])] = &[
+            // __start: bl __init_registers; bl switch_absolute; blr
+            (0x8000_3100, &[0x4800_0021, 0x4800_003d, 0x4e80_0020]),
+            // __init_registers: lis r13,0x8001; addi r13,r13,-0x8000;
+            // lis r2,0x8000; ori r2,r2,0x6000; blr
+            (
+                0x8000_3120,
+                &[
+                    0x3da0_8001,
+                    0x39ad_8000,
+                    0x3c40_8000,
+                    0x6042_6000,
+                    0x4e80_0020,
+                ],
+            ),
+            // switch_absolute: cmplwi r3,2; bgt 0x80003170;
+            // lis r4,0x8000; addi r4,r4,0x4000; slwi r0,r3,2;
+            // lwzx r0,r4,r0; mtctr r0; bctr
+            (
+                0x8000_3140,
+                &[
+                    0x2803_0002,
+                    0x4181_002c,
+                    0x3c80_8000,
+                    0x3884_4000,
+                    0x5460_103a,
+                    0x7c04_002e,
+                    0x7c09_03a6,
+                    0x4e80_0420,
+                    // cases: li r3,10; blr / li r3,20; blr / li r3,0; blr
+                    0x3860_000a,
+                    0x4e80_0020,
+                    0x3860_0014,
+                    0x4e80_0020,
+                    0x3860_0000,
+                    0x4e80_0020,
+                ],
+            ),
+            // switch_relative: cmplwi r3,1; bgt 0x800031a8;
+            // addi r4,r2,-0x1ff0; slwi r0,r3,2; lwzx r0,r4,r0;
+            // add r0,r0,r4; mtctr r0; bctr; li r3,1; blr; li r3,2; blr
+            (
+                0x8000_3180,
+                &[
+                    0x2803_0001,
+                    0x4181_0024,
+                    0x3882_e010,
+                    0x5460_103a,
+                    0x7c04_002e,
+                    0x7c00_2214,
+                    0x7c09_03a6,
+                    0x4e80_0420,
+                    0x3860_0001,
+                    0x4e80_0020,
+                    0x3860_0002,
+                    0x4e80_0020,
+                ],
+            ),
+            // by_pointer: stwu r1,-0x10(r1); lwz r3,-0x4000(r13);
+            // addi r1,r1,0x10; blr
+            (
+                0x8000_31c0,
+                &[0x9421_fff0, 0x806d_c000, 0x3821_0010, 0x4e80_0020],
+            ),
+        ];
+        for (address, words) in text {
+            for (index, word) in words.iter().enumerate() {
+                let at = 0x100 + (*address - 0x8000_3100) as usize + 4 * index;
+                put(&mut file, at, *word);
+            }
+        }
+        let data: &[u32] = &[
+            // The absolute table at 0x80004000.
+            0x8000_3160,
+            0x8000_3168,
+            0x8000_3170,
+            0,
+            // The table-relative table at 0x80004010.
+            0x8000_31a0_u32.wrapping_sub(0x8000_4010),
+            0x8000_31a8_u32.wrapping_sub(0x8000_4010),
+            0,
+            0,
+            // A pointer to by_pointer, and one to a case label.
+            0x8000_31c0,
+            0x8000_3168,
+        ];
+        for (index, word) in data.iter().enumerate() {
+            put(&mut file, 0x200 + 4 * index, *word);
+        }
+        file
+    }
+
+    #[test]
+    fn a_dol_plans_v1001_and_recovers_small_data_switches_and_data_pointers() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "zword-sweep-dol-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root)?;
+        let path = root.join("game.dol");
+        fs::write(&path, dol_fixture())?;
+        let picked = snapshot_sweep_profile_for_id(&root, &path, "")?;
+        let image = crate::image::Image::open(&path);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            picked,
+            (POWER_CONSOLE_SWEEP_PROFILE, false, SnapshotCpu::Other)
+        );
+        assert!(POWER_CONSOLE_SWEEP_PROFILE.ends_with("+image-sweep-v1001"));
+        let image = image?;
+        assert_eq!(image.info.format, crate::dol::FORMAT);
+        assert_eq!(
+            image.power_small_data_bases(),
+            (Some(0x8000_8000), Some(0x8000_6000))
+        );
+
+        // The data word seeds by_pointer; the case label it also names is
+        // not a function.
+        let discovery = crate::discovery::discover(&image, DiscoveryLimits::default());
+        let by_pointer = discovery
+            .candidates
+            .iter()
+            .find(|candidate| candidate.address == 0x8000_31c0)
+            .expect("by_pointer is discovered");
+        assert!(by_pointer.evidence.iter().any(|evidence| matches!(
+            evidence,
+            crate::discovery::CandidateEvidence::DataPointer { slot: 0x8000_4020 }
+        )));
+        assert!(
+            discovery
+                .candidates
+                .iter()
+                .all(|candidate| candidate.address != 0x8000_3168)
+        );
+
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let jump_table = |entry: u64| {
+            let graph = crate::analysis::analyze_function(&image, entry, limits).unwrap();
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .find_map(|record| record.jump_table.clone())
+                .unwrap_or_else(|| panic!("no jump table in {entry:#x}: {graph:#?}"))
+        };
+        let absolute = jump_table(0x8000_3140);
+        assert_eq!(absolute.encoding, "ppc32_absolute_u32");
+        assert_eq!(absolute.table_address, 0x8000_4000);
+        assert_eq!(absolute.default_address, Some(0x8000_3170));
+        assert_eq!(
+            absolute
+                .entries
+                .iter()
+                .map(|entry| entry.target_address)
+                .collect::<Vec<_>>(),
+            [0x8000_3160, 0x8000_3168, 0x8000_3170]
+        );
+        let relative = jump_table(0x8000_3180);
+        assert_eq!(relative.encoding, "ppc32_table_relative_i32");
+        assert_eq!(relative.table_address, 0x8000_4010);
+        assert_eq!(relative.target_base, Some(0x8000_4010));
+        assert_eq!(
+            relative
+                .entries
+                .iter()
+                .map(|entry| entry.target_address)
+                .collect::<Vec<_>>(),
+            [0x8000_31a0, 0x8000_31a8]
+        );
+
+        // r13 folds to its base: the load reads 0x80004000.
+        let graph = crate::analysis::analyze_function(&image, 0x8000_31c0, limits)?;
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+        let text = crate::decompile::pipeline::run_with(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            text.contains("80004000") && !text.contains("r13"),
+            "r13 was not folded:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dol_stack_arguments_print_their_values_not_byte_swaps() -> Result<()> {
+        let mut file = vec![0_u8; 0x300];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        // Text 0: file 0x100, address 0x80003100, size 0x100.
+        put(&mut file, 0x00, 0x100);
+        put(&mut file, 0x48, 0x8000_3100);
+        put(&mut file, 0x90, 0x100);
+        // Data 0: file 0x200, address 0x80004000, size 0x100.
+        put(&mut file, 0x1c, 0x200);
+        put(&mut file, 0x64, 0x8000_4000);
+        put(&mut file, 0xac, 0x100);
+        put(&mut file, 0xe0, 0x8000_3100);
+        // mflr r0; stwu r1, -0x20(r1); stw r0, 0x24(r1); li r3..r10, 1..8;
+        // li r0, 0xa8; stw r0, 8(r1); bl 0x80003148; lwz r0, 0x24(r1);
+        // addi r1, r1, 0x20; mtlr r0; blr. 0x80003148: blr.
+        let words: [u32; 19] = [
+            0x7c08_02a6,
+            0x9421_ffe0,
+            0x9001_0024,
+            0x3860_0001,
+            0x3880_0002,
+            0x38a0_0003,
+            0x38c0_0004,
+            0x38e0_0005,
+            0x3900_0006,
+            0x3920_0007,
+            0x3940_0008,
+            0x3800_00a8,
+            0x9001_0008,
+            0x4800_0015,
+            0x8001_0024,
+            0x3821_0020,
+            0x7c08_03a6,
+            0x4e80_0020,
+            0x4e80_0020,
+        ];
+        for (index, word) in words.iter().enumerate() {
+            put(&mut file, 0x100 + 4 * index, *word);
+        }
+        let root = std::env::temp_dir().join(format!(
+            "zword-sweep-dol-stack-arguments-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root)?;
+        let path = root.join("stack_arguments.dol");
+        fs::write(&path, &file)?;
+        let image = crate::image::Image::open(&path)?;
+        let _ = fs::remove_dir_all(&root);
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+        let graph = crate::analysis::analyze_function(&image, 0x8000_3100, limits)?;
+        let text = crate::decompile::pipeline::run_with(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        // The ninth argument is the word the callee reads with its own
+        // big-endian load, and its store is shown only as that argument.
+        assert!(
+            text.contains("sub_80003148(1, 2, 3, 4, 5, 6, 7, 8, /*?*/ 0xa8)"),
+            "expected the stored value as the stack argument:\n{text}"
+        );
+        assert!(
+            !text.contains("__byte_swap") && !text.contains("= 0xa8;"),
+            "expected no byte swap and no separate store:\n{text}"
+        );
+        assert!(
+            text.contains("1 store of stack arguments shown only as the arguments of their calls"),
+            "expected the store to be folded into the call:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dol_recovers_r0_switch_blr_leaf_clean_loads_and_float_params() -> Result<()> {
+        let mut file = vec![0_u8; 0x300];
+        let put = |buf: &mut [u8], offset: usize, word: u32| {
+            buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        // Text 0: file 0x100, address 0x80003100, size 0x100.
+        put(&mut file, 0x00, 0x100);
+        put(&mut file, 0x48, 0x8000_3100);
+        put(&mut file, 0x90, 0x100);
+        // Data 0: file 0x200, address 0x80004000, size 0x100.
+        put(&mut file, 0x1c, 0x200);
+        put(&mut file, 0x64, 0x8000_4000);
+        put(&mut file, 0xac, 0x100);
+        // Entry = 0x80003100.
+        put(&mut file, 0xe0, 0x8000_3100);
+
+        let text: &[(u64, &[u32])] = &[
+            // 0x80003100: switch with r0 as the selector (lwz r0, 8(r3);
+            // cmplwi r0, 1; bgt 0x8000312c; lis r4, 0x8000; addi r4, r4, 0x4000;
+            // slwi r0, r0, 2; lwzx r0, r4, r0; mtctr r0; bctr;
+            // case 0: li r3, 10; blr; case 1/default: li r3, 20; blr)
+            (
+                0x8000_3100,
+                &[
+                    0x8003_0008,
+                    0x2800_0001,
+                    0x4181_0024,
+                    0x3c80_8000,
+                    0x3884_4000,
+                    0x5400_103a,
+                    0x7c04_002e,
+                    0x7c09_03a6,
+                    0x4e80_0420,
+                    0x3860_000a,
+                    0x4e80_0020,
+                    0x3860_0014,
+                    0x4e80_0020,
+                ],
+            ),
+            // 0x80003134: leaf function directly after blr, seeded only by .data:
+            // lwz r3, 0(r3); blr
+            (0x8000_3134, &[0x8063_0000, 0x4e80_0020]),
+            // 0x80003140: float params ppc_f1, ppc_f2 passed to 0x80003168:
+            // mflr r0; stwu r1, -0x10(r1); stw r0, 0x14(r1); fadds f1, f1, f2;
+            // bl 0x80003168; lwz r0, 0x14(r1); addi r1, r1, 0x10; mtlr r0; blr
+            (
+                0x8000_3140,
+                &[
+                    0x7c08_02a6,
+                    0x9421_fff0,
+                    0x9001_0014,
+                    0xec21_102a,
+                    0x4800_0019,
+                    0x8001_0014,
+                    0x3821_0010,
+                    0x7c08_03a6,
+                    0x4e80_0020,
+                ],
+            ),
+            // 0x80003168: blr
+            (0x8000_3168, &[0x4e80_0020]),
+        ];
+        for (address, words) in text {
+            for (index, word) in words.iter().enumerate() {
+                let at = 0x100 + (*address - 0x8000_3100) as usize + 4 * index;
+                put(&mut file, at, *word);
+            }
+        }
+        let data: &[u32] = &[
+            0x8000_3124, // switch case 0
+            0x8000_312c, // switch case 1
+            0x8000_3134, // pointer to blr-preceded leaf
+            0x8000_3140, // pointer to float caller
+        ];
+        for (index, word) in data.iter().enumerate() {
+            put(&mut file, 0x200 + 4 * index, *word);
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "zword-sweep-dol-r0-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root)?;
+        let path = root.join("r0_switch.dol");
+        fs::write(&path, &file)?;
+        let image = crate::image::Image::open(&path)?;
+        let _ = fs::remove_dir_all(&root);
+
+        let discovery = crate::discovery::discover(&image, DiscoveryLimits::default());
+        assert!(
+            discovery
+                .candidates
+                .iter()
+                .any(|c| c.address == 0x8000_3134),
+            "expected blr-preceded leaf function at 0x80003134 to be discovered"
+        );
+        assert!(
+            discovery
+                .candidates
+                .iter()
+                .all(|c| c.address != 0x8000_3124),
+            "switch case label after bctr must not be seeded"
+        );
+
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let callees = crate::decompile::callees::CalleeNames::build(&image, None);
+
+        // 1. r0-selector switch recovers as a structured C switch, not __jump_indirect.
+        let switch_graph = crate::analysis::analyze_function(&image, 0x8000_3100, limits)?;
+        let switch_text = crate::decompile::pipeline::run_with(
+            &switch_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            switch_text.contains("switch (") && !switch_text.contains("__jump_indirect"),
+            "expected structured switch for r0 selector:\n{switch_text}"
+        );
+        assert!(
+            !switch_text.contains("__load_le32")
+                && !switch_text.contains("__byte_swap_lane_bits32_32"),
+            "expected clean big-endian load without byte-swap noise:\n{switch_text}"
+        );
+
+        // 2. Big-endian leaf load prints cleanly as *(uint32_t*)ppc32_r3.
+        let leaf_graph = crate::analysis::analyze_function(&image, 0x8000_3134, limits)?;
+        let leaf_text = crate::decompile::pipeline::run_with(
+            &leaf_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            leaf_text.contains("*(uint32_t*)ppc32_r3")
+                && !leaf_text.contains("__load_le32")
+                && !leaf_text.contains("__byte_swap_lane_bits32_32"),
+            "expected clean big-endian dereference:\n{leaf_text}"
+        );
+
+        // 3. PPC32 float parameters and float call argument render cleanly.
+        let float_graph = crate::analysis::analyze_function(&image, 0x8000_3140, limits)?;
+        let float_text = crate::decompile::pipeline::run_with(
+            &float_graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        assert!(
+            float_text.contains("uint64_t ppc_f1")
+                && float_text.contains("uint64_t ppc_f2")
+                && float_text.contains("/*double*/"),
+            "expected ppc_f1/ppc_f2 params and float call arg:\n{float_text}"
+        );
+        Ok(())
+    }
+
+    /// The two console sweeps ask for what a one-function command does, and
+    /// their earlier keys stay as zword 0.2.4 made them.
+    #[test]
+    fn console_sweeps_request_the_one_function_profile() {
+        for (name, model, number) in [
+            (
+                R5900_CONSOLE_SWEEP_PROFILE,
+                R5900_QUADWORD_MEMORY_SWEEP_PROFILE,
+                "+image-sweep-v1000",
+            ),
+            (
+                POWER_CONSOLE_SWEEP_PROFILE,
+                POWER_SWEEP_PROFILE,
+                "+image-sweep-v1001",
+            ),
+        ] {
+            assert!(name.ends_with(number));
+            assert!(is_sealed_profile(name));
+            let key = SnapshotCpu::Other.rendering_key(name);
+            assert_eq!(key.name, name);
+            // It selects what `current()` does for a graph of its images.
+            let request = semantic_profile_of(Some(&key));
+            let mut body = crate::analysis::test_x64_graph(&[0xc3], 0x1000, 0x1000);
+            body.architecture = if name == R5900_CONSOLE_SWEEP_PROFILE {
+                crate::mips::R5900_ARCHITECTURE.to_owned()
+            } else {
+                crate::power::PPC32_ARCHITECTURE.to_owned()
+            };
+            let selected = semantic_profiles::for_graph(request, &body);
+            assert!(semantic_profiles::has_console_rules(selected.id));
+            assert_eq!(
+                selected,
+                semantic_profiles::for_graph(semantic_profiles::current(), &body)
+            );
+            let before = profile(model);
+            assert_eq!(key.function_limits, before.function_limits);
+            assert_ne!(key.semantic_profile, before.semantic_profile);
+            assert!(!semantic_profiles::has_console_rules(
+                before.semantic_profile
+            ));
+            assert_eq!(detached_semantic_keys(key.clone()).count(), 1);
+            assert!(detached_semantic_keys(key.clone()).all(|known| known == key));
+        }
+    }
 }
