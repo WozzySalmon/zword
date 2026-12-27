@@ -179,7 +179,10 @@ pub(crate) fn call_keeps_condition(convention: CallConvention, schema: u32, root
     schema >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
         && matches!(
             convention,
-            CallConvention::Ppc32Sysv | CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2
+            CallConvention::Ppc32Sysv
+                | CallConvention::Ppc64ElfV1
+                | CallConvention::Ppc64ElfV2
+                | CallConvention::Xbox360
         )
         && ["ppc_cr2_", "ppc_cr3_", "ppc_cr4_"]
             .iter()
@@ -191,6 +194,7 @@ pub(crate) fn convention(variant: Variant) -> CallConvention {
     match variant {
         Variant::Ppc32 | Variant::Ppc32Gekko => CallConvention::Ppc32Sysv,
         Variant::Ppc64 => CallConvention::Ppc64ElfV1,
+        Variant::Xenon => CallConvention::Xbox360,
         Variant::Ppc64Le => CallConvention::Ppc64ElfV2,
     }
 }
@@ -206,7 +210,7 @@ struct Compared {
     reads: Vec<&'static str>,
 }
 
-struct Lifter {
+struct Lifter<'a> {
     variant: Variant,
     names: &'static Names,
     bits: u16,
@@ -219,6 +223,9 @@ struct Lifter {
     /// keep the v0.2.0 lift (floating-point arithmetic opaque, `stmw` as
     /// separate word stores) so artifacts of frozen profiles reproduce.
     float: bool,
+    /// Xbox 360: the addresses of the calls of register save helpers
+    /// (`analysis::xenon_saves`).
+    saves: &'a std::collections::BTreeSet<u64>,
 }
 
 /// Lift every record of a block in order. `entry` is the function's entry
@@ -226,13 +233,26 @@ struct Lifter {
 ///
 /// `schema_version` is the IR schema lifted to: below
 /// `POWER_FLOAT_IR_SCHEMA_VERSION` the earlier (v0.2.0) lift is kept.
+#[cfg(test)]
 pub(crate) fn lift_block(
     block: &Block,
     variant: Variant,
     entry: u64,
     schema_version: u32,
 ) -> Vec<InstructionIr> {
+    lift_block_with_saves(block, variant, entry, schema_version, &Default::default())
+}
+
+/// [`lift_block`] with the register save helpers an Xbox 360 function calls.
+pub(crate) fn lift_block_with_saves(
+    block: &Block,
+    variant: Variant,
+    entry: u64,
+    schema_version: u32,
+    saves: &std::collections::BTreeSet<u64>,
+) -> Vec<InstructionIr> {
     let mut lifter = Lifter {
+        saves,
         variant,
         names: names(variant),
         bits: u16::from(names(variant).bits),
@@ -265,13 +285,17 @@ fn decode(record: &InstructionRecord, variant: Variant) -> Option<Insn> {
         return None;
     }
     let (word, next) = record_words(variant, &record.bytes.as_str())?;
-    let instruction = decode_words(
-        word,
-        next,
-        record.address,
-        variant.wide(),
-        variant.is_gekko(),
-    )?;
+    let instruction = if variant == Variant::Xenon {
+        crate::power::decode::decode_xenon(word, record.address)?
+    } else {
+        decode_words(
+            word,
+            next,
+            record.address,
+            variant.wide(),
+            variant.is_gekko(),
+        )?
+    };
     (u32::from(instruction.len) == record.size).then_some(instruction)
 }
 
@@ -451,7 +475,7 @@ fn mask(mb: u32, me: u32, width: u32) -> u64 {
     }
 }
 
-impl Lifter {
+impl Lifter<'_> {
     fn gpr_root(&self, n: u8) -> &'static str {
         self.names.gpr[usize::from(n & 31)]
     }
@@ -720,6 +744,25 @@ impl Lifter {
         if self.variant.is_gekko() && matches!(word >> 26, 4 | 56 | 57 | 60 | 61) {
             return self.gekko_ps(word, instruction);
         }
+        if self.variant == Variant::Xenon
+            && let Some(lifted) = xenon_vector(instruction)
+        {
+            return lifted;
+        }
+        if self.variant == Variant::Xenon
+            && let Some(lifted) = self.xenon_system(word, instruction)
+        {
+            return lifted;
+        }
+        // Xbox 360 addresses have 32 bits, in registers of 64: `lis` of an
+        // address with the top bit set is taken as that address, not as its
+        // sign extension. The upper half differs from the machine's; code
+        // that computes 64-bit values does not build them from `lis`.
+        if self.variant == Variant::Xenon && word >> 26 == 15 && ra(word) == 0 {
+            return exact(vec![
+                self.write(rt(word), self.c(u64::from(word & 0xffff) << 16)),
+            ]);
+        }
         match word >> 26 {
             7 => {
                 // mulli
@@ -753,6 +796,12 @@ impl Lifter {
                 return exact(vec![self.write(rt(word), value)]);
             }
             16 => return self.branch_conditional(word, pc, next, record),
+            18 if self.saves.contains(&pc) => {
+                return exact(vec![write_loc(
+                    reg(self.names.lr, 0, self.names.bits),
+                    self.c(next),
+                )]);
+            }
             18 => {
                 let target = instruction.target?;
                 return self.transfer(
@@ -1135,7 +1184,11 @@ impl Lifter {
         let value = match word >> 26 {
             21 => {
                 // Readable forms of the common aliases.
-                if mb == 0 && me == 31 - sh {
+                if self.float && sh == 0 && mb == 0 && me == 31 {
+                    // `clrrwi rA, rS, 0`, which Microsoft's compiler writes:
+                    // a copy of the word.
+                    self.widen(self.read32(rs), false)
+                } else if mb == 0 && me == 31 - sh {
                     self.widen(
                         binary(
                             BinaryOp::ShiftLeft,
@@ -1714,6 +1767,38 @@ impl Lifter {
         ))
     }
 
+    /// Xbox 360 instructions that are not modeled but whose effect on the
+    /// function is known to be small.
+    fn xenon_system(&self, word: u32, instruction: &Insn) -> Option<Lifted> {
+        let name = full_mnemonic(instruction);
+        // A conditional trap (`twllei r11, 0`: the divisor is zero) changes
+        // nothing where the code goes on.
+        if matches!(word >> 26, 2 | 3) && word >> 21 & 31 != 31
+            || word >> 26 == 31 && matches!(word >> 1 & 0x3ff, 4 | 68) && word >> 21 & 31 != 31
+        {
+            return Some(partial(vec![Effect::Nop]));
+        }
+        let target = || vec![self.gpr_root(rt(word)).to_owned()];
+        let (registers, memory) = match name.as_str() {
+            "mfmsr" | "mftb" | "mftbu" => (target(), false),
+            "mtmsrd" | "mtmsr" => (Vec::new(), false),
+            "dcbzl" => (Vec::new(), true),
+            "stwcx." | "stdcx." => (
+                CR_BITS[..4].iter().map(|bit| (*bit).to_owned()).collect(),
+                true,
+            ),
+            _ => return None,
+        };
+        Some(partial(vec![Effect::BoundedOpaque {
+            reason: format!("Xbox 360: {name}"),
+            registers,
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory,
+        }]))
+    }
+
     fn op31(&self, word: u32, instruction: &Insn, compared: &mut Option<(u8, Compared)>) -> Lifted {
         let t = rt(word);
         let a = ra(word);
@@ -1948,6 +2033,19 @@ impl Lifter {
                 };
                 Some((status, vec![self.write(t, value)]))
             }
+            // The record form compares the quotient with zero.
+            "divw" | "divwu" if rc && !instruction.oe && self.variant == Variant::Xenon => {
+                let value = Value::MipsDivide {
+                    left: Box::new(self.read32(a)),
+                    right: Box::new(self.read32(b)),
+                    signed: m == "divw",
+                    remainder: false,
+                };
+                let quotient = self.widen(value, false);
+                let mut effects = self.record_cr0(quotient.clone(), bits);
+                effects.push(self.write(t, quotient));
+                partial(effects)
+            }
             "divw" | "divwu" | "divd" | "divdu" => {
                 if rc || instruction.oe {
                     return None;
@@ -2069,7 +2167,8 @@ impl Lifter {
                 reg(self.names.ctr, 0, self.names.bits),
                 self.read(t),
             )]),
-            "mfcr" => {
+            // `mfocrf` moves one field; Xenon leaves the others as they are.
+            "mfcr" | "mfocrf" => {
                 // CR bit n is bit 31-n of the 32-bit image.
                 let value = (0..32_u8).fold(constant(0, 32), |acc, bit| {
                     let placed = binary(
@@ -2405,6 +2504,47 @@ impl Lifter {
             _ => None,
         }
     }
+}
+
+/// A vector (VMX, VMX128) instruction of the Xbox 360: not modeled, but what
+/// it may change is known, the vector register it names first, memory for a
+/// store, and `cr6` for a recording compare. `None` for other instructions.
+fn xenon_vector(instruction: &Insn) -> Option<Lifted> {
+    let Some(Op::V(target)) = instruction.ops[..usize::from(instruction.count)].first() else {
+        return None;
+    };
+    let store = instruction.mnemonic.starts_with("stv");
+    let mut registers = Vec::new();
+    if !store {
+        registers.push(format!("ppc_v{target}"));
+    }
+    if instruction.rc {
+        registers.extend(CR_BITS[24..28].iter().map(|bit| (*bit).to_owned()));
+    }
+    let operands: Vec<String> = instruction.ops[..usize::from(instruction.count)]
+        .iter()
+        .map(|operand| match operand {
+            Op::V(register) => format!("v{register}"),
+            Op::R(register) => format!("r{register}"),
+            Op::Imm(value) => value.to_string(),
+            _ => String::new(),
+        })
+        .collect();
+    Some(Some((
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason: format!(
+                "VMX: {} {}",
+                full_mnemonic(instruction),
+                operands.join(", ")
+            ),
+            registers,
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory: store,
+        }],
+    )))
 }
 
 /// The mnemonic as printed, with its `o` and `.` suffixes.

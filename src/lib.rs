@@ -299,3 +299,6 @@ pub mod libsig;
 pub mod ne;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;
+
+#[cfg(test)]
+mod xenon_tests;

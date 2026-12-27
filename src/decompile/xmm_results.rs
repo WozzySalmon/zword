@@ -144,7 +144,9 @@ impl FloatConvention {
             CallConvention::Aapcs32Vfp => Some(Self::Aapcs32Vfp),
             CallConvention::R5900Eabi64 => Some(Self::R5900Eabi64),
             CallConvention::Ppc32Sysv => Some(Self::Ppc32Sysv),
-            CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 => Some(Self::Ppc64),
+            CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::Xbox360 => {
+                Some(Self::Ppc64)
+            }
             _ => None,
         }
     }

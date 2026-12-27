@@ -56,6 +56,7 @@ impl Sketch {
                 function_ends: Vec::new(),
                 explicit_returns: false,
                 explicit_entry_returns: false,
+                returns_first_argument: false,
                 void_leftovers: Vec::new(),
             },
             block: 0,

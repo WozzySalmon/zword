@@ -39,6 +39,9 @@ pub const DARWIN_EXIT_WARNING_PREFIX: &str = "noreturn: system call at ";
 /// Prefix of the warning that records why a direct jump's target is not
 /// traversed: it is the start of another function.
 pub const TAIL_JUMP_WARNING_PREFIX: &str = "tail jump: ";
+/// Prefix of the graph warnings that name an Xbox 360 call of a register
+/// save helper (`annotate_xenon_saves`).
+pub const REGISTER_SAVE_WARNING_PREFIX: &str = "register save: ";
 /// Prefix of the warning that records why the code after a call is not
 /// traversed although nothing proves that the callee does not return: the
 /// bytes there belong to another function, by the image's own tables. The
@@ -296,6 +299,9 @@ impl InstructionSet {
                 if format == "elf" =>
             {
                 crate::power::Variant::for_architecture(architecture).map(Self::Power)
+            }
+            crate::power::XENON_ARCHITECTURE if format == "pe" => {
+                Some(Self::Power(crate::power::Variant::Xenon))
             }
             crate::sparc::SPARC32_ARCHITECTURE | crate::sparc::SPARC64_ARCHITECTURE
                 if format == "elf" =>
@@ -4176,6 +4182,9 @@ fn analyze_function_as(
     if annotate_imports {
         annotate_pe_imports(image, &mut graph, isa);
     }
+    if isa == InstructionSet::Power(crate::power::Variant::Xenon) {
+        annotate_xenon_saves(image, &mut graph);
+    }
     if image.info.format == crate::ne::FORMAT {
         annotate_ne_relocations(image, &mut graph);
     }
@@ -5456,7 +5465,11 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
     if matches!(
         isa,
-        InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Ppc32Gekko)
+        InstructionSet::Power(
+            crate::power::Variant::Ppc32
+                | crate::power::Variant::Ppc32Gekko
+                | crate::power::Variant::Xenon
+        )
     ) {
         return power_tail_jumps(image, graph, isa);
     }
@@ -5470,6 +5483,72 @@ fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<
         |address| image.read_code(address, 1).ok(),
         isa,
     )
+}
+
+/// Whether an Xbox 360 helper that stores or loads a run of preserved
+/// registers for its caller starts at `target` (`__savegprlr_N`,
+/// `__savefpr_N`, `__restfpr_N`): `std rN` to `r31` below `r1` and then `stw
+/// r12,-8(r1)`, or `stfd`/`lfd fN` to `f31` below `r12`, and `blr`.
+/// Compilers call them in place of the instructions.
+fn is_xenon_save_helper(image: &Image, target: u64) -> bool {
+    const STW_R12: u32 = 0x9181_fff8;
+    const BLR: u32 = 0x4e80_0020;
+    let Ok(bytes) = image.read_code(target, 21 * 4) else {
+        return false;
+    };
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")))
+        .collect();
+    let Some(&first) = words.first() else {
+        return false;
+    };
+    let (op, base, register) = (first >> 26, first >> 16 & 31, first >> 21 & 31);
+    if !matches!((op, base), (62, 1) | (54 | 50, 12)) || register < 14 {
+        return false;
+    }
+    let count = 32 - register;
+    let run = (0..count)
+        .all(|index| words.get(index as usize) == Some(&first.wrapping_add(index * (1 << 21 | 8))));
+    let mut end = words.iter().skip(count as usize);
+    run && (op != 62 || end.next() == Some(&STW_R12)) && end.next() == Some(&BLR)
+}
+
+/// Turn each call of an Xbox 360 register save helper into an instruction
+/// of the function that goes on to the next, and note it for the lifter.
+/// What the helper stores is not modeled: the registers belong to the
+/// function's caller, and only the matching restore reads them.
+fn annotate_xenon_saves(image: &Image, graph: &mut FunctionGraph) {
+    let isa = InstructionSet::Power(crate::power::Variant::Xenon);
+    let records = graph
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions);
+    for record in records {
+        if record.flow == "call"
+            && let Some(target) = direct_record_target(isa, record)
+            && is_xenon_save_helper(image, target)
+        {
+            record.flow = Flow::from_static("next");
+            graph.warnings.push(format!(
+                "{REGISTER_SAVE_WARNING_PREFIX}call at 0x{:x} to 0x{target:x}",
+                record.address
+            ));
+        }
+    }
+}
+
+/// The addresses of the calls [`annotate_xenon_saves`] noted.
+pub(crate) fn xenon_saves(warnings: &[String]) -> BTreeSet<u64> {
+    warnings
+        .iter()
+        .filter_map(|warning| {
+            let rest = warning
+                .strip_prefix(REGISTER_SAVE_WARNING_PREFIX)?
+                .strip_prefix("call at 0x")?;
+            u64::from_str_radix(rest.split_once(' ')?.0, 16).ok()
+        })
+        .collect()
 }
 
 /// The offset of `r1` from its value at entry before each instruction of a
@@ -5582,6 +5661,8 @@ fn power_tail_jumps(
     isa: InstructionSet,
 ) -> Vec<(u64, String)> {
     const MFLR_R0: u32 = 0x7c08_02a6;
+    const MFLR_R12: u32 = 0x7d88_02a6;
+    let xenon = isa == InstructionSet::Power(crate::power::Variant::Xenon);
     let read_word = |address: u64| -> Option<u32> {
         let bytes = image.read_code(address, 4).ok()?;
         Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
@@ -5606,11 +5687,28 @@ fn power_tail_jumps(
         else {
             continue;
         };
-        let opens = read_word(target).is_some_and(|first| {
-            first == MFLR_R0 || (first >> 16 == 0x9421 && first & 0x8000 != 0)
+        let first = read_word(target);
+        // The Xbox 360 helpers that load the preserved registers and return
+        // (`__restgprlr_N`: `ld rN,-D(r1)`) end the function itself.
+        if xenon && first.is_some_and(|first| first & 0xfc1f_8003 == 0xe801_8000) {
+            continue;
+        }
+        let opens = first.is_some_and(|first| {
+            first == MFLR_R0
+                || (xenon && first == MFLR_R12)
+                || (first >> 16 == 0x9421 && first & 0x8000 != 0)
         });
         let thunk = record.address == graph.entry;
-        if !(opens || popped || thunk) {
+        // The Xbox 360 function table says where the functions around start:
+        // the jump leaves this one when it goes back past its entry or on
+        // past another's.
+        let crosses = xenon
+            && (target < graph.entry
+                || image
+                    .function_extents()
+                    .range(graph.entry + 1..=target.max(graph.entry + 1))
+                    .any(|(&start, _)| start <= target));
+        if !(opens || popped || thunk || crosses) {
             continue;
         }
         let callee = if graph.entry < target {
@@ -5630,6 +5728,8 @@ fn power_tail_jumps(
             "inferred: PowerPC tail branch to a stack-frame prologue"
         } else if popped {
             "inferred: PowerPC tail branch after popping the stack frame"
+        } else if crosses {
+            "inferred: Xbox 360 branch into another function"
         } else {
             "inferred: the function's first instruction branches away"
         };
@@ -6240,7 +6340,8 @@ fn infer_dispatches(
         ("elf", crate::power::PPC32_ARCHITECTURE) if power_switches => {
             crate::power_jump_table::infer_all(image, graph)
         }
-        (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => {
+        (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE)
+        | ("pe", crate::power::XENON_ARCHITECTURE) => {
             crate::power_jump_table::infer_all(image, graph)
         }
         _ => Vec::new(),

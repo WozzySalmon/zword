@@ -845,7 +845,7 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
                     Variable::Register { root } if root == "dit"
                 ) => {}
             Op::Unknown { .. } => return false,
-            Op::LiveIn(same) if *same == var => return false,
+            Op::LiveIn(same) if *same == var && !function.returns_first_argument => return false,
             Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }

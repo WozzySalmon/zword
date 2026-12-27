@@ -5932,6 +5932,19 @@ fn snapshot_is_pe32_i386(file: &mut File) -> bool {
         && header[24..] == [0x0b, 0x01]
 }
 
+/// The machine of a PE32 image header.
+fn snapshot_pe32_machine(file: &mut File) -> Option<u16> {
+    let mut offset = [0; 4];
+    file.seek(SeekFrom::Start(0x3c)).ok()?;
+    file.read_exact(&mut offset).ok()?;
+    let mut header = [0; 26];
+    file.seek(SeekFrom::Start(u64::from(u32::from_le_bytes(offset))))
+        .ok()?;
+    file.read_exact(&mut header).ok()?;
+    (&header[..4] == b"PE\0\0" && header[24..] == [0x0b, 0x01])
+        .then(|| u16::from_le_bytes([header[4], header[5]]))
+}
+
 /// The machine of a PE32+ image header (`0x8664` x64, `0xaa64` ARM64).
 fn snapshot_pe32_plus_machine(file: &mut File) -> Option<u16> {
     let mut offset = [0; 4];
@@ -6097,6 +6110,9 @@ fn snapshot_sweep_profile_for_id(
             // that).
             Some(0x8664) => x86(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
             Some(0xaa64) => ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
+            _ if snapshot_pe32_machine(&mut file) == Some(crate::power::PE_MACHINE_XENON) => {
+                ordinary(POWER_CONSOLE_SWEEP_PROFILE)
+            }
             _ if snapshot_is_pe32_i386(&mut file) => x86(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
             _ => ordinary(SWEEP_PROFILE),
         };

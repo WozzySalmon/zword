@@ -214,7 +214,7 @@ pub fn body_reads(
     }
     let console = matches!(
         convention,
-        CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+        CallConvention::Ppc32Sysv | CallConvention::Xbox360 | CallConvention::R5900Eabi64
     );
     if console {
         let floats = ssa_build::console_float_arguments(convention, function.source_schema_version);
@@ -281,6 +281,8 @@ pub fn body_reads(
     // What a variadic PowerPC prologue stores is no evidence of a parameter.
     let power_area = if convention == CallConvention::Ppc32Sysv {
         power_variadic_area(function, var_of("ppc32_r1"), &entry_bit)
+    } else if convention == CallConvention::Xbox360 {
+        xbox_variadic_area(function, var_of("ppc_r1"), &entry_bit)
     } else {
         Default::default()
     };
@@ -688,6 +690,41 @@ fn power_variadic_area(
             .filter(|(bit, _)| bit & mask != 0)
             .map(|&(_, value)| value),
     );
+    area
+}
+
+/// As [`power_variadic_area`] for the Xbox 360: a variadic function stores
+/// its unnamed integer registers through `r10` into their home slots, above
+/// the caller's stack pointer.
+fn xbox_variadic_area(
+    function: &Function,
+    sp: Option<usize>,
+    entry_bit: &dyn Fn(ValueId) -> u32,
+) -> std::collections::HashSet<ValueId> {
+    let mut area = std::collections::HashSet::new();
+    let Some(sp) = sp.and_then(|sp| super::hir::VarId::try_from(sp).ok()) else {
+        return area;
+    };
+    let mut homes: [Option<ValueId>; 8] = [None; 8];
+    for block in &function.blocks {
+        for &id in &block.body {
+            let Op::Store { addr, v, .. } = &function.value(id).op else {
+                continue;
+            };
+            let source = super::emit::whole_byte_swap(function, *v).unwrap_or(*v);
+            let bit = entry_bit(source) & 0xff;
+            if bit != 0
+                && super::calls::sp_entry_offset(function, *addr, sp)
+                    == Some(16 + 8 * i64::from(bit.trailing_zeros()))
+            {
+                homes[bit.trailing_zeros() as usize] = Some(*v);
+            }
+        }
+    }
+    let run = homes.iter().rev().take_while(|home| home.is_some()).count();
+    if run >= 3 {
+        area.extend(homes[8 - run..].iter().flatten());
+    }
     area
 }
 
@@ -2309,7 +2346,7 @@ impl StoredReads {
     pub fn float_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u8> {
         if matches!(
             convention,
-            CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+            CallConvention::Ppc32Sysv | CallConvention::Xbox360 | CallConvention::R5900Eabi64
         ) {
             let mask = resolve_reads_with(
                 entry,
@@ -2667,12 +2704,14 @@ impl StoredReads {
     /// on): the caller then passes no argument at all.
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         let takes_nothing = match convention {
-            CallConvention::Ppc32Sysv => self.body(entry, convention).is_some_and(|reads| {
-                reads.whole
-                    && reads.direct == 0
-                    && reads.forwarded.is_empty()
-                    && reads.moved.is_empty()
-            }),
+            CallConvention::Ppc32Sysv | CallConvention::Xbox360 => {
+                self.body(entry, convention).is_some_and(|reads| {
+                    reads.whole
+                        && reads.direct == 0
+                        && reads.forwarded.is_empty()
+                        && reads.moved.is_empty()
+                })
+            }
             CallConvention::R5900Eabi64 => {
                 reads_nothing(entry, |address| self.body(address, convention))
             }
@@ -2693,7 +2732,7 @@ impl StoredReads {
         }
         if matches!(
             convention,
-            CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+            CallConvention::Ppc32Sysv | CallConvention::Xbox360 | CallConvention::R5900Eabi64
         ) {
             return Some(mask & INTEGER_READS);
         }
@@ -2767,7 +2806,7 @@ impl StoredReads {
         // has its own answer for a function that takes none.
         if matches!(
             convention,
-            CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+            CallConvention::Ppc32Sysv | CallConvention::Xbox360 | CallConvention::R5900Eabi64
         ) {
             return None;
         }

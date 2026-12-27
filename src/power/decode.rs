@@ -15,6 +15,9 @@
 use std::fmt;
 
 /// How control continues after an instruction.
+#[path = "vmx128.rs"]
+mod vmx128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flow {
     Next,
@@ -267,6 +270,40 @@ pub(crate) fn decode_with_gekko(
         };
     }
     decode_power(word, next, address, wide)
+}
+
+/// The Xbox 360's processor: PowerPC 2.0x with VMX and VMX128. Prefixed
+/// (Power10) instructions, VSX and decimal floating point are not on it.
+pub(crate) fn decode_xenon(word: u32, address: u64) -> Option<Insn> {
+    match W(word).op() {
+        1 | 56 | 57 | 60 | 61 => None,
+        4 => vmx128::decode(word).or_else(|| vmx(W(word))),
+        5 | 6 => vmx128::decode(word),
+        31 => match word >> 1 & 0x3ff {
+            // The vector loads and stores of unaligned halves, which IBM's
+            // Cell has too.
+            519 => vector_part(word, "lvlx"),
+            551 => vector_part(word, "lvrx"),
+            775 => vector_part(word, "lvlxl"),
+            807 => vector_part(word, "lvrxl"),
+            647 => vector_part(word, "stvlx"),
+            679 => vector_part(word, "stvrx"),
+            903 => vector_part(word, "stvlxl"),
+            935 => vector_part(word, "stvrxl"),
+            // `dcbz` of a whole 128-byte line.
+            1014 if word >> 21 & 31 == 1 => {
+                let w = W(word);
+                Some(insn(word, "dcbzl", B::new().ra0(w.a()).r(w.b())))
+            }
+            _ => decode_power(word, None, address, true),
+        },
+        _ => decode_power(word, None, address, true),
+    }
+}
+
+fn vector_part(word: u32, name: &'static str) -> Option<Insn> {
+    let w = W(word);
+    (word & 1 == 0).then(|| insn(word, name, B::new().v(w.t()).ra0(w.a()).r(w.b())))
 }
 
 /// Whether a Power ISA instruction is one a Gekko/Broadway (PowerPC 750CL

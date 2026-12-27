@@ -112,7 +112,11 @@ impl<'a> EntryState<'a> {
     pub(crate) fn link_kept(&self, values: &[(RetLoc, ValueId)]) -> bool {
         // An R5900 register is 128 bits and `ld $ra` reloads its low 64: the
         // walk below follows whole registers only.
-        if self.convention == CallConvention::R5900Eabi64 {
+        // So does the Xbox 360's `lwz` of a return address, 32 bits of 64.
+        if matches!(
+            self.convention,
+            CallConvention::R5900Eabi64 | CallConvention::Xbox360
+        ) {
             return super::structure_tail::link_is_the_callers(
                 self.function,
                 values,

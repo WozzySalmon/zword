@@ -933,6 +933,7 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
             Some(CallConvention::Aapcs64)
         }
         ("elf", crate::mips::R5900_ARCHITECTURE) => Some(CallConvention::R5900Eabi64),
+        ("pe", crate::power::XENON_ARCHITECTURE) => Some(CallConvention::Xbox360),
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
         (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(CallConvention::Ppc32Sysv),
         ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
@@ -1439,6 +1440,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         CallConvention::RiscvLp64 => super::abi::RISCV_LP64D.int_args,
         CallConvention::Ppc64ElfV2 => super::abi::PPC64_ELFV2.int_args,
         CallConvention::Ppc64ElfV1 => super::abi::PPC64_ELFV1.int_args,
+        CallConvention::Xbox360 => super::abi::XBOX360.int_args,
         CallConvention::Ppc32Sysv => super::abi::PPC32_SYSV.int_args,
         CallConvention::Sparc32 => super::abi::SPARC32.int_args,
         CallConvention::Sparc64 => super::abi::SPARC64.int_args,
@@ -1494,7 +1496,9 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("sp"),
         CallConvention::MipsO32 => Some(MIPS_O32.stack_pointer),
         CallConvention::RiscvLp64 => Some("sp"),
-        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r1"),
+        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Xbox360 => {
+            Some("ppc_r1")
+        }
         CallConvention::Ppc32Sysv => Some("ppc32_r1"),
         CallConvention::Sparc32 => Some(super::abi::SPARC32.stack_pointer),
         CallConvention::Sparc64 => Some(super::abi::SPARC64.stack_pointer),
@@ -1526,6 +1530,7 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsO32 => Some(i64::from(MIPS_O32.shadow)),
         CallConvention::Ppc64ElfV2
         | CallConvention::Ppc64ElfV1
+        | CallConvention::Xbox360
         | CallConvention::Ppc32Sysv
         | CallConvention::Sparc32
         | CallConvention::Sparc64 => Some(power_stack_base(convention)),
@@ -1569,6 +1574,7 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsO32 => Some(i64::from(MIPS_O32.shadow)),
         CallConvention::Ppc64ElfV2
         | CallConvention::Ppc64ElfV1
+        | CallConvention::Xbox360
         | CallConvention::Ppc32Sysv
         | CallConvention::Sparc32
         | CallConvention::Sparc64 => Some(power_stack_base(convention)),
@@ -1606,6 +1612,7 @@ fn power_stack_base(convention: CallConvention) -> i64 {
     let model = match convention {
         CallConvention::Ppc64ElfV2 => &super::abi::PPC64_ELFV2,
         CallConvention::Ppc64ElfV1 => &super::abi::PPC64_ELFV1,
+        CallConvention::Xbox360 => &super::abi::XBOX360,
         // SPARC: the register save area and the argument home slots.
         CallConvention::Sparc32 => &super::abi::SPARC32,
         CallConvention::Sparc64 => &super::abi::SPARC64,
@@ -3619,6 +3626,7 @@ fn reads_are_asked(convention: CallConvention) -> bool {
             | CallConvention::RiscvLp64
             | CallConvention::Ppc64ElfV2
             | CallConvention::Ppc64ElfV1
+            | CallConvention::Xbox360
             | CallConvention::Ppc32Sysv
             | CallConvention::Sparc32
             | CallConvention::Sparc64
@@ -3705,11 +3713,15 @@ fn unwidened(function: &Function, mut value: ValueId) -> ValueId {
 /// address of a local is never left over: the function reads the local
 /// through it as well.
 fn console_leftover(function: &Function, value: ValueId) -> bool {
-    let frame = [CallConvention::R5900Eabi64, CallConvention::Ppc32Sysv]
-        .into_iter()
-        .filter_map(stack_pointer)
-        .find_map(|root| register(function, root))
-        .and_then(|sp| entry_stack_offset(function, value, sp));
+    let frame = [
+        CallConvention::R5900Eabi64,
+        CallConvention::Ppc32Sysv,
+        CallConvention::Xbox360,
+    ]
+    .into_iter()
+    .filter_map(stack_pointer)
+    .find_map(|root| register(function, root))
+    .and_then(|sp| entry_stack_offset(function, value, sp));
     if frame.is_some() {
         return false;
     }
@@ -4145,6 +4157,93 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// The arguments of an Xbox 360 call no prototype counts, by position. The
+/// argument of position N is in `r3+N` when it is an integer; a
+/// floating-point one is in the next of `f1`, `f2`, ... and leaves the
+/// integer register of its position unused.
+///
+/// A register the callee reads holds an argument. So does one the caller
+/// set for the call alone ([`console_leftover`]), unless it lies above one
+/// it never touched and the callee is known not to read it. The
+/// floating-point arguments take the positions whose integer register
+/// holds none, in order.
+fn xbox_arguments(
+    function: &Function,
+    site: &CallSite,
+    state: &[Option<(&Arg, Held)>],
+    callees: &dyn CalleeSource,
+) -> (Vec<RecoveredArg>, Source) {
+    let convention = CallConvention::Xbox360;
+    let (reads, float_reads) = match site.target {
+        Target::Direct { address } => (
+            callees.argument_reads(address, convention),
+            callees
+                .float_argument_reads(address, convention)
+                .unwrap_or(0),
+        ),
+        Target::Indirect { .. } => (None, 0),
+    };
+    let known = reads.is_some();
+    let nothing = reads == Some(super::callee_reads::NO_ARGUMENTS);
+    let mask = reads.filter(|_| !nothing).unwrap_or(0);
+    let mut floats = Vec::new();
+    console_floats(function, site, convention, callees, &mut floats);
+    let mut wanted = [false; 8];
+    for index in 0..state.len().min(8) {
+        let Some((arg, held)) = state[index] else {
+            continue;
+        };
+        let untouched = (0..index).any(|below| {
+            state[below].is_some_and(|(_, held)| held == Held::Entry) && !wanted[below]
+        });
+        let target = matches!(site.target, Target::Indirect { value }
+            if unwidened(function, value) == unwidened(function, arg.value));
+        wanted[index] = mask & 1 << index != 0
+            || (held == Held::Set
+                && !target
+                && !(known && untouched)
+                && !console_leftover(function, arg.value))
+            // The object of a method called through its table, handed on.
+            || (index == 0 && !known && held != Held::Unknown);
+    }
+    let last = wanted.iter().rposition(|wanted| *wanted);
+    let mut args = Vec::new();
+    let mut floats = floats.into_iter();
+    for index in 0..8 {
+        if !wanted[index]
+            && let Some(float) = floats.next()
+        {
+            args.push(float);
+            continue;
+        }
+        if last.is_none_or(|last| index > last) {
+            break;
+        }
+        // A register left unknown ends the list.
+        let Some((arg, _)) = state.get(index).copied().flatten() else {
+            break;
+        };
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: arg.value,
+            confidence: if wanted[index] {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+        });
+    }
+    args.extend(floats);
+    let source = if nothing || (known && mask | u32::from(float_reads) != 0) {
+        Source::Summary
+    } else {
+        Source::Heuristic
+    };
+    (args, source)
+}
+
 /// Append the floating-point arguments of a console call. PS2 R5900
 /// (`$f12-$f19`) and schema-1061 PowerPC (`f1-f8`) pass them in a register
 /// class of their own: the registers up to the last one the caller computed
@@ -4254,6 +4353,9 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    if convention == CallConvention::Xbox360 && prototype.is_none() {
+        return xbox_arguments(function, site, &state, callees);
+    }
     let floats = float_arguments(function, site, convention, &state);
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {

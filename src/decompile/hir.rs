@@ -1074,6 +1074,12 @@ pub struct Function {
     /// set, and such a return stays `return;`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub explicit_entry_returns: bool,
+    /// PowerPC consoles: the function puts a value into the result register
+    /// for its return (`return_uses_results`), so its first argument, which
+    /// arrives in that register, is a result where a return leaves it there
+    /// (`return this;`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_first_argument: bool,
     /// The call instructions of callees declared without a result whose
     /// leftover in the integer return register was made an unknown
     /// (`readable_declarations::forget_void_results`,

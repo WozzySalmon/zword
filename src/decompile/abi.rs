@@ -164,10 +164,12 @@ pub enum AbiId {
     MipsN64,
     /// PlayStation 2 Emotion Engine (R5900) EABI64.
     R5900Eabi64,
+    /// Scalar subset of the Xbox 360 ABI.
+    Xbox360,
 }
 
 impl AbiId {
-    pub const ALL: [AbiId; 24] = [
+    pub const ALL: [AbiId; 25] = [
         Self::SysvAmd64,
         Self::MicrosoftX64,
         Self::Aapcs64,
@@ -192,6 +194,7 @@ impl AbiId {
         Self::MipsN32,
         Self::MipsN64,
         Self::R5900Eabi64,
+        Self::Xbox360,
     ];
 
     pub const fn model(self) -> &'static AbiModel {
@@ -220,6 +223,7 @@ impl AbiId {
             Self::MipsN32 => &MIPS_N32,
             Self::MipsN64 => &MIPS_N64,
             Self::R5900Eabi64 => &R5900_EABI64,
+            Self::Xbox360 => &XBOX360,
         }
     }
 
@@ -258,6 +262,7 @@ impl AbiId {
             ("elf" | "ps-x-exe", "mipsel") => Some(Self::MipsO32),
             ("elf", crate::mips::R5900_ARCHITECTURE) => Some(Self::R5900Eabi64),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64d),
+            ("pe", crate::power::XENON_ARCHITECTURE) => Some(Self::Xbox360),
             ("elf", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
             ("elf", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
             ("elf" | crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
@@ -921,6 +926,21 @@ pub static PPC64_ELFV1: AbiModel = AbiModel {
     ..PPC64_ELFV2
 };
 
+/// Xbox 360: 64-bit registers and argument slots with 32-bit pointers. The
+/// arguments' home slots (r3-r10) start 16 bytes above the caller's stack
+/// pointer and the stack arguments follow them; a floating-point argument
+/// uses up the integer register of its position.
+pub static XBOX360: AbiModel = AbiModel {
+    id: AbiId::Xbox360,
+    name: "xbox360",
+    data_model: DataModel::Ilp32,
+    int_ret: &["ppc_r3"],
+    fp_ret: &["ppc_f1"],
+    extra_inputs: &[],
+    stack_arg_base: 16,
+    ..PPC64_ELFV2
+};
+
 /// System V 32-bit PowerPC: an 8-byte linkage area (back chain and LR
 /// save word), then the stack arguments.
 pub static PPC32_SYSV: AbiModel = AbiModel {
@@ -1536,7 +1556,9 @@ pub fn assign(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         AbiId::MipsO32 => mips_o32(model, shape),
         AbiId::GoInternalAmd64 | AbiId::GoInternalArm64 => go_internal(model, shape),
         AbiId::RiscvLp64d => riscv_lp64d(model, shape),
-        AbiId::Ppc64ElfV2 | AbiId::Ppc64ElfV1 | AbiId::Ppc32Sysv => power(model, shape),
+        AbiId::Ppc64ElfV2 | AbiId::Ppc64ElfV1 | AbiId::Ppc32Sysv | AbiId::Xbox360 => {
+            power(model, shape)
+        }
         AbiId::Sparc32 | AbiId::Sparc64 => sparc(model, shape),
         AbiId::Mips32O32 => mips_o32(model, shape),
         AbiId::MipsN32 | AbiId::MipsN64 => mips_n64(model, shape),
@@ -1835,7 +1857,11 @@ fn riscv_lp64d(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
 /// the 64-bit ABIs every argument also takes a parameter-save doubleword,
 /// so a floating-point argument consumes the next integer register slot.
 fn power(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
-    let width = model.data_model.pointer_bytes();
+    let width = if model.id == AbiId::Xbox360 {
+        8
+    } else {
+        model.data_model.pointer_bytes()
+    };
     let wide = width == 8;
     let scalar = |kind: &ParamKind| match kind {
         ParamKind::Integer { bytes } => (1..=width).contains(bytes),
@@ -2805,7 +2831,7 @@ mod tests {
     use super::*;
     use crate::ir::CallConvention;
 
-    fn ir_pairs() -> [(CallConvention, &'static AbiModel); 16] {
+    fn ir_pairs() -> [(CallConvention, &'static AbiModel); 17] {
         [
             (CallConvention::Sparc32, &SPARC32),
             (CallConvention::Sparc64, &SPARC64),
@@ -2817,6 +2843,7 @@ mod tests {
             (CallConvention::MipsN32, &MIPS_N32),
             (CallConvention::MipsN64, &MIPS_N64),
             (CallConvention::R5900Eabi64, &R5900_EABI64),
+            (CallConvention::Xbox360, &XBOX360),
             (CallConvention::SysvAmd64, &SYSV_AMD64),
             (CallConvention::MicrosoftX64, &MICROSOFT_X64),
             (CallConvention::Aapcs64, &AAPCS64),
@@ -2902,8 +2929,9 @@ mod tests {
     fn every_id_resolves_to_its_own_model() {
         for id in AbiId::ALL {
             assert_eq!(id.model().id, id);
-            // N32 and PS2 EABI64: 32-bit pointers in 8-byte argument slots.
-            if matches!(id, AbiId::MipsN32 | AbiId::R5900Eabi64) {
+            // N32, PS2 EABI64 and Xbox 360: 32-bit pointers in 8-byte
+            // argument slots.
+            if matches!(id, AbiId::MipsN32 | AbiId::R5900Eabi64 | AbiId::Xbox360) {
                 continue;
             }
             assert_eq!(

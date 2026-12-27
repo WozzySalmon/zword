@@ -393,6 +393,16 @@ fn tail_target(function: &Function, mut target: ValueId, pointers: bool) -> bool
                 Some(pointer) => target = pointer,
                 None => return false,
             },
+            // PowerPC `bctr` clears the low two bits of the address, and Xbox
+            // 360 code loads it into the low half of a register.
+            Some(Op::Bin(crate::ir::BinaryOp::And, inner, mask))
+                if super::emit::power_float_rules(function)
+                    && matches!(function.value(*mask).op, Op::Const(mask)
+                        if mask.get() as u32 == 0xffff_fffc) =>
+            {
+                target = *inner;
+            }
+            Some(Op::Ext { v, .. }) if super::emit::power_float_rules(function) => target = *v,
             Some(Op::Const(_) | Op::CallResult { .. } | Op::Result { .. }) | None => return false,
             Some(op) if pointers => {
                 let mut walk = IndexWalk {

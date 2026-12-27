@@ -236,7 +236,10 @@ pub(crate) fn console_float_arguments(
 ) -> &'static [&'static str] {
     match convention {
         CallConvention::R5900Eabi64 => &R5900_FLOAT_ARGUMENTS,
-        CallConvention::Ppc32Sysv | CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2
+        CallConvention::Ppc32Sysv
+        | CallConvention::Ppc64ElfV1
+        | CallConvention::Ppc64ElfV2
+        | CallConvention::Xbox360
             if schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION =>
         {
             &POWER_FLOAT_ARGUMENTS
@@ -4602,6 +4605,7 @@ impl<'a> Builder<'a> {
                 function_ends: Vec::new(),
                 explicit_returns: false,
                 explicit_entry_returns: false,
+                returns_first_argument: false,
                 void_leftovers: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
@@ -6435,7 +6439,9 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x0"),
         CallConvention::MipsO32 => Some("mips_r2"),
         CallConvention::RiscvLp64 => Some("a0"),
-        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r3"),
+        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Xbox360 => {
+            Some("ppc_r3")
+        }
         CallConvention::Ppc32Sysv => Some("ppc32_r3"),
         CallConvention::Sparc32 => Some("sparc32_o0"),
         CallConvention::Sparc64 => Some("sparc_o0"),

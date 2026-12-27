@@ -62,6 +62,7 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
         // PowerPC: a two-register integer result in r3 and r4, a
         // floating-point one in f1 (and f2 for a pair on 64-bit).
         CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => &["ppc_r4", "ppc_f1", "ppc_f2"],
+        CallConvention::Xbox360 => &["ppc_r4", "ppc_f1"],
         CallConvention::Ppc32Sysv => &["ppc32_r4", "ppc_f1"],
         // SPARC: a two-word integer result in %o0 and %o1 (V8); V9 returns
         // small aggregates in %o0-%o3.

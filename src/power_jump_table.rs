@@ -33,10 +33,11 @@ const MAX_ENTRIES: u64 = 512;
 const MAX_SETUP: usize = 12;
 
 pub(crate) fn infer_all(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
-    if image.info.architecture != crate::power::PPC32_ARCHITECTURE {
+    let variant = if image.info.architecture == crate::power::XENON_ARCHITECTURE {
+        Variant::Xenon
+    } else if image.info.architecture != crate::power::PPC32_ARCHITECTURE {
         return Vec::new();
-    }
-    let variant = if image.info.format == crate::dol::FORMAT {
+    } else if image.info.format == crate::dol::FORMAT {
         Variant::Ppc32Gekko
     } else if image.info.format == "elf" {
         Variant::Ppc32
@@ -67,6 +68,22 @@ enum Value {
     /// A row plus the table base: a table-relative row.
     Relative {
         table: u64,
+        base: u64,
+    },
+    /// The selector doubled (Xbox 360, for a table of halfwords).
+    Doubled,
+    /// Xbox 360: an unsigned row of `width` bytes shifted left by `shift`,
+    /// which is added to a code address.
+    Offset {
+        table: u64,
+        width: u8,
+        shift: u8,
+    },
+    /// That row added to `base`.
+    Based {
+        table: u64,
+        width: u8,
+        shift: u8,
         base: u64,
     },
 }
@@ -127,6 +144,10 @@ fn step(registers: &mut [Value; 32], word: u32, wrap: impl Fn(u64) -> u64) -> bo
         }
         // ori rA, rS, UI
         24 => {
+            // `nop` (`ori r0, r0, 0`) writes nothing.
+            if word == 0x6000_0000 {
+                return true;
+            }
             registers[ra(word)] = match constant(rt(word), registers) {
                 Some(value) => Value::Constant(value | u64::from(word & 0xffff)),
                 None => Value::Unknown,
@@ -136,12 +157,25 @@ fn step(registers: &mut [Value; 32], word: u32, wrap: impl Fn(u64) -> u64) -> bo
         // rlwinm rA, rS, SH, MB, ME
         21 => {
             let (sh, mb, me) = ((word >> 11) & 31, (word >> 6) & 31, (word >> 1) & 31);
-            registers[ra(word)] =
-                if registers[rt(word)] == Value::Selector && (sh, mb, me) == (2, 0, 29) {
-                    Value::Scaled
-                } else {
-                    Value::Unknown
-                };
+            registers[ra(word)] = match (registers[rt(word)], sh, mb, me) {
+                (Value::Selector, 2, 0, 29) => Value::Scaled,
+                (Value::Selector, 1, 0, 30) => Value::Doubled,
+                (
+                    Value::Offset {
+                        table,
+                        width,
+                        shift: 0,
+                    },
+                    1 | 2,
+                    0,
+                    _,
+                ) if me == 31 - sh => Value::Offset {
+                    table,
+                    width,
+                    shift: sh as u8,
+                },
+                _ => Value::Unknown,
+            };
             word & 1 == 0
         }
         // lwz rT, D(rA)
@@ -178,6 +212,27 @@ fn step(registers: &mut [Value; 32], word: u32, wrap: impl Fn(u64) -> u64) -> bo
                     };
                     true
                 }
+                // lbzx, lhzx rT, rA, rB: a row of an Xbox 360 offset table.
+                87 | 279 => {
+                    let (index, width) = if xo == 87 {
+                        (Value::Selector, 1)
+                    } else {
+                        (Value::Doubled, 2)
+                    };
+                    registers[t] = match (registers[a], registers[b]) {
+                        (Value::Constant(table), other) | (other, Value::Constant(table))
+                            if a != 0 && other == index =>
+                        {
+                            Value::Offset {
+                                table,
+                                width,
+                                shift: 0,
+                            }
+                        }
+                        _ => Value::Unknown,
+                    };
+                    true
+                }
                 // add rT, rA, rB
                 266 if word & 0x401 == 0 => {
                     registers[t] = match (registers[a], registers[b]) {
@@ -187,6 +242,27 @@ fn step(registers: &mut [Value; 32], word: u32, wrap: impl Fn(u64) -> u64) -> bo
                         | (Value::Constant(base), Value::Row(table)) => {
                             Value::Relative { table, base }
                         }
+                        (
+                            Value::Offset {
+                                table,
+                                width,
+                                shift,
+                            },
+                            Value::Constant(base),
+                        )
+                        | (
+                            Value::Constant(base),
+                            Value::Offset {
+                                table,
+                                width,
+                                shift,
+                            },
+                        ) => Value::Based {
+                            table,
+                            width,
+                            shift,
+                            base,
+                        },
                         _ => Value::Unknown,
                     };
                     true
@@ -347,13 +423,30 @@ fn infer_guarded(
     if jump_record.address != expected || !is_bctr(word(jump_record, variant)?) {
         return None;
     }
-    let (table, base, encoding) = match ctr {
-        Value::Row(table) => (table, None, "ppc32_absolute_u32"),
+    let (table, base, encoding, width, shift) = match ctr {
+        Value::Row(table) if variant == Variant::Xenon => (table, None, "xenon_absolute_u32", 4, 0),
+        Value::Row(table) => (table, None, "ppc32_absolute_u32", 4_u8, 0_u8),
         Value::Relative { table, base } if base == table => {
-            (table, Some(base), "ppc32_table_relative_i32")
+            (table, Some(base), "ppc32_table_relative_i32", 4, 0)
+        }
+        Value::Based {
+            table,
+            width,
+            shift,
+            base,
+        } if variant == Variant::Xenon => {
+            let encoding = match (width, shift) {
+                (1, 0) => "xenon_base_relative_u8",
+                (1, 2) => "xenon_base_relative_u8_words",
+                (2, 0) => "xenon_base_relative_u16",
+                (2, 2) => "xenon_base_relative_u16_words",
+                _ => return None,
+            };
+            (table, Some(base), encoding, width, shift)
         }
         _ => return None,
     };
+    let width = usize::from(width);
     let dispatch_end = jump_record
         .address
         .checked_add(u64::from(jump_record.size))?;
@@ -364,23 +457,26 @@ fn infer_guarded(
             && !(protected_start..protected_end).contains(&address)
             && image.is_executable_address(address)
     };
-    if !valid_destination(default_address) || !table.is_multiple_of(4) {
+    if !valid_destination(default_address) || !table.is_multiple_of(width as u64) {
         return None;
     }
     let (table_file_offset, bytes) = image
-        .read_static_jump_table(table, (count as usize).checked_mul(4)?)
+        .read_static_jump_table(table, (count as usize).checked_mul(width)?)
         .ok()?;
     let mut entries = Vec::with_capacity(count as usize);
-    for (index, row) in bytes.chunks_exact(4).enumerate() {
-        let raw = u32::from_be_bytes(row.try_into().ok()?);
+    for (index, row) in bytes.chunks_exact(width).enumerate() {
+        let raw = row
+            .iter()
+            .fold(0_u32, |raw, &byte| raw << 8 | u32::from(byte));
         let target_address = match base {
+            Some(base) if width != 4 => wrap(base.wrapping_add(u64::from(raw) << shift)),
             Some(base) => wrap(base.wrapping_add_signed(i64::from(raw as i32))),
             None => u64::from(raw),
         };
         if !valid_destination(target_address) {
             return None;
         }
-        let row_offset = (index * 4) as u64;
+        let row_offset = (index * width) as u64;
         entries.push(JumpTableEntry {
             index: index as u32,
             entry_address: table.checked_add(row_offset)?,

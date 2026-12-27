@@ -66,11 +66,21 @@ pub(super) struct Results {
     /// The functions found, by entry, with what those that return nothing
     /// leave.
     known: HashMap<u64, Option<Leftover>>,
+    /// The functions an instruction of which makes the integer result.
+    made: HashSet<u64>,
     /// The entries of functions that code names ([`entries`]).
     called: HashSet<u64>,
 }
 
 impl Results {
+    /// Whether the function at `entry` makes its integer result itself.
+    pub(super) fn makes(&self, index: &ConsoleIndex, entry: u64) -> bool {
+        self.made.contains(&entry)
+            || (!self.known.contains_key(&entry)
+                && index.word_at(entry).is_some()
+                && Walk::new(index, entry, &self.called).finish().0.made(0))
+    }
+
     /// What the function at `entry` leaves when it returns nothing.
     pub(super) fn leftover(&self, index: &ConsoleIndex, entry: u64) -> Option<Leftover> {
         if let Some(known) = self.known.get(&entry) {
@@ -177,8 +187,8 @@ impl<'a> Walk<'a> {
             (Isa::R5900, 0) if word & 63 == 12 => Some(true),
             (Isa::R5900, 0) if word & 63 == 13 => Some(false),
             (Isa::R5900, 16) if word == 0x4200_0018 => Some(false),
-            (Isa::Ppc32, 17) => Some(true),
-            (Isa::Ppc32, 19) if (word >> 1) & 0x3ff == 50 => Some(false),
+            (Isa::Ppc32 | Isa::Xenon, 17) => Some(true),
+            (Isa::Ppc32 | Isa::Xenon, 19) if (word >> 1) & 0x3ff == 50 => Some(false),
             _ => None,
         }
     }
@@ -199,7 +209,7 @@ impl<'a> Walk<'a> {
     /// A call or a tail jump at `address` of `target`.
     fn call(&mut self, address: u64, target: Option<u64>, state: &mut Writes) {
         self.body.callees.insert(address, target);
-        if self.index.isa == Isa::Ppc32 {
+        if self.index.isa != Isa::R5900 {
             // r3 and f1 are the first arguments as well. What is called
             // through a pointer is taken to read r3 (`this` of a virtual
             // call).
@@ -263,6 +273,10 @@ impl<'a> Walk<'a> {
             };
             match step.flow {
                 Flow::Next | Flow::Unknown => self.join(next, &state, &mut work),
+                // An Xbox 360 register save helper leaves the result registers.
+                Flow::Call(Some(target)) if self.index.saves_registers(target) => {
+                    self.join(next, &state, &mut work);
+                }
                 Flow::Call(target) => {
                     self.call(address, target, &mut state);
                     self.join(next, &state, &mut work);
@@ -284,7 +298,10 @@ impl<'a> Walk<'a> {
     }
 
     fn jump(&mut self, address: u64, target: u64, mut state: Writes, work: &mut VecDeque<u64>) {
-        if target != self.entry && self.called.contains(&target) {
+        if self.index.loads_registers(target) {
+            // The Xbox 360 helper that loads the preserved registers returns.
+            self.leave(&state);
+        } else if target != self.entry && self.called.contains(&target) {
             self.call(address, Some(target), &mut state);
             self.leave(&state);
         } else {
@@ -358,9 +375,13 @@ fn entries(index: &ConsoleIndex) -> BTreeSet<u64> {
         let found: Vec<u64> = index
             .jumps
             .iter()
+            // A jump to itself (an endless loop) crosses nothing.
+            .filter(|&&(target, site)| target != site)
             .filter(|&&(target, site)| {
                 let between = target.min(site) + 1..=target.max(site);
-                !entries.contains(&target) && entries.range(between).next().is_some()
+                !entries.contains(&target)
+                    && !index.loads_registers(target)
+                    && entries.range(between).next().is_some()
             })
             .map(|&(target, _)| target)
             .collect();
@@ -398,7 +419,16 @@ pub(super) fn results(index: &ConsoleIndex) -> Results {
         }
     }
     let known = decide(&bodies);
-    Results { known, called }
+    let made = bodies
+        .iter()
+        .filter(|(_, body)| !body.unknown && body.made(0))
+        .map(|(&entry, _)| entry)
+        .collect();
+    Results {
+        known,
+        made,
+        called,
+    }
 }
 
 fn decide(bodies: &BTreeMap<u64, Body>) -> HashMap<u64, Option<Leftover>> {

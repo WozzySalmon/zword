@@ -1872,6 +1872,8 @@ pub enum CallConvention {
     MipsN64Be,
     /// PlayStation 2 Emotion Engine (R5900) EABI64, little-endian.
     R5900Eabi64,
+    /// Xbox 360: 64-bit registers, 32-bit pointers, big-endian memory.
+    Xbox360,
     GoInternalAmd64,
     GoInternalArm64,
     GoStackI386,
@@ -1931,6 +1933,7 @@ impl CallConvention {
                 Some(Self::Aapcs64)
             }
             ("elf", crate::mips::R5900_ARCHITECTURE) => Some(Self::R5900Eabi64),
+            ("pe", crate::power::XENON_ARCHITECTURE) => Some(Self::Xbox360),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64),
             (crate::dol::FORMAT, crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
@@ -1984,6 +1987,7 @@ impl CallConvention {
             Self::MipsN64 => "mips_n64",
             Self::MipsN64Be => "mips_n64_be",
             Self::R5900Eabi64 => "r5900_eabi64",
+            Self::Xbox360 => "xbox360",
             Self::GoInternalAmd64 => "go_internal_amd64",
             Self::GoInternalArm64 => "go_internal_arm64",
             Self::GoStackI386 => "go_stack_i386",
@@ -2041,7 +2045,7 @@ impl CallConvention {
                 "ppc_r1", "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9",
                 "ppc_r10", "ppc_r12",
             ],
-            Self::Ppc64ElfV1 => &[
+            Self::Ppc64ElfV1 | Self::Xbox360 => &[
                 "ppc_r1", "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9",
                 "ppc_r10",
             ],
@@ -2218,7 +2222,8 @@ impl CallConvention {
             ),
             // 64-bit PowerPC ELF ABIs: r1, r2 (TOC), r13 (thread pointer),
             // r14-r31 and f14-f31 are nonvolatile.
-            Self::Ppc64ElfV2 | Self::Ppc64ElfV1 => {
+            // Xbox 360: r13 is the thread's block.
+            Self::Ppc64ElfV2 | Self::Ppc64ElfV1 | Self::Xbox360 => {
                 root.strip_prefix("ppc_r").is_some_and(|number| {
                     number
                         .parse::<u8>()
@@ -5234,6 +5239,10 @@ pub(crate) fn power_defined_domain_partial(instruction: &InstructionIr) -> bool 
             || root.starts_with("sparc_")
             || root.starts_with("sparc32_")
     };
+    // A conditional trap of the Xbox 360, on the path that goes on.
+    if instruction.effects.as_slice() == [Effect::Nop] {
+        return true;
+    }
     match instruction.effects.as_slice() {
         [Effect::Aarch64Divide { destination, .. }] => power_root(&destination.root),
         [
@@ -5938,6 +5947,7 @@ fn lift_function_with_layers(
                     | crate::power::PPC32_ARCHITECTURE
                     | crate::power::PPC64_ARCHITECTURE
                     | crate::power::PPC64LE_ARCHITECTURE
+                    | crate::power::XENON_ARCHITECTURE
                     | crate::sparc::SPARC32_ARCHITECTURE
                     | crate::sparc::SPARC64_ARCHITECTURE
                     | crate::avr::ARCHITECTURE
@@ -5955,6 +5965,11 @@ fn lift_function_with_layers(
                     | crate::mips64::MIPS64LE_ARCHITECTURE
             );
     let mut coverage = std::collections::BTreeMap::<&'static str, [usize; 3]>::new();
+    let xenon_saves = if graph.architecture == crate::power::XENON_ARCHITECTURE {
+        crate::analysis::xenon_saves(&graph.warnings)
+    } else {
+        Default::default()
+    };
     // R5900: partial lifts that model their success path exactly (see
     // `r5900_ir::r5900_defined_domain_partial`) do not make the function's
     // IR coverage partial.
@@ -5992,6 +6007,8 @@ fn lift_function_with_layers(
                 .and_then(|variant| {
                     if graph.format == "elf" {
                         Some(variant)
+                    } else if graph.format == "pe" && variant == crate::power::Variant::Xenon {
+                        Some(variant)
                     } else if graph.format == crate::dol::FORMAT
                         && variant == crate::power::Variant::Ppc32
                     {
@@ -6001,8 +6018,14 @@ fn lift_function_with_layers(
                     }
                 })
                 .map(|variant| {
-                    crate::power_ir::lift_block(block, variant, graph.entry, schema_version)
-                        .into_iter()
+                    crate::power_ir::lift_block_with_saves(
+                        block,
+                        variant,
+                        graph.entry,
+                        schema_version,
+                        &xenon_saves,
+                    )
+                    .into_iter()
                 });
             let mut sparc = crate::sparc::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")

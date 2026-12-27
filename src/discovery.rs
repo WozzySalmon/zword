@@ -1099,6 +1099,7 @@ fn discover_core(
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
         power_frames: policy.power_seeds,
+        switch_code: BTreeSet::new(),
     };
     if state.unwind_row_interiors {
         state.plt_sections = image
@@ -1629,7 +1630,8 @@ fn discover_core(
     }
     if limits.max_scan_bytes > 0
         && policy.power_seeds
-        && image.info.format == crate::dol::FORMAT
+        && (image.info.format == crate::dol::FORMAT
+            || isa == InstructionSet::Power(crate::power::Variant::Xenon))
         && !overlaps
     {
         let pointed = state.scan_power_data_pointers();
@@ -2150,6 +2152,9 @@ struct Traversal<'a> {
     /// Scan 32-bit PowerPC gaps for prologues
     /// ([`DiscoveryPolicy::power_seeds`]).
     power_frames: bool,
+    /// Xbox 360: the code of functions that no table declares and that hold
+    /// a switch, whose cases are no functions of their own.
+    switch_code: BTreeSet<u64>,
 }
 
 impl Traversal<'_> {
@@ -4003,6 +4008,7 @@ impl Traversal<'_> {
                         || target == pc
                         || !self.is_code_address(target)
                         || self.candidates.contains_key(&target)
+                        || self.inside_xenon_function(target)
                     {
                         continue;
                     }
@@ -4053,7 +4059,9 @@ impl Traversal<'_> {
         const BLR: u32 = 0x4e80_0020;
         const RFI: u32 = 0x4c00_0064;
         const NOP: u32 = 0x6000_0000;
+        const BCTR: u32 = 0x4e80_0420;
         const MAX_RUN_BYTES: u64 = 4096;
+        let xenon = self.isa == InstructionSet::Power(crate::power::Variant::Xenon);
         let read_word = |address: u64| -> Option<u32> {
             let bytes = self.image.read_code(address, 4).ok()?;
             Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
@@ -4063,20 +4071,46 @@ impl Traversal<'_> {
             let Some(before) = gap.start.checked_sub(4) else {
                 continue;
             };
-            if gap.start % 4 != 0 || !self.decoded.is_start(before) {
+            if xenon && read_word(before) == Some(BCTR) {
+                self.note_xenon_switch(before);
+            }
+            if self.switch_code.contains(&gap.start) {
+                continue;
+            }
+            if gap.start % 4 != 0
+                || !(xenon || self.decoded.is_start(before))
+                || self.inside_xenon_function(gap.start)
+            {
                 continue;
             }
             let ends = read_word(before).is_some_and(|word| {
-                word == BLR || word == RFI || (word >> 26 == 18 && word & 1 == 0)
+                word == BLR
+                    || word == RFI
+                    || (word >> 26 == 18 && word & 1 == 0)
+                    || (xenon && matches!(word, BCTR | 0))
             });
             if !ends {
                 continue;
             }
             let mut start = gap.start;
+            // Microsoft's compiler leaves a `blr` nothing reaches behind the
+            // jump that ends a function.
+            if xenon
+                && read_word(start) == Some(BLR)
+                && read_word(before).is_some_and(|word| word >> 26 == 18 || word == BCTR)
+            {
+                start += 4;
+            }
             while start < gap.end && matches!(read_word(start), Some(0 | NOP)) {
                 start += 4;
             }
-            if start >= gap.end || pointed.contains(&start) || self.candidates.contains_key(&start)
+            // On the Xbox 360 a pointed-to address outside every declared
+            // function is a method without a stack frame, not a case label.
+            if start >= gap.end
+                || (!xenon && pointed.contains(&start))
+                || self.candidates.contains_key(&start)
+                || self.inside_xenon_function(start)
+                || self.switch_code.contains(&start)
             {
                 continue;
             }
@@ -4127,14 +4161,66 @@ impl Traversal<'_> {
         queued
     }
 
+    /// Remember the code of the function around the `bctr` at `jump` when it
+    /// dispatches a switch (its address comes from an indexed load) and the
+    /// function table does not declare the function.
+    fn note_xenon_switch(&mut self, jump: u64) {
+        let indexed = (1..=10).any(|back| {
+            jump.checked_sub(4 * back)
+                .and_then(|address| self.image.read_code(address, 4).ok())
+                .and_then(|bytes| bytes.get(..4)?.try_into().ok().map(u32::from_be_bytes))
+                // lwzx, lbzx, lhzx
+                .is_some_and(|word| word >> 26 == 31 && matches!(word >> 1 & 0x3ff, 23 | 87 | 279))
+        });
+        if !indexed || self.inside_xenon_function(jump) || self.switch_code.contains(&jump) {
+            return;
+        }
+        let Some((&owner, _)) = self.candidates.range(..=jump).next_back() else {
+            return;
+        };
+        let limits = crate::analysis::Limits {
+            max_instructions: 8192,
+            max_blocks: 2048,
+        };
+        self.switch_code.insert(jump);
+        if let Ok(graph) = crate::analysis::analyze_function(self.image, owner, limits) {
+            self.switch_code.extend(
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .map(|instruction| instruction.address)
+                    .filter(|&address| address != owner),
+            );
+        }
+    }
+
+    /// Whether `address` lies inside a function the Xbox 360 function table
+    /// declares, past its start: a case of a switch or code behind an early
+    /// return, never a function's start.
+    fn inside_xenon_function(&self, address: u64) -> bool {
+        self.isa == InstructionSet::Power(crate::power::Variant::Xenon)
+            && self
+                .image
+                .function_extents()
+                .range(..address)
+                .next_back()
+                .is_some_and(|(_, end)| end.is_some_and(|end| address < end))
+    }
+
     /// Whether a DOL code address opens a function the way
     /// [`Self::scan_power_data_pointers`] requires: a stack frame
     /// (`stwu r1,-N(r1)` or `mflr r0`), zero padding before it, or a `blr`
     /// before it that does not end a switch dispatch.
     fn looks_like_power_function_start(&self, target: u64) -> bool {
         const MFLR_R0: u32 = 0x7c08_02a6;
+        // Xbox 360 code keeps the link register in r12.
+        const MFLR_R12: u32 = 0x7d88_02a6;
         const BLR: u32 = 0x4e80_0020;
         const BCTR: u32 = 0x4e80_0420;
+        if self.inside_xenon_function(target) {
+            return false;
+        }
         let Some(before) = target.checked_sub(4) else {
             return false;
         };
@@ -4170,7 +4256,7 @@ impl Traversal<'_> {
                     !saw_bctr
                 })
         };
-        frame || first == MFLR_R0 || previous == 0 || after_blr_not_switch
+        frame || first == MFLR_R0 || first == MFLR_R12 || previous == 0 || after_blr_not_switch
     }
 
     /// Seed functions from the code addresses that code builds in a register

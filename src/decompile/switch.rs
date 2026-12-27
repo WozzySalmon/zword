@@ -554,6 +554,29 @@ fn recover_one(
         .map(|entry| (u64::from(entry.index), entry.target_address))
         .collect();
     let table = table_bytes(evidence)?;
+    // An Xbox 360 guard compares the low word of a 64-bit register, and the
+    // dispatch indexes the table by the register: an address has 32 bits,
+    // so the upper word does not matter.
+    // `switch (x - 1)`: the subtraction may be folded into the table's
+    // address, which `x` then indexes.
+    let (register, bias) = match function.value(sel).op {
+        Op::Extract { v, lo: 0 } if evidence.encoding.starts_with("xenon_") => {
+            let constant = |id| match function.value(id).op {
+                Op::Const(constant) => Some(constant.get() as u64),
+                _ => None,
+            };
+            match function.value(v).op {
+                Op::Bin(BinaryOp::Add, x, by) if constant(by).is_some() => {
+                    (x, constant(by).unwrap_or(0))
+                }
+                Op::Bin(BinaryOp::Subtract, x, by) if constant(by).is_some() => {
+                    (x, constant(by).unwrap_or(0).wrapping_neg())
+                }
+                _ => (v, 0),
+            }
+        }
+        _ => (sel, 0),
+    };
     let reload = match function.value(sel).op {
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
@@ -571,11 +594,15 @@ fn recover_one(
         let expected = *destination.get(&row)?;
         let mut evaluate = Evaluate {
             function,
-            sel,
+            sel: register,
             reload,
             reloaded,
             forward: reloads,
-            value: u128::from(value),
+            value: if bias == 0 {
+                u128::from(value)
+            } else {
+                u128::from(value.wrapping_sub(bias))
+            },
             table: &table,
             read: std::mem::take(&mut read),
             nodes: 0,

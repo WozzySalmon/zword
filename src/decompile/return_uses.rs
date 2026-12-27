@@ -156,6 +156,11 @@ pub enum Leftover {
     /// On every path what a callee returned: `return g();` and `g();` are
     /// the same code.
     CalleeResult,
+    /// PowerPC: nothing is left over. An instruction of the function puts a
+    /// value into the result register for the return. It is said because
+    /// that value may be the function's first argument, which arrives in
+    /// the same register.
+    Returned,
 }
 
 impl Leftover {
@@ -165,6 +170,7 @@ impl Leftover {
             Self::Unset => {
                 "the function sets no value for its return alone, and no direct call in the image is seen to read one"
             }
+            Self::Returned => "",
             Self::CalleeResult => {
                 "it could only be what a callee returned, and no direct call in the image is seen to read it"
             }
@@ -3528,11 +3534,22 @@ pub(crate) fn forget_unread_result(
             _ => {}
         }
     }
-    if !shows
-        || callees
-            .prototype(&Callee::Address(function.entry))
-            .is_some()
+    if callees
+        .prototype(&Callee::Address(function.entry))
+        .is_some()
     {
+        return None;
+    }
+    // PowerPC: the result register is the first argument's as well.
+    if super::emit::power_float_rules(function)
+        && callees
+            .unread_result(function.entry)
+            .is_some_and(|answer| answer.leftover == Some(Leftover::Returned))
+    {
+        function.returns_first_argument = true;
+        return None;
+    }
+    if !shows {
         return None;
     }
     // Under the source-structure layer a caller that returns the result to

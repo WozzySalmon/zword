@@ -4536,7 +4536,9 @@ fn without_console(base: &'static SemanticProfile) -> &'static SemanticProfile {
 /// Whether a graph is PowerPC code (ELF or DOL).
 pub(crate) fn graph_is_power(graph: &crate::analysis::FunctionGraph) -> bool {
     crate::power::Variant::for_architecture(&graph.architecture).is_some()
-        && (graph.format == "elf" || graph.format == crate::dol::FORMAT)
+        && (graph.format == "elf"
+            || graph.format == crate::dol::FORMAT
+            || (graph.format == "pe" && graph.architecture == crate::power::XENON_ARCHITECTURE))
 }
 
 fn with_console_for_graph(

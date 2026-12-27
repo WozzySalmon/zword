@@ -16,6 +16,11 @@ pub(crate) use decode::{Flow, Insn, Op};
 pub(crate) const PPC32_ARCHITECTURE: &str = "ppc";
 pub(crate) const PPC64_ARCHITECTURE: &str = "ppc64";
 pub(crate) const PPC64LE_ARCHITECTURE: &str = "ppc64le";
+/// The Xbox 360 processor (Xenon), in PE images of machine 0x1f2: 64-bit
+/// registers, 32-bit addresses, big-endian, with VMX128.
+pub(crate) const XENON_ARCHITECTURE: &str = "ppc64_xenon";
+/// `IMAGE_FILE_MACHINE_POWERPCBE`.
+pub(crate) const PE_MACHINE_XENON: u16 = 0x1f2;
 /// ELF `e_machine` values.
 pub(crate) const EM_PPC: u16 = 20;
 pub(crate) const EM_PPC64: u16 = 21;
@@ -31,6 +36,8 @@ pub(crate) enum Variant {
     Ppc64,
     /// 64-bit little-endian, ELFv2.
     Ppc64Le,
+    /// Xbox 360: 64-bit big-endian registers, 32-bit addresses, VMX128.
+    Xenon,
 }
 
 impl Variant {
@@ -39,6 +46,7 @@ impl Variant {
             PPC32_ARCHITECTURE => Some(Self::Ppc32),
             PPC64_ARCHITECTURE => Some(Self::Ppc64),
             PPC64LE_ARCHITECTURE => Some(Self::Ppc64Le),
+            XENON_ARCHITECTURE => Some(Self::Xenon),
             _ => None,
         }
     }
@@ -73,6 +81,7 @@ impl Variant {
             Self::Ppc32 | Self::Ppc32Gekko => PPC32_ARCHITECTURE,
             Self::Ppc64 => PPC64_ARCHITECTURE,
             Self::Ppc64Le => PPC64LE_ARCHITECTURE,
+            Self::Xenon => XENON_ARCHITECTURE,
         }
     }
 
@@ -91,14 +100,14 @@ impl Variant {
     /// One past the highest address.
     pub(crate) const fn address_space_end(self) -> u64 {
         match self {
-            Self::Ppc32 | Self::Ppc32Gekko => 1 << 32,
+            Self::Ppc32 | Self::Ppc32Gekko | Self::Xenon => 1 << 32,
             _ => u64::MAX,
         }
     }
 
     pub(crate) fn wrap(self, address: u64) -> u64 {
         match self {
-            Self::Ppc32 | Self::Ppc32Gekko => address & 0xffff_ffff,
+            Self::Ppc32 | Self::Ppc32Gekko | Self::Xenon => address & 0xffff_ffff,
             _ => address,
         }
     }
@@ -128,7 +137,12 @@ pub(crate) fn decode(variant: Variant, address: u64, bytes: &[u8]) -> (Option<In
         .get(4..8)
         .filter(|_| address % 64 != 60)
         .map(|next| variant.word(next.try_into().expect("four bytes")));
-    match decode::decode_with_gekko(word, next, address, variant.wide(), variant.is_gekko()) {
+    let decoded = if variant == Variant::Xenon {
+        decode::decode_xenon(word, address)
+    } else {
+        decode::decode_with_gekko(word, next, address, variant.wide(), variant.is_gekko())
+    };
+    match decoded {
         Some(instruction) => {
             let len = usize::from(instruction.len);
             (Some(instruction), len)

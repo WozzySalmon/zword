@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use crate::image::Image;
 
-use super::UnreadResult;
+use super::{Leftover, UnreadResult};
 
 #[path = "return_uses_results.rs"]
 mod results;
@@ -39,6 +39,8 @@ const LIVE_ALL: u8 = RESULT | RESULT_HIGH | FLOAT;
 enum Isa {
     R5900,
     Ppc32,
+    /// Xbox 360: PowerPC with 64-bit registers.
+    Xenon,
 }
 
 /// How control leaves one instruction.
@@ -113,6 +115,7 @@ impl ConsoleIndex {
         let isa = match image.info.architecture.as_str() {
             crate::mips::R5900_ARCHITECTURE => Isa::R5900,
             crate::power::PPC32_ARCHITECTURE => Isa::Ppc32,
+            crate::power::XENON_ARCHITECTURE => Isa::Xenon,
             _ => return None,
         };
         let ranges: Vec<Range<u64>> = match image.r5900_code_ranges() {
@@ -162,7 +165,7 @@ impl ConsoleIndex {
             let raw: [u8; 4] = chunk.try_into().expect("four bytes");
             match isa {
                 Isa::R5900 => u32::from_le_bytes(raw),
-                Isa::Ppc32 => u32::from_be_bytes(raw),
+                Isa::Ppc32 | Isa::Xenon => u32::from_be_bytes(raw),
             }
         };
 
@@ -256,7 +259,11 @@ impl ConsoleIndex {
     /// the calls the image holds. No answer is given for one that returns
     /// a value or that the walk does not know.
     pub(super) fn unread_result(&self, entry: u64) -> Option<UnreadResult> {
-        let leftover = self.results.leftover(self, entry)?;
+        let leftover = match self.results.leftover(self, entry) {
+            Some(leftover) => leftover,
+            None if self.isa != Isa::R5900 && self.results.makes(self, entry) => Leftover::Returned,
+            None => return None,
+        };
         let mut calls: Vec<u64> = targeted(&self.calls, entry)
             .iter()
             .map(|&(_, site)| site)
@@ -282,8 +289,36 @@ impl ConsoleIndex {
         let raw: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
         Some(match self.isa {
             Isa::R5900 => u32::from_le_bytes(raw),
-            Isa::Ppc32 => u32::from_be_bytes(raw),
+            Isa::Ppc32 | Isa::Xenon => u32::from_be_bytes(raw),
         })
+    }
+
+    /// Whether an Xbox 360 helper that stores a run of preserved registers
+    /// for its caller starts at `address` (`std rN,-D(r1)`, `stfd` or `lfd
+    /// fN,-D(r12)`).
+    fn saves_registers(&self, address: u64) -> bool {
+        self.isa == Isa::Xenon
+            && self.word_at(address).is_some_and(|word| {
+                word >> 21 & 31 >= 14
+                    && (word & 0xfc1f_8003 == 0xf801_8000
+                        || word & 0xfc1f_8000 == 0xd80c_8000
+                        || word & 0xfc1f_8000 == 0xc80c_8000)
+                    // The next register, eight bytes further, or the end.
+                    && self.word_at(address + 4).is_some_and(|next| {
+                        next == word.wrapping_add(1 << 21 | 8)
+                            || next == 0x9181_fff8
+                            || next == 0x4e80_0020
+                    })
+            })
+    }
+
+    /// Whether the helper that loads them and returns (`__restgprlr_N`, `ld
+    /// rN,-D(r1)`) does.
+    fn loads_registers(&self, address: u64) -> bool {
+        self.isa == Isa::Xenon
+            && self
+                .word_at(address)
+                .is_some_and(|word| word & 0xfc1f_8003 == 0xe801_8000)
     }
 
     fn step_at(&self, address: u64) -> Option<Step> {
@@ -301,6 +336,7 @@ fn decode(isa: Isa, pc: u64, word: u32) -> Step {
     match isa {
         Isa::R5900 => decode_r5900(pc, word),
         Isa::Ppc32 => decode_ppc32(pc, word),
+        Isa::Xenon => decode_xenon(pc, word),
     }
 }
 
@@ -513,6 +549,54 @@ fn ppc_gprs_from(first: u32) -> u8 {
     (first..32).map(ppc_gpr).fold(0, |all, bit| all | bit)
 }
 
+/// Xbox 360 code: the 32-bit instructions, the 64-bit ones, and the vector
+/// ones, which touch no result register but as an address.
+fn decode_xenon(pc: u64, word: u32) -> Step {
+    let (d, a, b) = (word >> 21 & 31, word >> 16 & 31, word >> 11 & 31);
+    let gpr = ppc_gpr;
+    let xo10 = word >> 1 & 0x3ff;
+    let (opcode, low) = (word >> 26, word & 3);
+    match opcode {
+        4..=6 => {
+            // The vector memory instructions of opcode 4 end in 0b0011.
+            let memory = opcode == 4 && word & 15 & !12 == 3 && word & 0x30 == 0;
+            Step::next(if memory { ra_index(a, b) } else { 0 }, 0)
+        }
+        // rldicl and the rest of its family; rldcl and rldcr shift by rB.
+        30 => {
+            let by = if word >> 1 & 8 != 0 { gpr(b) } else { 0 };
+            let inserted = if word >> 2 & 7 == 3 { gpr(a) } else { 0 };
+            Step::next(gpr(d) | by | inserted, gpr(a))
+        }
+        // ld, ldu, lwa; std, stdu.
+        58 => Step::next(gpr(a), gpr(d) | if low == 1 { gpr(a) } else { 0 }),
+        62 => Step::next(gpr(d) | gpr(a), if low == 1 { gpr(a) } else { 0 }),
+        2 => Step::next(gpr(a), 0),
+        31 => match xo10 {
+            21 | 84 | 341 => Step::next(ra_index(a, b), gpr(d)),
+            53 | 373 => Step::next(gpr(a) | gpr(b), gpr(d) | gpr(a)),
+            149 | 214 => Step::next(gpr(d) | ra_index(a, b), 0),
+            181 => Step::next(gpr(d) | gpr(a) | gpr(b), gpr(a)),
+            27 | 539 | 794 => Step::next(gpr(d) | gpr(b), gpr(a)),
+            58 | 826 | 827 | 986 => Step::next(gpr(d), gpr(a)),
+            68 => Step::next(gpr(a) | gpr(b), 0),
+            178 => Step::next(gpr(d), 0),
+            // Vector loads, stores and shift controls.
+            6 | 7 | 38 | 39 | 71 | 103 | 135 | 167 | 199 | 231 | 359 | 487 | 519 | 551 | 647
+            | 679 | 775 | 807 | 903 | 935 => Step::next(ra_index(a, b), 0),
+            _ => match word >> 1 & 0x1ff {
+                9 | 73 | 233 | 457 | 489 => Step::next(gpr(a) | gpr(b), gpr(d)),
+                _ => decode_ppc32(pc, word),
+            },
+        },
+        59 if word >> 1 & 31 == 22 => Step::next(ppc_fpr(b), ppc_fpr(d)),
+        63 if matches!(xo10, 814 | 815 | 846) || word >> 1 & 31 == 22 => {
+            Step::next(ppc_fpr(b), ppc_fpr(d))
+        }
+        _ => decode_ppc32(pc, word),
+    }
+}
+
 fn decode_ppc32(pc: u64, word: u32) -> Step {
     let opcode = word >> 26;
     let (a, b, c, d) = (
@@ -692,7 +776,6 @@ fn ra_index(b: u32, c: u32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Leftover;
     use super::*;
 
     /// An R5900 ELF with one LOAD at 0x100100 holding `words`.
@@ -766,6 +849,8 @@ mod tests {
             // Tail calls of the first two.
             (0x0010_0170, 0x0804_0050), // j 0x100140
             (0x0010_0180, 0x0804_0054), // j 0x100150
+            // An endless loop: `b .`.
+            (0x0010_0190, 0x1000_ffff),
         ]);
         let index = ConsoleIndex::build(&image).expect("an R5900 index");
         let left = |entry: u64| {

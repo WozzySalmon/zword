@@ -1562,6 +1562,7 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
         convention,
         Some(
             CallConvention::Ppc64ElfV1
+                | CallConvention::Xbox360
                 | CallConvention::Ppc32Sysv
                 | CallConvention::Sparc32
                 | CallConvention::Sparc64
@@ -1729,6 +1730,15 @@ fn hide_saves(
                 },
                 None => (v, None),
             };
+            // The Xbox 360 stores the 32-bit stack pointer and return address
+            // from 64-bit registers.
+            let xbox = convention == CallConvention::Xbox360;
+            let (v, low_word) = match function.value(v).op {
+                Op::Extract { v: inner, lo: 0 } if xbox && function.value(v).bits == 32 => {
+                    (inner, Some(v))
+                }
+                _ => (v, None),
+            };
             // A Gekko/Broadway `psq_st` save (IR schema 1061 on) stores each
             // paired-single slot narrowed to a single: the narrowing is
             // part of the save.
@@ -1792,7 +1802,10 @@ fn hide_saves(
             };
             let power = matches!(
                 convention,
-                CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
+                CallConvention::Ppc64ElfV2
+                    | CallConvention::Ppc64ElfV1
+                    | CallConvention::Xbox360
+                    | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
             let stored_bits = function.value(stored).bits;
@@ -1804,7 +1817,11 @@ fn hide_saves(
             if narrow.is_some() && !power_fpr {
                 continue;
             }
-            let width: u16 = if narrow.is_some() {
+            // Preserved registers are saved whole.
+            if low_word.is_some() && !matches!(root.as_str(), "ppc_r1" | "ppc_lr") {
+                continue;
+            }
+            let width: u16 = if narrow.is_some() || low_word.is_some() {
                 32
             } else if power_fpr {
                 64
@@ -1919,7 +1936,7 @@ fn hide_saves(
                 }
                 continue;
             }
-            let compared_bits = if narrow.is_some() || r5900 {
+            let compared_bits = if narrow.is_some() || low_word.is_some() || r5900 {
                 stored_bits
             } else {
                 bits
@@ -1941,7 +1958,7 @@ fn hide_saves(
             kind[id as usize] = Kind::HiddenSave;
             // The swap a big-endian save stores is printed nowhere else
             // when the save is its only reader.
-            for part in [swap, narrow].into_iter().flatten() {
+            for part in [swap, low_word, narrow].into_iter().flatten() {
                 let mut readers = 0_usize;
                 for value in &function.values {
                     value.op.for_each_operand(|operand| {

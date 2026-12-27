@@ -149,6 +149,7 @@ pub(super) fn discover_x64(
         interior_rows: BTreeMap::new(),
         plt_sections: Vec::new(),
         power_frames: false,
+        switch_code: BTreeSet::new(),
     };
     if remaining > 0 && !x64_ranges.is_empty() {
         seed(&mut state, image, hybrid, limits.max_candidates);

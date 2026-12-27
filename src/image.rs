@@ -5533,6 +5533,23 @@ impl Image {
                 }
                 Ok(starts)
             }
+            object::File::Pe32(file)
+                if self.info.architecture == crate::power::XENON_ARCHITECTURE =>
+            {
+                let Some(directory) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+                else {
+                    return Ok(None);
+                };
+                let (rva, size) = directory.address_range();
+                let address = file.relative_address_base() + u64::from(rva);
+                let offset =
+                    mapped_file_offset(&self.info.segments, address, u64::from(size), false)
+                        .context("Xbox 360 function table is outside file-backed memory")?;
+                let rows = bounded
+                    .read_bytes_at(offset, u64::from(size))
+                    .map_err(|_| anyhow!("reading the Xbox 360 function table"))?;
+                Ok(xenon_function_starts(rows, limit))
+            }
             _ => Ok(None),
         }
     }
@@ -6447,9 +6464,12 @@ impl Image {
         len: usize,
         use_fixups: bool,
     ) -> Result<(u64, Vec<u8>)> {
-        if self.info.format == crate::dol::FORMAT {
+        if self.info.format == crate::dol::FORMAT
+            || self.info.architecture == crate::power::XENON_ARCHITECTURE
+        {
             // A DOL is loaded as stored: no relocation or fixup changes a
-            // file-backed byte.
+            // file-backed byte. An Xbox 360 executable is loaded at its
+            // linked address, and only its import tables are written.
             if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
                 bail!("invalid static DOL table size");
             }
@@ -10096,6 +10116,38 @@ fn collect_macho_starts(
     Ok(result)
 }
 
+/// The rows of an Xbox 360 function table (`.pdata`): two big-endian words,
+/// the start address and, from the low bit, the prologue length (8 bits),
+/// the function length (22 bits, both in instructions) and two flags. The
+/// table has no row for a function without a stack frame.
+fn xenon_function_starts(rows: &[u8], limit: usize) -> Option<RuntimeStarts> {
+    let word = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("four bytes"));
+    let mut entries: Vec<RuntimeStart> = rows
+        .chunks_exact(8)
+        .map(|row| (word(&row[..4]), word(&row[4..])))
+        .filter(|&(start, packed)| start != 0 && start % 4 == 0 && packed >> 8 & 0x3f_ffff != 0)
+        .map(|(start, packed)| RuntimeStart {
+            address: u64::from(start),
+            size: Some(u64::from(packed >> 8 & 0x3f_ffff) * 4),
+            fragment: false,
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_unstable_by_key(|row| row.address);
+    entries.dedup_by_key(|row| row.address);
+    let truncated = entries.len() > limit;
+    entries.truncate(limit);
+    Some(RuntimeStarts {
+        source: RuntimeStartSource::PeExceptionDirectory,
+        entries,
+        truncated,
+        skipped_empty: 0,
+        skipped_shared_start: 0,
+    })
+}
+
 fn pe_function_starts<'data>(
     data: impl ReadRef<'data>,
     segments: &[Segment],
@@ -11059,6 +11111,8 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         format: format!("{:?}", object.format()).to_lowercase(),
         architecture: if object.sub_architecture() == Some(SubArchitecture::Arm64EC) {
             "arm64ec".to_owned()
+        } else if is_xenon_pe(object) {
+            crate::power::XENON_ARCHITECTURE.to_owned()
         } else {
             format!("{:?}", object.architecture()).to_lowercase()
         },
@@ -11081,6 +11135,14 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         }
     }
     Ok((info, high_vm_segments))
+}
+
+/// Whether a PE is an Xbox 360 executable (PE32, machine 0x1f2). Its headers
+/// are little-endian as every PE's; its code and data are big-endian.
+fn is_xenon_pe<'data, R: ReadRef<'data>>(object: &object::File<'data, R>) -> bool {
+    matches!(object, object::File::Pe32(file)
+        if file.nt_headers().file_header.machine.get(object::LittleEndian)
+            == pe::Machine(crate::power::PE_MACHINE_XENON))
 }
 
 /// The entry of a PE image: `None` for a DLL (IMAGE_FILE_DLL) whose
