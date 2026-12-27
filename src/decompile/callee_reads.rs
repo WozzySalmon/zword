@@ -121,6 +121,12 @@ pub struct BodyReads {
 /// read seen, a lower bound) does not say.
 pub const NO_ARGUMENTS: u32 = 1 << 31;
 
+/// Console conventions: in the masks of [`BodyReads`], the bit of the first
+/// floating-point argument register (`f1`, `$f12`). The integer registers
+/// take the bits below.
+const CONSOLE_FLOATS: u32 = 16;
+const INTEGER_READS: u32 = (1 << CONSOLE_FLOATS) - 1;
+
 impl BodyReads {
     /// Keep the pre-bit-75 masks intact in the shared cache. A caller
     /// excludes the interior slots only when its own profile asks.
@@ -206,6 +212,22 @@ pub fn body_reads(
             None => unnamed |= 1 << index,
         }
     }
+    let console = matches!(
+        convention,
+        CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+    );
+    if console {
+        let floats = ssa_build::console_float_arguments(convention, function.source_schema_version);
+        for (index, root) in floats.iter().enumerate() {
+            let bit = 1 << (CONSOLE_FLOATS + index as u32);
+            match var_of(root) {
+                Some(var) => {
+                    bit_of.insert(var, bit);
+                }
+                None => unnamed |= bit,
+            }
+        }
+    }
     let mut result = BodyReads::default();
     let count = function.values.len();
     // The 64-bit halves of each value something reads (`HALVES`, below):
@@ -256,18 +278,23 @@ pub fn body_reads(
         }
     };
     let mut moved: Vec<(u64, u32, u32)> = Vec::new();
-    let console = matches!(
-        convention,
-        CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
-    );
+    // What a variadic PowerPC prologue stores is no evidence of a parameter.
+    let power_area = if convention == CallConvention::Ppc32Sysv {
+        power_variadic_area(function, var_of("ppc32_r1"), &entry_bit)
+    } else {
+        Default::default()
+    };
     let mut operands: Vec<ValueId> = Vec::new();
     // Values the body only stores, decided below.
     let mut stored: Vec<ValueId> = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
-        for &id in &block.body {
+        for (at, &id) in block.body.iter().enumerate() {
             let Some(value) = function.values.get(id as usize) else {
                 continue;
             };
+            if power_area.contains(&id) {
+                continue;
+            }
             operands.clear();
             match &value.op {
                 Op::Call(site) => {
@@ -277,6 +304,14 @@ pub fn body_reads(
                     if let (Target::Direct { address }, Some(same)) = (site.target, site.convention)
                         && same == convention
                     {
+                        // The builder lists no floating-point argument
+                        // register the body never names.
+                        if unnamed >> CONSOLE_FLOATS != 0
+                            && console
+                            && !super::calls::unnamed_changes_before(function, index, Some(at))
+                        {
+                            forward(address, unnamed & !INTEGER_READS, &mut forwarded);
+                        }
                         for arg in &site.args {
                             let ArgLoc::Register(var) = arg.loc;
                             forward(
@@ -387,6 +422,9 @@ pub fn body_reads(
     if !variadic {
         for &value in &stored {
             let bits = function.value(value).bits;
+            if power_area.contains(&value) {
+                continue;
+            }
             if saved_area & entry_bit(extracted_source(function, 0, bits, value)) != 0 {
                 continue;
             }
@@ -607,6 +645,50 @@ fn r5900_variadic_area(
         bit >>= 1;
     }
     if area.count_ones() >= 4 { area } else { 0 }
+}
+
+/// The values a variadic 32-bit PowerPC function stores into its register
+/// save area: the argument registers as they arrived, `f1` to `f8` every one
+/// and the integer ones past the fixed parameters, through `r10`. (The
+/// big-endian lift stores the byte swap of a register: both values are
+/// listed.) Empty for any other function.
+fn power_variadic_area(
+    function: &Function,
+    sp: Option<usize>,
+    entry_bit: &dyn Fn(ValueId) -> u32,
+) -> std::collections::HashSet<ValueId> {
+    let mut area = std::collections::HashSet::new();
+    let Some(sp) = sp else {
+        return area;
+    };
+    let mut saves: Vec<(u32, ValueId)> = Vec::new();
+    for block in &function.blocks {
+        for &id in &block.body {
+            if let Op::Store { addr, v, .. } = &function.value(id).op
+                && frame_based(function, *addr, sp)
+            {
+                let source = super::emit::whole_byte_swap(function, *v).unwrap_or(*v);
+                let bit = entry_bit(source);
+                if bit != 0 {
+                    saves.push((bit, *v));
+                }
+            }
+        }
+    }
+    let saved = saves.iter().fold(0, |mask, &(bit, _)| mask | bit);
+    if saved >> CONSOLE_FLOATS != 0xff {
+        return area;
+    }
+    // The run of integer registers that ends at r10.
+    let integers = ((saved & 0xff) as u8).leading_ones();
+    let mask = 0xffu32 << CONSOLE_FLOATS | (0xffu32 << (8 - integers)) & 0xff;
+    area.extend(
+        saves
+            .iter()
+            .filter(|(bit, _)| bit & mask != 0)
+            .map(|&(_, value)| value),
+    );
+    area
 }
 
 /// Whether `address` is the stack pointer's entry value plus or minus
@@ -2221,7 +2303,21 @@ impl StoredReads {
     /// floats-and-saves layer), see `CalleeSource::float_argument_reads`.
     /// A PLT stub of one of the image's own exports is read as the image's
     /// definition of the symbol.
+    /// Under a console convention, the floating-point argument registers
+    /// (bit 0 for `f1` or `$f12`) the function and those it hands them on
+    /// to read, when it reads any.
     pub fn float_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u8> {
+        if matches!(
+            convention,
+            CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+        ) {
+            let mask = resolve_reads_with(
+                entry,
+                convention == CallConvention::R5900Eabi64,
+                |address| self.body(address, convention),
+            )?;
+            return Some((mask >> CONSOLE_FLOATS) as u8).filter(|&floats| floats != 0);
+        }
         if convention != CallConvention::SysvAmd64 {
             return None;
         }
@@ -2595,6 +2691,12 @@ impl StoredReads {
                 == Some(0))
             .then_some(0);
         }
+        if matches!(
+            convention,
+            CallConvention::Ppc32Sysv | CallConvention::R5900Eabi64
+        ) {
+            return Some(mask & INTEGER_READS);
+        }
         Some(mask)
     }
 
@@ -2852,9 +2954,13 @@ pub fn resolve_reads_with(
         });
         chain.pop();
         if adjacent {
-            let run = mask.trailing_ones();
-            let below = 1u32.checked_shl(run).map_or(u32::MAX, |bit| bit - 1);
-            mask = reads.direct | (mask & below);
+            let unbroken = |mask: u32| {
+                let run = mask.trailing_ones();
+                mask & 1u32.checked_shl(run).map_or(u32::MAX, |bit| bit - 1)
+            };
+            mask = reads.direct
+                | unbroken(mask & INTEGER_READS)
+                | unbroken(mask >> CONSOLE_FLOATS) << CONSOLE_FLOATS;
         }
         Some(mask)
     }

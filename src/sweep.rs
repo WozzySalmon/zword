@@ -245,7 +245,7 @@ const R5900_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-s
 /// (`DiscoveryPolicy::power_seeds`), graphs made under
 /// `AnalysisProfile::Current`, and the request of a one-function command as
 /// for v1003. It takes the place of the fork's v129, v131, v133, v135,
-/// v1001 (before `calls::power_argument_count`) and v1002 (before
+/// v1001 (before `calls::console_argument_count`) and v1002 (before
 /// `return_uses_results`).
 /// v104 plans keep their keys, ids, candidates and graphs.
 const POWER_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1004");

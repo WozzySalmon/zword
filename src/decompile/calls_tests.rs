@@ -2761,8 +2761,89 @@ struct ImageReads(crate::image::Image);
 impl CalleeSource for ImageReads {
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         use crate::decompile::callee_reads::{analyze, resolve_reads};
+        // The integer registers are the low 16 bits, `f1` is bit 16.
         resolve_reads(address, |entry| analyze(&self.0, entry, convention))
+            .map(|mask| mask & 0xffff)
     }
+
+    fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        use crate::decompile::callee_reads::{analyze, resolve_reads};
+        resolve_reads(address, |entry| analyze(&self.0, entry, convention))
+            .map(|mask| (mask >> 16) as u8)
+    }
+}
+
+#[test]
+fn a_powerpc_float_the_callee_reads_is_handed_on() {
+    let image = dol_image(
+        "power-float-handed-on",
+        &[
+            (
+                0x8000_3100,
+                &[
+                    0x7c08_02a6, // mflr r0
+                    0x9421_fff0, // stwu r1, -0x10(r1)
+                    0x9001_0014, // stw r0, 0x14(r1)
+                    0x3863_0008, // addi r3, r3, 8
+                    0x4800_0021, // bl 0x80003130
+                    0x8001_0014, // lwz r0, 0x14(r1)
+                    0x7c08_03a6, // mtlr r0
+                    0x3821_0010, // addi r1, r1, 0x10
+                    0x4e80_0020, // blr
+                ],
+            ),
+            // stfs f1, 0(r3); blr
+            (0x8000_3130, &[0xd023_0000, 0x4e80_0020]),
+            // `int f(const char *format, ...)`: the prologue saves `f1` to
+            // `f8` and `r4` to `r10` for `va_arg`; the body reads `r3`.
+            (
+                0x8000_3140,
+                &[
+                    0x9421_ff90, // stwu r1, -0x70(r1)
+                    0x4086_0024, // bne cr1, 0x80003168
+                    0xd821_0028, // stfd f1, 0x28(r1)
+                    0xd841_0030,
+                    0xd861_0038,
+                    0xd881_0040,
+                    0xd8a1_0048,
+                    0xd8c1_0050,
+                    0xd8e1_0058,
+                    0xd901_0060, // stfd f8, 0x60(r1)
+                    0x9081_000c, // stw r4, 0xc(r1)
+                    0x90a1_0010,
+                    0x90c1_0014,
+                    0x90e1_0018,
+                    0x9101_001c,
+                    0x9121_0020,
+                    0x9141_0024, // stw r10, 0x24(r1)
+                    0x8063_0000, // lwz r3, 0(r3)
+                    0x3821_0070, // addi r1, r1, 0x70
+                    0x4e80_0020, // blr
+                ],
+            ),
+        ],
+    );
+    let variadic =
+        crate::decompile::callee_reads::analyze(&image, 0x8000_3140, CallConvention::Ppc32Sysv)
+            .expect("reads");
+    assert_eq!(variadic.direct, 0b1);
+    let limits = crate::analysis::Limits {
+        max_instructions: 256,
+        max_blocks: 64,
+    };
+    let graph = crate::analysis::analyze_function(&image, 0x8000_3100, limits).unwrap();
+    let printed = crate::decompile::pipeline::run_with(
+        &graph,
+        &crate::decompile::pipeline::Context::current(),
+        &ImageReads(image),
+    )
+    .decompilation
+    .text();
+    assert!(
+        printed.contains("(uint32_t ppc32_r3, uint64_t ppc_f1) {")
+            && printed.contains("sub_80003130(ppc32_r3 + 8, /*double*/ ppc_f1)"),
+        "{printed}"
+    );
 }
 
 /// A GameCube executable whose one text section, at 0x80003100, holds `code`.

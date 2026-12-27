@@ -2868,6 +2868,106 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
     added
 }
 
+/// Give every direct console call an argument for each floating-point
+/// argument register up to the last one its callee reads that the function
+/// never names, where the register still holds its entry value: a wrapper
+/// that hands a `float` on has no instruction that mentions it. (The
+/// builder lists the integer registers at every call.) Returns how many
+/// arguments were added.
+pub fn complete_console_floats(function: &mut Function, callees: &dyn CalleeSource) -> u32 {
+    let schema = function.source_schema_version;
+    // The block, the position in it (none for a tail call) and the number
+    // of registers of each such call.
+    let mut calls: Vec<(usize, Option<usize>, CallConvention, usize)> = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        let body = block.body.iter().enumerate().filter_map(|(at, &id)| {
+            let Op::Call(site) = &function.value(id).op else {
+                return None;
+            };
+            Some((Some(at), site))
+        });
+        let tail = match &block.term {
+            Terminator::TailCall { site, .. } => Some((None, site)),
+            _ => None,
+        };
+        for (at, site) in body.chain(tail) {
+            let (Target::Direct { address }, Some(convention)) = (site.target, site.convention)
+            else {
+                continue;
+            };
+            let registers = super::ssa_build::console_float_arguments(convention, schema);
+            if registers
+                .iter()
+                .all(|root| register(function, root).is_some())
+                || unnamed_changes_before(function, index, at)
+            {
+                continue;
+            }
+            if let Some(mask) = callees.float_argument_reads(address, convention) {
+                calls.push((index, at, convention, (8 - mask.leading_zeros()) as usize));
+            }
+        }
+    }
+    let named = function.vars.len();
+    let mut added = 0;
+    for (index, at, convention, count) in calls {
+        for &root in super::ssa_build::console_float_arguments(convention, schema)
+            .iter()
+            .take(count)
+        {
+            if register(function, root).is_some_and(|var| usize::from(var) < named) {
+                continue;
+            }
+            let (var, value) = entry_value(
+                function,
+                Variable::Register { root: root.into() },
+                super::eval::root_bits(root),
+                Class::Int,
+            );
+            let site = match at {
+                Some(at) => {
+                    let id = function.blocks[index].body[at];
+                    match &mut function.values[id as usize].op {
+                        Op::Call(site) => site,
+                        _ => continue,
+                    }
+                }
+                None => match &mut function.blocks[index].term {
+                    Terminator::TailCall { site, .. } => site,
+                    _ => continue,
+                },
+            };
+            site.args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value,
+                written: false,
+                spare: false,
+            });
+            added += 1;
+        }
+    }
+    if added > 0 {
+        function.recount();
+    }
+    added
+}
+
+/// [`unnamed_may_change`] at the call at position `at` of block `index`,
+/// or at the end of the block.
+pub(crate) fn unnamed_changes_before(function: &Function, index: usize, at: Option<usize>) -> bool {
+    let Some(at) = at else {
+        return unnamed_may_change(function, index);
+    };
+    let block = &function.blocks[index];
+    block.body[..at]
+        .iter()
+        .any(|&id| matches!(function.value(id).op, Op::Call(_) | Op::OpaqueEffect { .. }))
+        || block
+            .preds
+            .iter()
+            .any(|&pred| unnamed_may_change(function, pred as usize))
+}
+
 /// Whether a register the function never names may hold something other
 /// than its entry value at the end of block `index`: a call or an
 /// unmodeled instruction lies on some path from the entry to it (the
@@ -3588,19 +3688,70 @@ fn read_arguments(
     Some(args)
 }
 
-/// How many of the `set` argument registers a 32-bit PowerPC call shows
-/// (`set`: up to the last one the function set). PowerPC compilers take
-/// scratch registers from the top of the argument registers down (`r10`,
-/// `r9`), so a register set above one that still holds its entry value may
-/// be a temporary of the caller (the vtable pointer of a virtual call), and
-/// the untouched registers below it would then be shown as arguments and
-/// as parameters of the caller. Above such a gap the last set register
-/// counts only when the callee reads it or a later one; where the callee's
-/// reads are not known (a call through a pointer), when it is not a
-/// [`leftover`]. A register the callee reads is never left out. A callee
-/// may leave a parameter unread, so a register it does not read is only
-/// likely a temporary.
-fn power_argument_count(
+/// [`leftover`] at a console call. A 128-bit R5900 register holds a value
+/// widened and written over the register's old one: the value is looked for
+/// inside, and a read of it anywhere but in that widening counts. The
+/// address of a local is never left over: the function reads the local
+/// through it as well.
+fn console_leftover(function: &Function, value: ValueId) -> bool {
+    let frame = [CallConvention::R5900Eabi64, CallConvention::Ppc32Sysv]
+        .into_iter()
+        .filter_map(stack_pointer)
+        .find_map(|root| register(function, root))
+        .and_then(|sp| entry_stack_offset(function, value, sp));
+    if frame.is_some() {
+        return false;
+    }
+    if leftover(function, value, false) {
+        return true;
+    }
+    let mut outer = value;
+    for _ in 0..4 {
+        let inner = match function.value(outer).op {
+            Op::Insert { lo: 0, v, .. } | Op::Ext { v, .. } | Op::Extract { lo: 0, v } => v,
+            _ => return false,
+        };
+        if matches!(
+            function.value(inner).op,
+            Op::Const(_) | Op::LiveIn(_) | Op::CallResult { .. }
+        ) {
+            return false;
+        }
+        let read = function.blocks.iter().any(|block| {
+            block.body.iter().any(|&id| {
+                let mut found = false;
+                if id != outer && !matches!(function.value(id).op, Op::Call(_) | Op::Phi { .. }) {
+                    function
+                        .value(id)
+                        .op
+                        .for_each_operand(|operand| found |= operand == inner);
+                }
+                found
+            }) || matches!(&block.term, Terminator::Branch { cond, .. } if *cond == inner)
+        });
+        if read {
+            return true;
+        }
+        outer = inner;
+    }
+    false
+}
+
+/// How many argument registers a console call shows, of which the function
+/// set some, up to register `set`. Compilers use argument registers for
+/// temporaries as well, 32-bit PowerPC from the top down (`r10`, `r9`), so
+/// the last register set may hold one (the vtable pointer of a virtual
+/// call), and untouched registers below it would then be shown as arguments
+/// and as parameters of the caller.
+///
+/// A register the callee reads is an argument, and so is every one below
+/// it, whether the caller set it or hands its own on. A set register past
+/// those is a temporary when it lies above one that still holds its entry
+/// value, or when another instruction reads its value
+/// ([`console_leftover`]); where the callee's reads are not known (a call
+/// through a pointer), when both hold. A callee may leave a parameter
+/// unread, so what is left out is only likely a temporary.
+fn console_argument_count(
     function: &Function,
     site: &CallSite,
     convention: CallConvention,
@@ -3608,14 +3759,13 @@ fn power_argument_count(
     set: usize,
     callees: &dyn CalleeSource,
 ) -> usize {
-    if convention != CallConvention::Ppc32Sysv || !super::emit::power_float_rules(function) {
+    let console = convention == CallConvention::R5900Eabi64
+        || (convention == CallConvention::Ppc32Sysv && super::emit::power_float_rules(function));
+    if !console || set == 0 {
         return set;
     }
     let holds = |index: usize, what: Held| state[index].is_some_and(|(_, held)| held == what);
     let gap = |last: usize| (0..last).any(|index| holds(index, Held::Entry));
-    if set == 0 || !gap(set - 1) {
-        return set;
-    }
     // One more than the last argument register the callee reads.
     let read = match site.target {
         Target::Direct { address } => callees.argument_reads(address, convention).map(|mask| {
@@ -3631,20 +3781,24 @@ fn power_argument_count(
     while count > 0 {
         let last = count - 1;
         if holds(last, Held::Set) {
-            let temporary = gap(last)
-                && match read {
-                    Some(read) => read <= last,
-                    None => {
-                        state[last].is_some_and(|(arg, _)| leftover(function, arg.value, false))
-                    }
-                };
+            let spare =
+                || state[last].is_some_and(|(arg, _)| console_leftover(function, arg.value));
+            let temporary = match read {
+                Some(read) => read <= last && (gap(last) || spare()),
+                None => gap(last) && spare(),
+            };
             if !temporary {
                 break;
             }
         }
         count = last;
     }
-    count.max(read.unwrap_or(0).min(set))
+    let read = read.unwrap_or(0);
+    if read <= state.len() && state[..read].iter().all(Option::is_some) {
+        count.max(read)
+    } else {
+        count.max(read.min(set))
+    }
 }
 
 /// Whether every integer argument register of `convention` holds, at the
@@ -3972,6 +4126,67 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// Append the floating-point arguments of a console call. PS2 R5900
+/// (`$f12-$f19`) and schema-1061 PowerPC (`f1-f8`) pass them in a register
+/// class of their own: the registers up to the last one the caller computed
+/// for this call (not a leftover temporary already read by another
+/// instruction) or the callee reads.
+fn console_floats(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+    args: &mut Vec<RecoveredArg>,
+) {
+    let registers =
+        super::ssa_build::console_float_arguments(convention, function.source_schema_version);
+    if registers.is_empty() {
+        return;
+    }
+    let lane = if convention == CallConvention::R5900Eabi64 {
+        FloatLane::Float
+    } else {
+        FloatLane::Double
+    };
+    let state: Vec<Option<(&Arg, bool)>> = registers
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            let held = held(function, arg);
+            (held != Held::Unknown).then(|| {
+                let set = held == Held::Set && !leftover(function, arg.value, false);
+                (arg, set)
+            })
+        })
+        .collect();
+    let set = state
+        .iter()
+        .rposition(|entry| entry.is_some_and(|(_, set)| set))
+        .map_or(0, |last| last + 1);
+    let read = match site.target {
+        Target::Direct { address } => callees
+            .float_argument_reads(address, convention)
+            .map_or(0, |mask| (8 - mask.leading_zeros()) as usize),
+        _ => 0,
+    };
+    for entry in state.iter().take(set.max(read)) {
+        let Some((arg, _)) = entry else {
+            break;
+        };
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value: arg.value,
+            confidence: Confidence::Medium,
+            float: Some(lane),
+        });
+    }
+}
+
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`. `valid_c`: the valid-C layer, under which a
@@ -4033,7 +4248,7 @@ fn arguments(
                 .iter()
                 .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
                 .map_or(0, |last| last + 1);
-            let set = power_argument_count(function, site, convention, &state, set, callees);
+            let set = console_argument_count(function, site, convention, &state, set, callees);
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.
@@ -4073,8 +4288,10 @@ fn arguments(
     // jump).
     if count == 0
         && source == Source::Heuristic
-        && let Some(args) = read_arguments(function, &state, site, convention, callees, calls_at)
+        && let Some(mut args) =
+            read_arguments(function, &state, site, convention, callees, calls_at)
     {
+        console_floats(function, site, convention, callees, &mut args);
         return (args, Source::Summary);
     }
     // A tail call to an unknown callee hands the function's own parameters
@@ -4112,6 +4329,10 @@ fn arguments(
         // An argument register left unknown ends the list: what follows it
         // cannot be placed.
         let Some((arg, _)) = arg else {
+            // Console floats have registers of their own.
+            if source == Source::Heuristic {
+                console_floats(function, site, convention, callees, &mut args);
+            }
             return (args, source);
         };
         let ArgLoc::Register(var) = arg.loc;
@@ -4125,50 +4346,8 @@ fn arguments(
             },
         });
     }
-    // PS2 R5900 (`$f12-$f19`) and schema-61+ PowerPC (`f1-f8`) pass floating-
-    // point arguments in a separate register class. Append any float argument
-    // registers up to the last one the caller computed specifically for this
-    // call (not a leftover temporary already read by another instruction).
-    let console_floats =
-        super::ssa_build::console_float_arguments(convention, function.source_schema_version);
-    if !console_floats.is_empty() && source == Source::Heuristic {
-        let lane = if convention == CallConvention::R5900Eabi64 {
-            FloatLane::Float
-        } else {
-            FloatLane::Double
-        };
-        let fp_state: Vec<Option<(&Arg, Held, bool)>> = console_floats
-            .iter()
-            .map(|root| {
-                let var = register(function, root)?;
-                let arg = site
-                    .args
-                    .iter()
-                    .find(|arg| arg.loc == ArgLoc::Register(var))?;
-                let h = held(function, arg);
-                if h == Held::Unknown {
-                    return None;
-                }
-                let set_for_call = h == Held::Set && !leftover(function, arg.value, false);
-                Some((arg, h, set_for_call))
-            })
-            .collect();
-        let fp_count = fp_state
-            .iter()
-            .rposition(|entry| entry.is_some_and(|(_, _, set_for_call)| set_for_call))
-            .map_or(0, |last| last + 1);
-        for entry in fp_state.iter().take(fp_count) {
-            let Some((arg, _, _)) = entry else {
-                break;
-            };
-            let ArgLoc::Register(var) = arg.loc;
-            args.push(RecoveredArg {
-                place: ArgPlace::Register(var),
-                value: arg.value,
-                confidence: Confidence::Medium,
-                float: Some(lane),
-            });
-        }
+    if source == Source::Heuristic {
+        console_floats(function, site, convention, callees, &mut args);
     }
     // A Go call whose further results the function reads (in `x4`, say)
     // may take every register below as an argument: the convention passes

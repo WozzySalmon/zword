@@ -1723,6 +1723,7 @@ fn call_shapes(
     super::structure_tail::fragment_exits(function, side);
     super::structure_tail::function_ends(function, side);
     calls::complete_tail_inputs(function);
+    calls::complete_console_floats(function, callees);
     calls::keep_go_runtime_registers(function, callees);
     super::narrow_args::narrow_arguments(function);
     super::call_results::name_extra_results_with_objc_arc(function, side, objc_arc_calls);

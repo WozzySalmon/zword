@@ -122,7 +122,7 @@ fn arc_contract_source_digest() -> &'static str {
 /// function row's jumps enter an unwind part
 /// (`CalleeSource::unwind_entry_with`). A console profile of this fork also
 /// names the version of its call argument and return value rules
-/// (`calls::power_argument_count`, `return_uses_results`), so a result
+/// (`calls::console_argument_count`, `return_uses_results`), so a result
 /// saved before them is not taken for one made with them.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_console_rules(profile);
@@ -137,7 +137,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     digests.entry(digest).or_insert_with(|| {
         let mut hasher = Sha256::new();
         hasher.update(digest.as_bytes());
-        hasher.update(b"\0console-arguments-and-results-v2");
+        hasher.update(b"\0console-arguments-and-results-v3");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
 }
