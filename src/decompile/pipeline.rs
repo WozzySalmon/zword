@@ -1554,6 +1554,11 @@ fn only_assumed_calls_are_inexact(ir: &FunctionIr, side: Option<&GraphSideInfo>)
             .flat_map(|block| &block.instructions)
             .all(|instruction| {
                 instruction.status == LiftStatus::Exact
+                    // PowerPC divisions and float conversions, exact but for
+                    // operands whose result nothing defines: the text prints
+                    // the condition, or the operation by its name.
+                    || (ir.schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+                        && crate::ir::power_defined_domain_partial(instruction))
                     // A call and what its callee hands back.
                     || crate::callee_effects::kept_call(&instruction.effects)
                         .is_some_and(calls::names_integer_result)

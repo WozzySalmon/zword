@@ -6267,7 +6267,8 @@ fn lift_function_with_layers(
         schema_version: document_schema,
         source_schema_version: graph.schema_version,
         entry: graph.entry,
-        status: if graph.status == AnalysisStatus::Complete
+        status: if (graph.status == AnalysisStatus::Complete
+            || (r5900_defined_domain && r5900_ir::r5900_gaps_are_calls(graph)))
             && partial_count == defined_domain_count
             && opaque_count == 0
         {

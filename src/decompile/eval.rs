@@ -730,6 +730,9 @@ pub struct Machine {
     /// Calls so far: a register without an explicit value is poison unless
     /// every one of these conventions preserves it.
     conventions: Vec<CallConvention>,
+    /// The IR schema of the instructions, which decides whether a PowerPC
+    /// call keeps `cr2` to `cr4`.
+    schema: u32,
     segments: BTreeMap<String, Scalar>,
     segments_clobbered: bool,
     flags: FlagsValue,
@@ -819,6 +822,7 @@ impl Machine {
             registers: BTreeMap::new(),
             registers_clobbered: false,
             conventions: Vec::new(),
+            schema: 0,
             segments: BTreeMap::new(),
             segments_clobbered: false,
             flags: initial_flags(seed),
@@ -861,6 +865,11 @@ impl Machine {
         }
     }
 
+    fn call_keeps(&self, convention: CallConvention, root: &str) -> bool {
+        convention.preserves_register(root)
+            || crate::power_ir::call_keeps_condition(convention, self.schema, root)
+    }
+
     pub fn register(&self, root: &str) -> Scalar {
         if let Some(value) = self.registers.get(root) {
             return *value;
@@ -869,7 +878,7 @@ impl Machine {
             || self
                 .conventions
                 .iter()
-                .any(|convention| !convention.preserves_register(root))
+                .any(|convention| !self.call_keeps(*convention, root))
         {
             None
         } else {
@@ -2333,6 +2342,7 @@ impl Machine {
         instruction: &InstructionIr,
         schema_version: u32,
     ) -> Result<Staged, Unmodeled> {
+        self.schema = schema_version;
         let mut staged = Staged::default();
         for (index, effect) in instruction.effects.iter().enumerate() {
             self.stage(instruction, index, effect, &mut staged, schema_version)?;
@@ -2462,8 +2472,11 @@ impl Machine {
                 self.clobber_memory();
             }
             Unknowns::Call(convention) => {
-                self.registers
-                    .retain(|root, _| convention.preserves_register(root));
+                let schema = self.schema;
+                self.registers.retain(|root, _| {
+                    convention.preserves_register(root)
+                        || crate::power_ir::call_keeps_condition(convention, schema, root)
+                });
                 if !self.conventions.contains(&convention) {
                     self.conventions.push(convention);
                 }

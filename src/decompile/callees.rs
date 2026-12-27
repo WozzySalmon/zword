@@ -137,7 +137,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     digests.entry(digest).or_insert_with(|| {
         let mut hasher = Sha256::new();
         hasher.update(digest.as_bytes());
-        hasher.update(b"\0console-arguments-and-results-v3");
+        hasher.update(b"\0console-arguments-and-results-v4");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
 }

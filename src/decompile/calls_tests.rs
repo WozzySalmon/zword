@@ -2846,6 +2846,60 @@ fn a_powerpc_float_the_callee_reads_is_handed_on() {
     );
 }
 
+#[test]
+fn a_powerpc_call_keeps_cr4_whose_save_is_not_shown() {
+    let image = dol_image(
+        "power-condition-kept",
+        &[
+            (
+                0x8000_3100,
+                &[
+                    0x9421_fff0, // stwu r1, -0x10(r1)
+                    0x7c08_02a6, // mflr r0
+                    0x7d80_0026, // mfcr r12
+                    0x9001_0014, // stw r0, 0x14(r1)
+                    0x9181_0008, // stw r12, 8(r1)
+                    0x2e03_0000, // cmpwi cr4, r3, 0
+                    0x4800_0029, // bl 0x80003140
+                    0x4092_0008, // bne cr4, +8
+                    0x3860_0007, // li r3, 7
+                    0x8001_0014, // lwz r0, 0x14(r1)
+                    0x8181_0008, // lwz r12, 8(r1)
+                    0x7c08_03a6, // mtlr r0
+                    0x7d80_8120, // mtcrf 8, r12
+                    0x3821_0010, // addi r1, r1, 0x10
+                    0x4e80_0020, // blr
+                ],
+            ),
+            (0x8000_3140, &[0x8063_0000, 0x4e80_0020]),
+        ],
+    );
+    let limits = crate::analysis::Limits {
+        max_instructions: 256,
+        max_blocks: 64,
+    };
+    let graph = crate::analysis::analyze_function(&image, 0x8000_3100, limits).unwrap();
+    let output = crate::decompile::pipeline::run_with(
+        &graph,
+        &crate::decompile::pipeline::Context::current(),
+        &ImageReads(image),
+    )
+    .decompilation;
+    let printed = output.text();
+    assert!(!printed.contains("unknown"), "{printed}");
+    assert!(!printed.contains("ppc_cr0"), "{printed}");
+    assert!(printed.contains("ppc_cr not shown"), "{printed}");
+    assert!(
+        printed.contains("ppc32_r3 == 0") || printed.contains("ppc32_r3 != 0"),
+        "{printed}"
+    );
+    assert_eq!(
+        output.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{printed}"
+    );
+}
+
 /// A GameCube executable whose one text section, at 0x80003100, holds `code`.
 fn dol_image(name: &str, code: &[(u32, &[u32])]) -> crate::image::Image {
     let mut file = vec![0_u8; 0x200];

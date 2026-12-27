@@ -3688,6 +3688,17 @@ fn read_arguments(
     Some(args)
 }
 
+/// `value` without the widening and narrowing around it.
+fn unwidened(function: &Function, mut value: ValueId) -> ValueId {
+    for _ in 0..6 {
+        value = match function.value(value).op {
+            Op::Insert { lo: 0, v, .. } | Op::Ext { v, .. } | Op::Extract { lo: 0, v } => v,
+            _ => break,
+        };
+    }
+    value
+}
+
 /// [`leftover`] at a console call. A 128-bit R5900 register holds a value
 /// widened and written over the register's old one: the value is looked for
 /// inside, and a read of it anywhere but in that widening counts. The
@@ -3777,10 +3788,18 @@ fn console_argument_count(
         }),
         _ => None,
     };
+    // The register a call goes through (`lw $a1, 0x1c($v1); jalr $a1`) holds
+    // no argument.
+    let target_of = |value: ValueId| match site.target {
+        Target::Indirect { value: target } => {
+            unwidened(function, value) == unwidened(function, target)
+        }
+        _ => false,
+    };
     let mut count = set;
     while count > 0 {
         let last = count - 1;
-        if holds(last, Held::Set) {
+        if holds(last, Held::Set) && !state[last].is_some_and(|(arg, _)| target_of(arg.value)) {
             let spare =
                 || state[last].is_some_and(|(arg, _)| console_leftover(function, arg.value));
             let temporary = match read {

@@ -172,6 +172,20 @@ pub(crate) fn names(variant: Variant) -> &'static Names {
     if variant.wide() { &NAMES64 } else { &NAMES32 }
 }
 
+/// Whether a call keeps `root`, a bit of the condition register: the
+/// PowerPC ELF ABIs make the fields `cr2` to `cr4` nonvolatile. Calls keep
+/// them from IR schema `POWER_FLOAT_IR_SCHEMA_VERSION` on.
+pub(crate) fn call_keeps_condition(convention: CallConvention, schema: u32, root: &str) -> bool {
+    schema >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
+        && matches!(
+            convention,
+            CallConvention::Ppc32Sysv | CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2
+        )
+        && ["ppc_cr2_", "ppc_cr3_", "ppc_cr4_"]
+            .iter()
+            .any(|field| root.starts_with(field))
+}
+
 /// The calling convention of an image's code.
 pub(crate) fn convention(variant: Variant) -> CallConvention {
     match variant {

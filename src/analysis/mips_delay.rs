@@ -523,7 +523,11 @@ impl<S: CodeSource> Traversal<'_, S> {
                 {
                     slot_edges.push(target);
                 }
-            } else {
+            } else if !matches!(self.profile, Profile::R5900)
+                || u32::from_le_bytes(slot_raw) & 0xfc00_003f != 0x0d
+            {
+                // A `break` there ends the taken path on purpose: EE-GCC's
+                // check for a zero divisor (`beql $v1, $zero; break 7`).
                 self.warn(format!(
                     "unmodeled instruction in R5900 likely slot at 0x{slot:x}"
                 ));
@@ -592,6 +596,43 @@ mod tests {
             max_blocks: 16,
         };
         analyze_r5900(&source, ENTRY, limits).unwrap()
+    }
+
+    #[test]
+    fn a_break_in_an_r5900_likely_slot_ends_the_taken_path_without_a_warning() {
+        // div $zero, $v0, $v1; beql $v1, $zero, +1; break 7; mfhi $v0; jr $ra
+        let graph = graph(&[0x0043_001a, 0x5060_0001, 0x0000_01cd, 0x0000_1010, JR_RA, 0]);
+        assert_eq!(graph.warnings, Vec::<String>::new());
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        let trap = graph
+            .blocks
+            .iter()
+            .find(|block| block.start == 0x1008)
+            .expect("the slot's block");
+        assert!(trap.successors.is_empty());
+    }
+
+    #[test]
+    fn an_r5900_call_through_a_register_leaves_no_gap_in_the_ir() {
+        let lift = |graph: &FunctionGraph| {
+            crate::ir::lift_function_for_schema_x1(
+                graph,
+                crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION,
+                false,
+            )
+        };
+        // jalr $a0; nop; jr $ra; nop
+        let mut called = graph(&[0x0080_f809, 0, JR_RA, 0]);
+        // What the caller of the traversal fills in.
+        called.format = "elf".into();
+        called.architecture = mips::R5900_ARCHITECTURE.into();
+        assert_eq!(called.status, AnalysisStatus::Partial);
+        assert_eq!(lift(&called).status, AnalysisStatus::Complete);
+        // Any other warning is a gap.
+        called
+            .warnings
+            .push("unresolved R5900 indirect transfer at 0x1000".into());
+        assert_eq!(lift(&called).status, AnalysisStatus::Partial);
     }
 
     #[test]

@@ -1739,6 +1739,38 @@ fn hide_saves(
                 Some(inner) => (inner, Some(v)),
                 None => (v, None),
             };
+            // PowerPC: `mfcr` puts the condition register together from its
+            // bits, and a prologue saves the word for `cr2` to `cr4`.
+            if power_float_rules(function)
+                && let Some(parts) = entry_condition_word(function, v)
+                && let Some(offset) = entry_stack_offset(function, addr, sp)
+                && !frame.escapes(offset)
+                && !read
+                    .iter()
+                    .any(|&(start, bytes)| start < offset + 4 && offset < start + bytes)
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                // Each part is printed nowhere else when only hidden parts
+                // read it; a part is listed after all of its readers.
+                let mut skipped = vec![id];
+                for part in swap.into_iter().chain(parts) {
+                    let shown = function.values.iter().enumerate().any(|(reader, value)| {
+                        let mut reads = false;
+                        value
+                            .op
+                            .for_each_operand(|operand| reads |= operand == part);
+                        reads && !skipped.contains(&(reader as ValueId))
+                    });
+                    if !shown {
+                        kind[part as usize] = Kind::Skip;
+                        skipped.push(part);
+                    }
+                }
+                if !hidden.iter().any(|name| name == "ppc_cr") {
+                    hidden.push("ppc_cr".to_owned());
+                }
+                continue;
+            }
             // The word an APCS frame push stores for the PC (`arm32_apcs_ir`)
             // is part of the frame as the saves are, with a value the
             // function does not know.
@@ -1929,6 +1961,46 @@ fn hide_saves(
         }
     }
     (hidden, pushed)
+}
+
+/// The operations that put `word` together from the PowerPC condition
+/// register's bits as they were at entry (`mfcr` in a prologue), each after
+/// all of its readers among them; `None` for any other value.
+fn entry_condition_word(function: &Function, word: ValueId) -> Option<Vec<ValueId>> {
+    if !matches!(function.value(word).op, Op::Bin(BinaryOp::Or, ..)) {
+        return None;
+    }
+    // Every bit of eight fields.
+    let mut bits = std::collections::BTreeSet::new();
+    let mut depth: std::collections::BTreeMap<ValueId, usize> = Default::default();
+    let mut work = vec![(word, 0usize)];
+    let mut steps = 0;
+    while let Some((id, level)) = work.pop() {
+        steps += 1;
+        if steps > 512 {
+            return None;
+        }
+        match &function.value(id).op {
+            Op::LiveIn(var) if function.var_name(*var).starts_with("ppc_cr") => {
+                bits.insert(*var);
+                continue;
+            }
+            Op::Const(_) => continue,
+            Op::Bin(BinaryOp::Or | BinaryOp::ShiftLeft, a, b) => {
+                work.extend([(*a, level + 1), (*b, level + 1)]);
+            }
+            Op::Ext { v, .. } => work.push((*v, level + 1)),
+            _ => return None,
+        }
+        let known = depth.entry(id).or_default();
+        *known = level.max(*known);
+    }
+    if bits.len() != 32 {
+        return None;
+    }
+    let mut parts: Vec<(usize, ValueId)> = depth.into_iter().map(|(id, at)| (at, id)).collect();
+    parts.sort_unstable();
+    Some(parts.into_iter().map(|(_, id)| id).collect())
 }
 
 /// Whether the function loads the 16 bytes at entry offset `offset` back

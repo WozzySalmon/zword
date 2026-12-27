@@ -1763,6 +1763,17 @@ pub(crate) fn r5900_defined_domain_partial(instruction: &InstructionIr) -> bool 
             || crate::ir::r5900_scalar_memory_partial(instruction))
 }
 
+/// Whether a partial R5900 graph is partial only because it calls through
+/// registers or ends in tail jumps. Both are shown where they occur, as on
+/// every other architecture, so they leave no gap in the function.
+pub(crate) fn r5900_gaps_are_calls(graph: &crate::analysis::FunctionGraph) -> bool {
+    !graph.warnings.is_empty()
+        && graph.warnings.iter().all(|warning| {
+            warning.starts_with("unresolved R5900 indirect call at ")
+                || warning.starts_with(crate::analysis::TAIL_JUMP_WARNING_PREFIX)
+        })
+}
+
 /// Memory an instruction word may touch, relative to its base register,
 /// for the unaligned-pair merge below.
 #[derive(Clone, Copy)]

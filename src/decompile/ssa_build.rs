@@ -4944,6 +4944,11 @@ impl<'a> Builder<'a> {
                 Variable::Register { root } => {
                     // The verified Darwin helper's returning paths leave x12 intact.
                     convention.preserves_register(root)
+                        || crate::power_ir::call_keeps_condition(
+                            convention,
+                            self.ir.schema_version,
+                            root,
+                        )
                         || (darwin_stack_check
                             && (matches!(root.as_str(), "x0" | "x8")
                                 || (self.keeps_darwin_stack_check_x12 && root == "x12")))
