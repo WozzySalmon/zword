@@ -180,8 +180,9 @@ struct Callees(Image, CallerIndex);
 
 impl CalleeSource for Callees {
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
-        resolve_reads(address, |entry| analyze(&self.0, entry, convention))
-            .map(|mask| mask & !0x00ff_0000)
+        let mask = resolve_reads(address, |entry| analyze(&self.0, entry, convention))?;
+        let unread = self.1.unread_arguments(address, mask as u8);
+        Some(mask & !0x00ff_0000 | u32::from(unread))
     }
 
     fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
@@ -501,4 +502,105 @@ fn xbox_360_vector_save_helpers_are_not_shown() {
     // The function's own name alone.
     assert_eq!(text.matches("sub_").count(), 1, "{text}");
     assert!(text.contains("return 5;"), "{text}");
+}
+
+/// Arguments a function takes without reading them, and values the compiler
+/// keeps in registers a callee does not touch.
+#[test]
+fn xbox_360_arguments_are_known_from_outside_the_function_too() {
+    const CONSTANT: u32 = TEXT; // virtual int f() { return 5; }
+    const IGNORES: u32 = TEXT + 0x10; // int f(int a, int unused)
+    const CALLS: u32 = TEXT + 0x20;
+    const LEAF: u32 = TEXT + 0x60; // touches r3 and r11 alone
+    const KEEPS: u32 = TEXT + 0x70;
+    const STACK_CHECK: u32 = TEXT + 0xb0;
+    const LARGE_FRAME: u32 = TEXT + 0xe0;
+    let code = [
+        (CONSTANT, vec![0x3860_0005, BLR]),
+        (IGNORES, vec![0x3863_0001, BLR]), // addi r3, r3, 1
+        (
+            CALLS,
+            vec![
+                0x7d88_02a6,                       // mflr r12
+                0x9181_fff8,                       // stw r12, -8(r1)
+                0x9421_ffa0,                       // stwu r1, -0x60(r1)
+                0x3880_0007,                       // li r4, 7
+                branch(CALLS + 16, IGNORES, true), // bl
+                0x3880_0009,                       // li r4, 9
+                branch(CALLS + 24, IGNORES, true), // bl
+                0x3821_0060,                       // addi r1, r1, 0x60
+                0x8181_fff8,                       // lwz r12, -8(r1)
+                0x7d88_03a6,                       // mtlr r12
+                BLR,
+            ],
+        ),
+        (LEAF, vec![0x8163_0000, 0x7d63_5b78, BLR]), // lwz r11, 0(r3); mr r3, r11
+        (
+            KEEPS,
+            vec![
+                0x7d88_02a6,                    // mflr r12
+                0x9181_fff8,                    // stw r12, -8(r1)
+                0x9421_ffa0,                    // stwu r1, -0x60(r1)
+                branch(KEEPS + 12, LEAF, true), // bl
+                0x7c63_2214,                    // add r3, r3, r4
+                0x3821_0060,                    // addi r1, r1, 0x60
+                0x8181_fff8,                    // lwz r12, -8(r1)
+                0x7d88_03a6,                    // mtlr r12
+                BLR,
+            ],
+        ),
+        (
+            STACK_CHECK,
+            vec![
+                0x7d6c_00d0, // neg r11, r12
+                0x380b_0fff, // addi r0, r11, 0xfff
+                0x7c00_6671, // srawi. r0, r0, 12
+                0x4c81_0020, // blelr
+                0x7c2b_0b78, // mr r11, r1
+                0x7c09_03a6, // mtctr r0
+                0x840b_f000, // lwzu r0, -0x1000(r11)
+                0x4200_fffc, // bdnz
+                BLR,
+            ],
+        ),
+        (
+            LARGE_FRAME,
+            vec![
+                0x3d80_fffe,                                // lis r12, -2
+                branch(LARGE_FRAME + 4, STACK_CHECK, true), // bl
+                0x7c21_616e,                                // stwux r1, r1, r12
+                0x8063_0004,                                // lwz r3, 4(r3)
+                0x8021_0000,                                // lwz r1, 0(r1)
+                BLR,
+            ],
+        ),
+    ];
+    let rows: Vec<(u32, u32)> = code
+        .iter()
+        .map(|(start, words)| (*start, words.len() as u32))
+        .collect();
+    let image = image("arguments", &rows, &CONSTANT.to_be_bytes(), &code);
+    let index = CallerIndex::build(&image).expect("a caller index");
+    let callees = Callees(image, index);
+    for (entry, header) in [
+        (CONSTANT, "sub_82010000(uint64_t ppc_r3) {"),
+        (IGNORES, "sub_82010010(uint64_t ppc_r3, uint64_t ppc_r4) {"),
+        (KEEPS, "sub_82010070(uint64_t ppc_r3, uint64_t ppc_r4) {"),
+        (LARGE_FRAME, "sub_820100e0(uint64_t ppc_r3) {"),
+    ] {
+        let text = printed(&callees, entry);
+        assert!(text.contains(header), "{header}\n{text}");
+        // Only what is inferred is said to be.
+        assert_eq!(
+            text.contains("not read here"),
+            matches!(entry, CONSTANT | IGNORES),
+            "{text}"
+        );
+        assert!(
+            !text.contains("unknown_") && !text.contains("sub_820100b0"),
+            "{text}"
+        );
+    }
+    let text = printed(&callees, CALLS);
+    assert!(text.contains(", 7)") && text.contains(", 9)"), "{text}");
 }

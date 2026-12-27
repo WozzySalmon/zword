@@ -126,8 +126,9 @@ const R5900_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-dis
 /// likely slot does too.
 const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v5");
 /// Xbox 360 graphs. The first ones had the PowerPC name; v2: a call of a
-/// vector register save helper goes on to the next instruction.
-const XENON_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-xenon-v2");
+/// vector register save helper goes on to the next instruction; v3: the
+/// registers a callee leaves alone are listed.
+const XENON_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-xenon-v3");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs of sweep profile v104, which reach the analyzer as

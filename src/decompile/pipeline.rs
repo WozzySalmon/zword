@@ -2721,6 +2721,13 @@ fn typed_text(
         profile.has_use_types(),
         profile.has_call_boundaries(),
     );
+    if convention == Some(crate::ir::CallConvention::Xbox360)
+        && let Some(taken) = callees
+            .argument_reads(function.entry, crate::ir::CallConvention::Xbox360)
+            .filter(|&taken| taken != super::callee_reads::NO_ARGUMENTS)
+    {
+        summary::add_unread_parameters(&mut summary, function, taken);
+    }
     if profile.has_argument_slots() {
         summary::argument_slots(
             &mut summary,

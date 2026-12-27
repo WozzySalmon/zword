@@ -2632,6 +2632,82 @@ pub(crate) fn is_vector_root(root: &str) -> bool {
         .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// The general registers an instruction word of the Xbox 360 that is no
+/// branch reads and writes, one bit each.
+pub(crate) fn general_register_use(word: u32) -> (u32, u32) {
+    let Some(instruction) = crate::power::decode::decode_xenon(word, 0) else {
+        return (0, 0);
+    };
+    let name = instruction.mnemonic;
+    let mut named: Vec<u8> = Vec::new();
+    for operand in instruction.operands() {
+        match *operand {
+            Op::R(register) => named.push(register),
+            Op::Mem(_, base) if base != 0 => named.push(base),
+            _ => {}
+        }
+    }
+    let bits = |registers: &[u8]| {
+        registers
+            .iter()
+            .fold(0_u32, |all, &one| all | 1 << (one & 31))
+    };
+    let load = name.starts_with('l') && !name.starts_with("li");
+    let store = name.starts_with("st");
+    let first_is_written = matches!(instruction.operands().first(), Some(Op::R(_)))
+        && !store
+        && !["cmp", "tw", "td", "mt", "dcb", "icb"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    let (mut reads, mut writes) = match named.split_first() {
+        Some((&target, sources)) if first_is_written => (bits(sources), 1 << (target & 31)),
+        _ => (bits(&named), 0),
+    };
+    // These keep some bits of the register they change.
+    if matches!(name, "rlwimi" | "rldimi" | "insrwi" | "inslwi" | "insrdi") {
+        reads |= writes;
+    }
+    // An update form writes the address back into its base.
+    let update = (load || store) && (name.ends_with('u') || name.ends_with("ux"));
+    if update {
+        let base = word >> 16 & 31;
+        writes |= 1 << base;
+    }
+    match *named.as_slice() {
+        // A register moved to itself is a hint to the processor.
+        [target, source] if name == "mr" && target == source => (0, 0),
+        // Zero, whatever the register holds.
+        [_, a, b] if a == b && matches!(name, "xor" | "subf") => (0, writes),
+        _ => (reads, writes),
+    }
+}
+
+/// Whether an instruction word of the Xbox 360 that is no branch reads and
+/// writes the general, floating-point or vector register `root`.
+pub(crate) fn register_use(word: u32, root: &str) -> (bool, bool) {
+    let number = |prefix: &str| root.strip_prefix(prefix)?.parse::<u8>().ok();
+    if let Some(register) = number("ppc_v") {
+        return vector_register_use(word, register);
+    }
+    if let Some(register) = number("ppc_r").filter(|&register| register < 32) {
+        let (reads, writes) = general_register_use(word);
+        return (reads >> register & 1 != 0, writes >> register & 1 != 0);
+    }
+    let Some(register) = number("ppc_f") else {
+        return (false, false);
+    };
+    let Some(instruction) = crate::power::decode::decode_xenon(word, 0) else {
+        return (false, false);
+    };
+    let (target, sources) = match instruction.operands().split_first() {
+        Some((Op::F(target), sources)) if !instruction.mnemonic.starts_with("st") => {
+            (Some(*target), sources)
+        }
+        _ => (None, instruction.operands()),
+    };
+    (sources.contains(&Op::F(register)), target == Some(register))
+}
+
 /// Whether an instruction word of the Xbox 360 reads and writes vector
 /// register `register`.
 pub(crate) fn vector_register_use(word: u32, register: u8) -> (bool, bool) {

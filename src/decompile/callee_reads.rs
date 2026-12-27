@@ -196,6 +196,17 @@ pub fn body_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
 ) -> BodyReads {
+    body_reads_keeping(function, convention, tail_jumps, &[])
+}
+
+/// [`body_reads`] of a function whose IR says that the registers `kept`
+/// outlive some call (`callee_effects::keep_across_calls`).
+fn body_reads_keeping(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    kept: &[&str],
+) -> BodyReads {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -307,6 +318,22 @@ pub fn body_reads(
                 Op::Call(site) => {
                     if let Target::Indirect { value } = site.target {
                         operands.push(value);
+                    }
+                    // Xbox 360: a value moved into an argument register for a
+                    // call is used, also where the callee is not known or
+                    // takes it as one of `...`.
+                    if convention == CallConvention::Xbox360 {
+                        operands.extend(
+                            site.args
+                                .iter()
+                                .filter(|arg| arg.written && entry_bit(arg.value) != 0)
+                                // One a callee left alone was not moved.
+                                .filter(|arg| {
+                                    let ArgLoc::Register(var) = arg.loc;
+                                    !kept.iter().any(|root| function.var_is(var, root))
+                                })
+                                .map(|arg| arg.value),
+                        );
                     }
                     if let (Target::Direct { address }, Some(same)) = (site.target, site.convention)
                         && same == convention
@@ -1249,11 +1276,26 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     )
     .ok()?;
     let complete = graph.status == crate::analysis::AnalysisStatus::Complete;
-    let ir = crate::ir::lift_function_for_schema_x1(
+    let mut ir = crate::ir::lift_function_for_schema_x1(
         &graph,
         read_schema(image, convention, profile.ir_schema),
         image.uses_arm64e_x1_decoder(),
     );
+    // The registers a callee leaves alone still hold what the caller of this
+    // function put there.
+    if convention == CallConvention::Xbox360 {
+        let kept: Vec<(u64, Vec<String>)> = graph
+            .warnings
+            .iter()
+            .flat_map(|warning| {
+                crate::callee_effects::parse_warning(
+                    crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+                    warning,
+                )
+            })
+            .collect();
+        crate::callee_effects::keep_across_calls(&mut ir, &kept);
+    }
     let layered = thumb_coprocessor_ir(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
@@ -1485,7 +1527,17 @@ fn plain_reads(
         .flat_map(|block| &block.instructions)
         .all(|instruction| instruction.status == crate::ir::LiftStatus::Exact);
     let build = ssa_build::build(ir, options).ok()?;
-    let mut reads = body_reads(&build.function, convention, tail_jumps);
+    let kept: Vec<&str> = if convention == CallConvention::Xbox360 {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| crate::callee_effects::kept_call(&instruction.effects).is_some())
+            .flat_map(|instruction| crate::callee_effects::kept_registers(&instruction.effects))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut reads = body_reads_keeping(&build.function, convention, tail_jumps, &kept);
     // Floating-point arguments are not among the registers read here: a
     // console body that names one is not known to take nothing.
     let floats = ssa_build::console_float_arguments(convention, ir.source_schema_version);
@@ -2709,7 +2761,30 @@ impl StoredReads {
     /// [`resolve_reads`]. Under AAPCS32 (IR schema 61) an empty answer is
     /// given only when it is exact ([`BodyReads::exact`], nothing handed
     /// on): the caller then passes no argument at all.
+    ///
+    /// For the Xbox 360 the answer has the arguments the function takes but
+    /// does not read as well (`return_uses_arguments`).
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        let mask = self.own_argument_reads(entry, convention)?;
+        if convention != CallConvention::Xbox360 {
+            return Some(mask);
+        }
+        let reads = if mask == NO_ARGUMENTS { 0 } else { mask };
+        // A floating-point argument leaves an integer register out.
+        if self.float_argument_reads(entry, convention).is_some() {
+            return Some(mask);
+        }
+        let unread = self
+            .caller_index()
+            .map_or(0, |index| index.unread_arguments(entry, reads as u8));
+        Some(if unread == 0 {
+            mask
+        } else {
+            reads | u32::from(unread)
+        })
+    }
+
+    fn own_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         let takes_nothing = match convention {
             CallConvention::Ppc32Sysv | CallConvention::Xbox360 => {
                 self.body(entry, convention).is_some_and(|reads| {

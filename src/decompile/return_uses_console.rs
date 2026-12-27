@@ -20,6 +20,8 @@ use crate::image::Image;
 
 use super::{Leftover, UnreadResult};
 
+#[path = "return_uses_arguments.rs"]
+mod arguments;
 #[path = "return_uses_results.rs"]
 mod results;
 
@@ -108,6 +110,8 @@ pub(super) struct ConsoleIndex {
     taken: Vec<u64>,
     /// Which functions return nothing.
     results: results::Results,
+    /// Xbox 360: what is known of arguments from outside the functions.
+    arguments: arguments::Arguments,
 }
 
 impl ConsoleIndex {
@@ -178,6 +182,7 @@ impl ConsoleIndex {
             jumps: Vec::new(),
             taken: Vec::new(),
             results: results::Results::default(),
+            arguments: arguments::Arguments::default(),
         };
         for (start, bytes) in &code {
             for (row, chunk) in bytes.chunks_exact(4).enumerate() {
@@ -254,6 +259,7 @@ impl ConsoleIndex {
         index.taken.dedup();
         index.code = code;
         index.results = results::results(&index);
+        index.arguments = arguments::Arguments::build(&index, image);
         Some(index)
     }
 
@@ -284,6 +290,12 @@ impl ConsoleIndex {
         })
     }
 
+    /// The integer arguments the function at `entry` takes beyond those it
+    /// `reads` (`arguments`).
+    pub(super) fn unread_arguments(&self, entry: u64, reads: u8) -> u8 {
+        self.arguments.unread(entry, reads)
+    }
+
     fn word_at(&self, address: u64) -> Option<u32> {
         let at = self.code.partition_point(|(start, _)| *start <= address);
         let (start, bytes) = self.code.get(at.checked_sub(1)?)?;
@@ -299,6 +311,13 @@ impl ConsoleIndex {
     /// for its caller starts at `address` (`std rN,-D(r1)`, `stfd` or `lfd
     /// fN,-D(r12)`, `li r11,-D` before `stvx` or `lvx vN,r11,r12`).
     fn saves_registers(&self, address: u64) -> bool {
+        // `_RtlCheckStack12` leaves them as well.
+        if self.isa == Isa::Xenon
+            && self.word_at(address) == Some(0x7d6c_00d0)
+            && self.word_at(address + 4) == Some(0x380b_0fff)
+        {
+            return true;
+        }
         if self.isa == Isa::Xenon
             && self
                 .word_at(address)

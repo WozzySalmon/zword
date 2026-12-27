@@ -8882,6 +8882,12 @@ impl Printer<'_> {
         {
             parts.push("retried exclusive stores succeed".to_owned());
         }
+        if !self.summary.unread_params.is_empty() {
+            parts.push(format!(
+                "{} not read here: a parameter because calls set it or a table of functions holds this one",
+                self.summary.unread_params.join(", ")
+            ));
+        }
         if !self.tree.hidden_saves.is_empty() {
             parts.push(format!(
                 "saves of {} not shown",

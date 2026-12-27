@@ -92,6 +92,10 @@ pub struct FunctionSummary {
     /// of XMM6-XMM15.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_vectors: Option<u16>,
+    /// Xbox 360: the parameters the body does not read, listed on the
+    /// evidence of the rest of the image (`return_uses_arguments`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_params: Vec<String>,
 }
 
 impl FunctionSummary {
@@ -497,6 +501,37 @@ fn stored_slots(accesses: &[(i64, i64, bool)], word: i64) -> u32 {
     stored
 }
 
+/// Xbox 360: list the integer parameters of `taken` (`r3` as bit 0) that the
+/// summary of the body lacks. With a floating-point parameter the integer
+/// registers do not count positions, and the list stays.
+pub fn add_unread_parameters(summary: &mut FunctionSummary, function: &Function, taken: u32) {
+    let registers = argument_registers(CallConvention::Xbox360);
+    let listed = |params: &[Param], root: &str| params.iter().any(|param| param.name == root);
+    if summary
+        .params
+        .iter()
+        .any(|param| param.name.starts_with("ppc_f"))
+    {
+        return;
+    }
+    let count = (32 - (taken & 0xff).leading_zeros()) as usize;
+    for (index, root) in registers.iter().enumerate().take(count) {
+        if listed(&summary.params, root) {
+            continue;
+        }
+        let at = index.min(summary.params.len());
+        summary.params.insert(
+            at,
+            Param {
+                place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+                name: (*root).to_owned(),
+                confidence: Confidence::Low,
+            },
+        );
+        summary.unread_params.push((*root).to_owned());
+    }
+}
+
 /// Summarise a simplified function under the convention of its image.
 ///
 /// With `float_parameters` (semantic rows 74 and 83) the parameters the
@@ -832,6 +867,7 @@ pub fn summarize(
         call_count,
         tail_call_count,
         saved_vectors: None,
+        unread_params: Vec::new(),
     }
 }
 

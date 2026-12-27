@@ -4314,6 +4314,61 @@ fn append_go_panic_recovery(image: &Image, graph: &mut FunctionGraph, index: &Go
     push_warning(&mut graph.warnings, warning);
 }
 
+/// Whether an instruction of an Xbox 360 graph reads what register `root`
+/// held before a call of `callee`: on some path from the call an instruction
+/// reads it before one writes it. The path goes on behind another call only
+/// when that one's callee keeps the register too (`keeps`); that the
+/// register is there at the call does not count, as it may be by chance.
+fn xenon_kept_value_read(
+    graph: &FunctionGraph,
+    callee: u64,
+    root: &str,
+    keeps: impl Fn(u64) -> bool,
+) -> bool {
+    let isa = InstructionSet::Power(crate::power::Variant::Xenon);
+    let blocks: BTreeMap<u64, &Block> = graph
+        .blocks
+        .iter()
+        .map(|block| (block.start, block))
+        .collect();
+    let mut work: Vec<(&Block, usize)> = Vec::new();
+    for block in &graph.blocks {
+        for (index, record) in block.instructions.iter().enumerate() {
+            if record.flow == "call" && direct_record_target(isa, record) == Some(callee) {
+                work.push((block, index + 1));
+            }
+        }
+    }
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    while let Some((block, from)) = work.pop() {
+        let mut ended = false;
+        for record in block.instructions.iter().skip(from) {
+            if record.flow == "call" {
+                ended = !direct_record_target(isa, record).is_some_and(&keeps);
+            } else if let Ok(word) = <[u8; 4]>::try_from(record.bytes.as_slice()) {
+                let (reads, writes) = crate::power_ir::register_use(u32::from_be_bytes(word), root);
+                if reads {
+                    return true;
+                }
+                ended = writes;
+            }
+            if ended {
+                break;
+            }
+        }
+        if !ended {
+            for successor in &block.successors {
+                if seen.insert(*successor)
+                    && let Some(next) = blocks.get(successor)
+                {
+                    work.push((next, 0));
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Record which registers outside the image convention's preserved set
 /// each direct callee hands back unchanged (see [`crate::callee_effects`]),
 /// for the registers this function's own instructions name. The summary is
@@ -4324,7 +4379,8 @@ fn annotate_callee_preserves(
     isa: InstructionSet,
     record_preserved_writes: bool,
 ) {
-    if !matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) {
+    let xenon = isa == InstructionSet::Power(crate::power::Variant::Xenon);
+    if !xenon && !matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) {
         return;
     }
     use crate::ir::CallConvention;
@@ -4332,6 +4388,7 @@ fn annotate_callee_preserves(
         ("pe", "x86_64") => CallConvention::MicrosoftX64,
         ("elf" | "macho", "x86_64") => CallConvention::SysvAmd64,
         ("elf" | "macho" | "pe", "aarch64") => CallConvention::Aapcs64,
+        ("pe", crate::power::XENON_ARCHITECTURE) => CallConvention::Xbox360,
         _ => return,
     };
     // Mach-O arm64 under `Current` itself: a call through a slot whose
@@ -4410,10 +4467,18 @@ fn annotate_callee_preserves(
                 .collect();
             (0, named)
         }
+        _ if xenon => (0, BTreeSet::new()),
         _ => return,
     };
+    let xenon_named: std::collections::HashSet<&[u8]> = if xenon {
+        words().collect()
+    } else {
+        Default::default()
+    };
     let named = |root: &str| {
-        matches!(root, "flags" | "nzcv")
+        root.strip_prefix("ppc_")
+            .is_some_and(|name| xenon_named.contains(name.as_bytes()))
+            || matches!(root, "flags" | "nzcv")
             || x86.contains(root)
             || (root.starts_with('x')
                 && aarch64_callee_register(root.as_bytes())
@@ -4467,6 +4532,17 @@ fn annotate_callee_preserves(
         if !outputs.is_empty() {
             written.insert(target, outputs);
         }
+    }
+    if xenon {
+        let all = kept.clone();
+        kept.retain(|&callee, registers: &mut Vec<String>| {
+            registers.retain(|root| {
+                xenon_kept_value_read(graph, callee, root, |other| {
+                    all.get(&other).is_some_and(|kept| kept.contains(root))
+                })
+            });
+            !registers.is_empty()
+        });
     }
     use crate::callee_effects::{
         CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX, CALLEE_PRESERVES_WARNING_PREFIX,
@@ -5503,7 +5579,7 @@ fn is_xenon_save_helper(image: &Image, target: u64) -> bool {
     let Some(&first) = words.first() else {
         return false;
     };
-    if is_vector_save_helper(&words) {
+    if is_vector_save_helper(&words) || words.starts_with(&XENON_STACK_CHECK) {
         return true;
     }
     let (op, base, register) = (first >> 26, first >> 16 & 31, first >> 21 & 31);
@@ -5516,6 +5592,11 @@ fn is_xenon_save_helper(image: &Image, target: u64) -> bool {
     let mut end = words.iter().skip(count as usize);
     run && (op != 62 || end.next() == Some(&STW_R12)) && end.next() == Some(&BLR)
 }
+
+/// The start of `_RtlCheckStack12`, which touches the pages of a large frame
+/// and leaves `r12`, its size, and the arguments as they are: `neg r11,r12`,
+/// `addi r0,r11,0xfff`, `srawi. r0,r0,12`, `blelr`.
+const XENON_STACK_CHECK: [u32; 4] = [0x7d6c_00d0, 0x380b_0fff, 0x7c00_6671, 0x4c81_0020];
 
 /// `__savevmx_N` and `__restvmx_N`: `li r11,-D` and a store or load of
 /// vector register N at `r11 + r12`, for each register to v31 or v127.

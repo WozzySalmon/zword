@@ -82,9 +82,19 @@ fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15",
         ],
+        ("pe", crate::power::XENON_ARCHITECTURE) => &XENON_CANDIDATES,
         _ => &[],
     }
 }
+
+/// Of the Xbox 360, whose compiler keeps values in the registers a callee
+/// it has seen does not use.
+const XENON_CANDIDATES: [&str; 36] = [
+    "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9", "ppc_r10", "ppc_r11", "ppc_f0",
+    "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8", "ppc_f9",
+    "ppc_f10", "ppc_f11", "ppc_f12", "ppc_f13", "ppc_v0", "ppc_v1", "ppc_v2", "ppc_v3", "ppc_v4",
+    "ppc_v5", "ppc_v6", "ppc_v7", "ppc_v8", "ppc_v9", "ppc_v10", "ppc_v11", "ppc_v12", "ppc_v13",
+];
 
 /// The names under which an instruction's text may mention a register of
 /// [`candidates`]: its whole-register and narrower names.
@@ -492,6 +502,8 @@ fn summarize_uncached_at(
     let native = crate::decompile::profile::native().ir_schema;
     let schema = if setting.is_some_and(|setting| setting.system_summaries) {
         native.max(crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION)
+    } else if image.info.architecture == crate::power::XENON_ARCHITECTURE {
+        crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION
     } else {
         native
     };
@@ -1106,7 +1118,9 @@ pub fn parse_warning(prefix: &str, warning: &str) -> Vec<(u64, Vec<String>)> {
 }
 
 fn whole_register(root: &str) -> Option<RegisterSlice> {
-    let bits = if root.starts_with('r') || root.starts_with('x') {
+    let bits = if crate::power_ir::is_vector_root(root) {
+        128
+    } else if root.starts_with('r') || root.starts_with('x') || root.starts_with("ppc_") {
         64
     } else {
         return None;

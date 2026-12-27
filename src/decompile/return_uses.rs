@@ -1743,6 +1743,14 @@ impl CallerIndex {
         self.unread_result_with(entry, false)
     }
 
+    /// Xbox 360: the integer arguments (`r3` as bit 0) the function at `entry`
+    /// takes but does not read, given those it does.
+    pub(crate) fn unread_arguments(&self, entry: u64, reads: u8) -> u8 {
+        self.console
+            .as_ref()
+            .map_or(0, |console| console.unread_arguments(entry, reads))
+    }
+
     fn unread_result_with(&self, entry: u64, floats: bool) -> Option<UnreadResult> {
         if let Some(console) = &self.console {
             return console.unread_result(entry);
