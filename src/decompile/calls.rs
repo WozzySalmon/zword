@@ -2885,7 +2885,7 @@ pub fn complete_console_floats(function: &mut Function, callees: &dyn CalleeSour
     let schema = function.source_schema_version;
     // The block, the position in it (none for a tail call) and the number
     // of registers of each such call.
-    let mut calls: Vec<(usize, Option<usize>, CallConvention, usize)> = Vec::new();
+    let mut calls: Vec<(usize, Option<usize>, &[&str])> = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         let body = block.body.iter().enumerate().filter_map(|(at, &id)| {
             let Op::Call(site) = &function.value(id).op else {
@@ -2903,25 +2903,30 @@ pub fn complete_console_floats(function: &mut Function, callees: &dyn CalleeSour
                 continue;
             };
             let registers = super::ssa_build::console_float_arguments(convention, schema);
-            if registers
-                .iter()
-                .all(|root| register(function, root).is_some())
+            let vectors = super::ssa_build::console_vector_arguments(convention);
+            let named = |root: &&str| register(function, root).is_some();
+            if (registers.iter().all(named) && vectors.iter().all(named))
                 || unnamed_changes_before(function, index, at)
             {
                 continue;
             }
             if let Some(mask) = callees.float_argument_reads(address, convention) {
-                calls.push((index, at, convention, (8 - mask.leading_zeros()) as usize));
+                let count = (8 - mask.leading_zeros()) as usize;
+                calls.push((index, at, &registers[..count.min(registers.len())]));
+            }
+            if !vectors.is_empty() {
+                calls.push((
+                    index,
+                    at,
+                    &vectors[..vector_reads(callees, address, convention)],
+                ));
             }
         }
     }
     let named = function.vars.len();
     let mut added = 0;
-    for (index, at, convention, count) in calls {
-        for &root in super::ssa_build::console_float_arguments(convention, schema)
-            .iter()
-            .take(count)
-        {
+    for (index, at, registers) in calls {
+        for &root in registers {
             if register(function, root).is_some_and(|var| usize::from(var) < named) {
                 continue;
             }
@@ -4236,12 +4241,37 @@ fn xbox_arguments(
         });
     }
     args.extend(floats);
+    // The vectors, behind the others: their place among them is not known.
+    let read = match site.target {
+        Target::Direct { address } => vector_reads(callees, address, convention),
+        Target::Indirect { .. } => 0,
+    };
+    class_arguments(
+        function,
+        site,
+        super::ssa_build::console_vector_arguments(convention),
+        FloatLane::Register,
+        read,
+        &mut args,
+    );
     let source = if nothing || (known && mask | u32::from(float_reads) != 0) {
         Source::Summary
     } else {
         Source::Heuristic
     };
     (args, source)
+}
+
+/// How many vector argument registers the function at `address` reads, up to
+/// the last one.
+fn vector_reads(callees: &dyn CalleeSource, address: u64, convention: CallConvention) -> usize {
+    callees
+        .argument_reads(address, convention)
+        .filter(|&mask| mask != super::callee_reads::NO_ARGUMENTS)
+        .map_or(0, |mask| {
+            let read = (mask >> super::callee_reads::CONSOLE_VECTORS) as u8;
+            (8 - read.leading_zeros()) as usize
+        })
 }
 
 /// Append the floating-point arguments of a console call. PS2 R5900
@@ -4258,14 +4288,30 @@ fn console_floats(
 ) {
     let registers =
         super::ssa_build::console_float_arguments(convention, function.source_schema_version);
-    if registers.is_empty() {
-        return;
-    }
     let lane = if convention == CallConvention::R5900Eabi64 {
         FloatLane::Float
     } else {
         FloatLane::Double
     };
+    let read = match site.target {
+        Target::Direct { address } if !registers.is_empty() => callees
+            .float_argument_reads(address, convention)
+            .map_or(0, |mask| (8 - mask.leading_zeros()) as usize),
+        _ => 0,
+    };
+    class_arguments(function, site, registers, lane, read, args);
+}
+
+/// Append the arguments in one class of registers of their own: up to the
+/// last one the caller set for this call or the callee reads (`read`).
+fn class_arguments(
+    function: &Function,
+    site: &CallSite,
+    registers: &[&str],
+    lane: FloatLane,
+    read: usize,
+    args: &mut Vec<RecoveredArg>,
+) {
     let state: Vec<Option<(&Arg, bool)>> = registers
         .iter()
         .map(|root| {
@@ -4285,12 +4331,6 @@ fn console_floats(
         .iter()
         .rposition(|entry| entry.is_some_and(|(_, set)| set))
         .map_or(0, |last| last + 1);
-    let read = match site.target {
-        Target::Direct { address } => callees
-            .float_argument_reads(address, convention)
-            .map_or(0, |mask| (8 - mask.leading_zeros()) as usize),
-        _ => 0,
-    };
     for entry in state.iter().take(set.max(read)) {
         let Some((arg, _)) = entry else {
             break;

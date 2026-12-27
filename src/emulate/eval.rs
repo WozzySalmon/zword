@@ -3051,6 +3051,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedBinary { .. } => "packed_binary",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
+        Value::PowerVector { .. } => "power_vector",
         Value::Select { .. } => "select",
     }
 }

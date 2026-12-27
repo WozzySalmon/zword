@@ -19,15 +19,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::super::Leftover;
-use super::{ConsoleIndex, FLOAT, Flow, Isa, RESULT, Step};
+use super::{ConsoleIndex, FLOAT, Flow, Isa, RESULT, Step, VECTOR};
 
 /// Instructions one function's walk visits.
 const MAX_FUNCTION_STEPS: usize = 1 << 16;
 /// Writes one register may hold at one place.
 const MAX_WRITES: usize = 64;
 
-/// The two registers followed: the integer and the floating-point result.
-const LANES: [u8; 2] = [RESULT, FLOAT];
+/// The registers followed: the integer, the floating-point and the vector
+/// result.
+const LANES: [u8; 3] = [RESULT, FLOAT, VECTOR];
 
 /// What put a value in a result register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,7 +41,7 @@ enum Write {
     Call(u64),
 }
 
-type Writes = [BTreeSet<Write>; 2];
+type Writes = [BTreeSet<Write>; LANES.len()];
 
 /// What one function does with the result registers.
 #[derive(Debug, Default)]
@@ -48,10 +49,10 @@ struct Body {
     /// The writes that reach a return or a jump to another function.
     left: Writes,
     /// The writes some instruction of the function reads.
-    read: [HashSet<Write>; 2],
+    read: [HashSet<Write>; LANES.len()],
     /// PowerPC: the writes in the first argument register at a call or a
     /// tail jump of a known function, which may read them.
-    passed: [Vec<(Write, u64)>; 2],
+    passed: [Vec<(Write, u64)>; LANES.len()],
     /// The callee of each call and tail jump, when it is known.
     callees: HashMap<u64, Option<u64>>,
     /// Some path returns or jumps to another function.
@@ -109,7 +110,7 @@ impl Body {
 
     /// Whether the body itself shows that it returns a value.
     fn returns(&self) -> bool {
-        self.unknown || self.made(0) || self.made(1)
+        self.unknown || (0..LANES.len()).any(|lane| self.made(lane))
     }
 
     fn callee(&self, write: Write) -> Option<u64> {
@@ -222,10 +223,7 @@ impl<'a> Walk<'a> {
                 None => self.body.read[0].extend(state[0].iter().copied()),
             }
         }
-        *state = [
-            BTreeSet::from([Write::Call(address)]),
-            BTreeSet::from([Write::Call(address)]),
-        ];
+        *state = std::array::from_fn(|_| BTreeSet::from([Write::Call(address)]));
     }
 
     fn leave(&mut self, state: &Writes) {
@@ -314,7 +312,7 @@ impl<'a> Walk<'a> {
         let fresh = matches!(known, std::collections::hash_map::Entry::Vacant(_));
         let known = known.or_default();
         let mut grew = fresh;
-        for lane in 0..2 {
+        for lane in 0..LANES.len() {
             for &write in &state[lane] {
                 grew |= known[lane].insert(write);
             }
@@ -330,10 +328,7 @@ impl<'a> Walk<'a> {
     /// The function at `entry`, with the cases of its switches: code
     /// between its own instructions that no branch reaches.
     fn finish(mut self) -> (Body, BTreeSet<u64>) {
-        let entered = [
-            BTreeSet::from([Write::Entry]),
-            BTreeSet::from([Write::Entry]),
-        ];
+        let entered = std::array::from_fn(|_| BTreeSet::from([Write::Entry]));
         self.run(self.entry, entered);
         let mut inside = false;
         if !self.indirect.is_empty() {
@@ -355,10 +350,9 @@ impl<'a> Walk<'a> {
         if !inside {
             for address in std::mem::take(&mut self.indirect) {
                 self.body.callees.insert(address, None);
-                self.leave(&[
-                    BTreeSet::from([Write::Call(address)]),
-                    BTreeSet::from([Write::Call(address)]),
-                ]);
+                self.leave(&std::array::from_fn(|_| {
+                    BTreeSet::from([Write::Call(address)])
+                }));
             }
         }
         (self.body, self.visited)
@@ -434,10 +428,10 @@ pub(super) fn results(index: &ConsoleIndex) -> Results {
 fn decide(bodies: &BTreeMap<u64, Body>) -> HashMap<u64, Option<Leftover>> {
     // PowerPC: the functions that read their first argument register, by
     // themselves or by handing it on.
-    let mut takes: [HashSet<u64>; 2] = [HashSet::new(), HashSet::new()];
+    let mut takes: [HashSet<u64>; LANES.len()] = Default::default();
     // The functions whose result some caller reads.
-    let mut wanted: [HashSet<u64>; 2] = [HashSet::new(), HashSet::new()];
-    for lane in 0..2 {
+    let mut wanted: [HashSet<u64>; LANES.len()] = Default::default();
+    for lane in 0..LANES.len() {
         let mut handers: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut work: Vec<u64> = Vec::new();
         for (&entry, body) in bodies {
@@ -488,8 +482,10 @@ fn decide(bodies: &BTreeMap<u64, Body>) -> HashMap<u64, Option<Leftover>> {
         .filter(|&(entry, body)| {
             body.returns()
                 || wanted[0].contains(entry)
-                || (wanted[1].contains(entry)
-                    && body.left[1].iter().any(|&write| write != Write::Entry))
+                || (1..LANES.len()).any(|lane| {
+                    wanted[lane].contains(entry)
+                        && body.left[lane].iter().any(|&write| write != Write::Entry)
+                })
         })
         .map(|(&entry, _)| entry)
         .collect();

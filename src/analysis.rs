@@ -5503,6 +5503,9 @@ fn is_xenon_save_helper(image: &Image, target: u64) -> bool {
     let Some(&first) = words.first() else {
         return false;
     };
+    if is_vector_save_helper(&words) {
+        return true;
+    }
     let (op, base, register) = (first >> 26, first >> 16 & 31, first >> 21 & 31);
     if !matches!((op, base), (62, 1) | (54 | 50, 12)) || register < 14 {
         return false;
@@ -5512,6 +5515,45 @@ fn is_xenon_save_helper(image: &Image, target: u64) -> bool {
         .all(|index| words.get(index as usize) == Some(&first.wrapping_add(index * (1 << 21 | 8))));
     let mut end = words.iter().skip(count as usize);
     run && (op != 62 || end.next() == Some(&STW_R12)) && end.next() == Some(&BLR)
+}
+
+/// `__savevmx_N` and `__restvmx_N`: `li r11,-D` and a store or load of
+/// vector register N at `r11 + r12`, for each register to v31 or v127.
+fn is_vector_save_helper(words: &[u32]) -> bool {
+    let row = |pair: &[u32]| {
+        let &[offset, access] = pair else {
+            return None;
+        };
+        let instruction = crate::power::decode::decode_xenon(access, 0)?;
+        let Some(crate::power::decode::Op::V(register)) = instruction.operands().first() else {
+            return None;
+        };
+        let known = matches!(instruction.mnemonic, "lvx" | "lvx128" | "stvx" | "stvx128");
+        // rA is r11 and rB r12.
+        (known && offset >> 16 == 0x3960 && access >> 11 & 0x3ff == 11 << 5 | 12).then_some((
+            instruction.mnemonic,
+            *register,
+            offset as u16 as i16,
+        ))
+    };
+    let Some(first) = words.get(..2).and_then(row) else {
+        return false;
+    };
+    let last = if first.1 < 32 { 31 } else { 127 };
+    // Only the start of a long run was read.
+    words.chunks(2).enumerate().all(|(index, pair)| {
+        let register = usize::from(first.1) + index;
+        if register > last {
+            return index > 0 && (register > last + 1 || pair[0] == 0x4e80_0020);
+        }
+        pair.len() < 2
+            || row(pair)
+                == Some((
+                    first.0,
+                    register as u8,
+                    first.2.wrapping_add(16 * index as i16),
+                ))
+    })
 }
 
 /// Turn each call of an Xbox 360 register save helper into an instruction

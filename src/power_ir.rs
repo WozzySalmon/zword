@@ -29,8 +29,8 @@
 use crate::analysis::{Block, InstructionRecord};
 use crate::ir::{
     BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
-    InstructionIr, LiftStatus, Location, MipsPredicate, PowerFloatOp, RegisterSlice,
-    SelectCondition, Value, opaque,
+    InstructionIr, LiftStatus, Location, MipsPredicate, PowerFloatOp, PowerVectorKind,
+    PowerVectorOp, RegisterSlice, SelectCondition, Value, opaque,
 };
 use crate::power::{Insn, Op, Variant, decode::decode_with_gekko as decode_words, record_words};
 
@@ -677,6 +677,7 @@ impl Lifter<'_> {
                     ..
                 } => written.push(slice.root.as_str()),
                 Effect::Write { .. }
+                | Effect::StoreAligned { .. }
                 | Effect::StoreWords32 { .. }
                 | Effect::Nop
                 | Effect::RiscvBranch { .. } => {}
@@ -745,7 +746,7 @@ impl Lifter<'_> {
             return self.gekko_ps(word, instruction);
         }
         if self.variant == Variant::Xenon
-            && let Some(lifted) = xenon_vector(instruction)
+            && let Some(lifted) = self.xenon_vector(word, instruction)
         {
             return lifted;
         }
@@ -2167,10 +2168,16 @@ impl Lifter<'_> {
                 reg(self.names.ctr, 0, self.names.bits),
                 self.read(t),
             )]),
-            // `mfocrf` moves one field; Xenon leaves the others as they are.
             "mfcr" | "mfocrf" => {
+                // `mfocrf` moves one field and leaves the other bits
+                // undefined; the Xbox 360's compiler reads a vector
+                // compare's `cr6` with it. They are taken as zeros.
+                let fields = (word >> 12) & 255;
+                let one =
+                    self.variant == Variant::Xenon && m == "mfocrf" && fields.is_power_of_two();
+                let moved = |bit: &u8| !one || fields & (0x80 >> (bit / 4)) != 0;
                 // CR bit n is bit 31-n of the 32-bit image.
-                let value = (0..32_u8).fold(constant(0, 32), |acc, bit| {
+                let value = (0..32_u8).filter(moved).fold(constant(0, 32), |acc, bit| {
                     let placed = binary(
                         BinaryOp::ShiftLeft,
                         extend(read_loc(Self::cr_bit(bit)), 32, false),
@@ -2506,33 +2513,100 @@ impl Lifter<'_> {
     }
 }
 
-/// A vector (VMX, VMX128) instruction of the Xbox 360: not modeled, but what
-/// it may change is known, the vector register it names first, memory for a
-/// store, and `cr6` for a recording compare. `None` for other instructions.
-fn xenon_vector(instruction: &Insn) -> Option<Lifted> {
-    let Some(Op::V(target)) = instruction.ops[..usize::from(instruction.count)].first() else {
-        return None;
-    };
-    let store = instruction.mnemonic.starts_with("stv");
-    let mut registers = Vec::new();
-    if !store {
-        registers.push(format!("ppc_v{target}"));
-    }
-    if instruction.rc {
-        registers.extend(CR_BITS[24..28].iter().map(|bit| (*bit).to_owned()));
-    }
-    let operands: Vec<String> = instruction.ops[..usize::from(instruction.count)]
-        .iter()
-        .map(|operand| match operand {
-            Op::V(register) => format!("v{register}"),
-            Op::R(register) => format!("r{register}"),
-            Op::Imm(value) => value.to_string(),
-            _ => String::new(),
-        })
-        .collect();
-    Some(Some((
-        LiftStatus::Partial,
-        vec![Effect::BoundedOpaque {
+impl Lifter<'_> {
+    /// A vector (VMX, VMX128) instruction of the Xbox 360. One that is not
+    /// modeled changes at most the vector register it names first, memory
+    /// for a store, and `cr6` for a recording compare. `None` for other
+    /// instructions.
+    fn xenon_vector(&self, word: u32, instruction: &Insn) -> Option<Lifted> {
+        use PowerVectorKind as K;
+        let Some(Op::V(target)) = instruction.operands().first() else {
+            return None;
+        };
+        let destination = vector(*target);
+        let name = instruction.mnemonic;
+        let base = name.strip_suffix("128").unwrap_or(name);
+        // The `l` forms also hint that the line is not needed again.
+        let base = match base {
+            "lvxl" | "stvxl" | "lvlxl" | "lvrxl" | "stvlxl" | "stvrxl" => &base[..base.len() - 1],
+            _ => base,
+        };
+        let address = || self.indexed(ra(word), rb(word));
+        let place = || Value::Address {
+            address: address(),
+            bits: 64,
+        };
+        let swapped = |value, bits| Value::ByteSwap {
+            value: Box::new(value),
+            bits,
+            lane_bits: bits,
+        };
+        let load = |value| Some(exact(vec![write_loc(destination.clone(), value)]));
+        let store = |value, bits| {
+            let value = if bits > 8 {
+                swapped(value, bits)
+            } else {
+                value
+            };
+            Some(exact(vec![Effect::StoreAligned {
+                address: address(),
+                bits,
+                value,
+            }]))
+        };
+        let source = || read_loc(destination.clone());
+        let modeled = match base {
+            "lvx" => load(vector_op(K::Lvx, &[], vec![place()])),
+            "lvlx" => load(vector_op(K::Lvlx, &[], vec![place()])),
+            "lvrx" => load(vector_op(K::Lvrx, &[], vec![place()])),
+            "lvsl" => load(vector_op(K::Lvsl, &[], vec![place()])),
+            "lvsr" => load(vector_op(K::Lvsr, &[], vec![place()])),
+            "stvx" => store(source(), 128),
+            "stvlx" => store(vector_op(K::Stvlx, &[], vec![source(), place()]), 128),
+            "stvrx" => store(vector_op(K::Stvrx, &[], vec![source(), place()]), 128),
+            "stvebx" => store(vector_op(K::Stvebx, &[], vec![source(), place()]), 8),
+            "stvehx" => store(vector_op(K::Stvehx, &[], vec![source(), place()]), 16),
+            "stvewx" => store(vector_op(K::Stvewx, &[], vec![source(), place()]), 32),
+            _ => vector_value(instruction).map(|value| {
+                let mut effects = Vec::new();
+                if instruction.rc {
+                    // `cr6`: every lane true, 0, no lane true, 0. The bounds
+                    // compare's result is never all ones.
+                    let lanes = |kind| vector_op(kind, &[], vec![value.clone()]);
+                    let every = if base == "vcmpbfp" {
+                        constant(0, 1)
+                    } else {
+                        lanes(K::AllLanes)
+                    };
+                    let none = lanes(K::NoLanes);
+                    for (bit, value) in [every, constant(0, 1), none, constant(0, 1)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        effects.push(write_loc(Self::cr_bit(24 + bit as u8), value));
+                    }
+                }
+                effects.push(write_loc(destination.clone(), value));
+                exact(effects)
+            }),
+        };
+        if modeled.is_some() {
+            return modeled;
+        }
+        let store = base.starts_with("stv");
+        let mut registers = Vec::new();
+        if !store {
+            registers.push(format!("ppc_v{target}"));
+        }
+        if instruction.rc {
+            registers.extend(CR_BITS[24..28].iter().map(|bit| (*bit).to_owned()));
+        }
+        let operands: Vec<String> = instruction
+            .operands()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        Some(partial(vec![Effect::BoundedOpaque {
             reason: format!(
                 "VMX: {} {}",
                 full_mnemonic(instruction),
@@ -2543,8 +2617,119 @@ fn xenon_vector(instruction: &Insn) -> Option<Lifted> {
             flags: false,
             direction_flag: false,
             memory: store,
-        }],
-    )))
+        }]))
+    }
+}
+
+/// A vector register of the Xbox 360, `v0` to `v127`.
+fn vector(register: u8) -> Location {
+    reg(&format!("ppc_v{register}"), 0, 128)
+}
+
+/// Whether `root` is a vector register root of the Xbox 360.
+pub(crate) fn is_vector_root(root: &str) -> bool {
+    root.strip_prefix("ppc_v")
+        .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether an instruction word of the Xbox 360 reads and writes vector
+/// register `register`.
+pub(crate) fn vector_register_use(word: u32, register: u8) -> (bool, bool) {
+    let Some(instruction) = crate::power::decode::decode_xenon(word, 0) else {
+        return (false, false);
+    };
+    let Some((Op::V(target), sources)) = instruction.operands().split_first() else {
+        return (false, false);
+    };
+    let name = instruction.mnemonic;
+    let store = name.starts_with("stv");
+    let changes = matches!(
+        name,
+        "vmaddfp128" | "vmaddcfp128" | "vnmsubfp128" | "vsel128" | "vrlimi128" | "vpkd3d128"
+    );
+    let hit = *target == register;
+    (
+        sources.contains(&Op::V(register)) || (hit && (store || changes)),
+        hit && !store,
+    )
+}
+
+fn vector_op(kind: PowerVectorKind, immediates: &[i64], operands: Vec<Value>) -> Value {
+    let mut op = PowerVectorOp::from(kind);
+    for (slot, &immediate) in op.immediates.iter_mut().zip(immediates) {
+        *slot = immediate as i8;
+    }
+    Value::PowerVector { op, operands }
+}
+
+/// The value of a computing vector instruction, with the operands in the
+/// order of the SDK's intrinsic.
+fn vector_value(instruction: &Insn) -> Option<Value> {
+    use PowerVectorKind as K;
+    let name = instruction.mnemonic;
+    let mut vectors = Vec::new();
+    let mut immediates = Vec::new();
+    for operand in instruction.operands() {
+        match *operand {
+            Op::V(register) => vectors.push(register),
+            Op::Imm(value) => immediates.push(value),
+            _ => return None,
+        }
+    }
+    let (&target, sources) = vectors.split_first()?;
+    let mut sources = sources.to_vec();
+    let kind = match name {
+        "vmr" | "vor" | "vor128" if sources.iter().all(|&source| source == sources[0]) => {
+            return Some(read_loc(vector(sources[0])));
+        }
+        // All zeros, however made, is the splat of 0.
+        "vxor" | "vxor128" if sources[0] == sources[1] => {
+            return Some(vector_op(K::Vspltisw, &[0], Vec::new()));
+        }
+        "vspltisb" | "vspltish" | "vspltisw" | "vspltisw128" if immediates == [0] => {
+            return Some(vector_op(K::Vspltisw, &[0], Vec::new()));
+        }
+        "vnot" => {
+            sources.push(sources[0]);
+            K::Vnor
+        }
+        // The destination is the addend, the mask or the vector changed.
+        "vmaddfp128" | "vnmsubfp128" | "vsel128" => {
+            sources.push(target);
+            K::computing(name)?
+        }
+        "vmaddcfp128" => {
+            sources.insert(1, target);
+            K::Vmaddfp
+        }
+        "vrlimi128" | "vpkd3d128" => {
+            sources.insert(0, target);
+            K::computing(name)?
+        }
+        // VMX128's form names a source register it does not use.
+        "vspltisw128" => {
+            sources.clear();
+            K::Vspltisw
+        }
+        "vupkd3d128" => {
+            // The format is the upper three bits.
+            if immediates[0] & 3 != 0 {
+                return None;
+            }
+            immediates[0] >>= 2;
+            K::Vupkd3d
+        }
+        _ => K::computing(name)?,
+    };
+    let operands = sources
+        .into_iter()
+        .map(|source| read_loc(vector(source)))
+        .collect();
+    let op = vector_op(kind, &immediates, operands);
+    matches!(&op, Value::PowerVector { op, operands }
+        if operands.len() == op.operand_bits().len()
+            && immediates.len() == op.immediates().len())
+    .then_some(op)
 }
 
 /// The mnemonic as printed, with its `o` and `.` suffixes.

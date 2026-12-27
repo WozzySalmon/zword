@@ -28,6 +28,9 @@ pub use aarch64_intrinsic::{
     Aarch64IntrinsicOp, Aarch64Permute, Aarch64Reduction, Aarch64VectorCompare,
 };
 pub(crate) use aarch64_system_ir::TINDEX;
+#[path = "power_vector.rs"]
+pub(crate) mod power_vector;
+pub use power_vector::{PowerVectorKind, PowerVectorOp};
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
 mod mips_delay;
@@ -1194,6 +1197,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || root.starts_with("r5900_r")
         || root.starts_with("r5900_vf")
         || root == "r5900_vu_acc"
+        || crate::power_ir::is_vector_root(root)
         || aarch64_vector_index(root).is_some()
     {
         128
@@ -1450,6 +1454,12 @@ pub enum Value {
     /// operation names for it, and the result has `op.result_bits()` bits.
     Aarch64Intrinsic {
         op: Aarch64IntrinsicOp,
+        operands: Vec<Value>,
+    },
+    /// A vector operation of the Xbox 360 processor (see `power_vector`).
+    /// The kinds that read memory do so at their last operand, an address.
+    PowerVector {
+        op: PowerVectorOp,
         operands: Vec<Value>,
     },
     /// Evaluate both inputs in the pre-instruction state, then return the
@@ -2121,6 +2131,10 @@ impl CallConvention {
     }
 
     pub(crate) fn preserves_register(self, root: &str) -> bool {
+        // The Xbox 360 keeps v14 to v31 and v64 to v127.
+        if self == Self::Xbox360 && crate::power_ir::is_vector_root(root) {
+            return matches!(root["ppc_v".len()..].parse(), Ok(14..=31 | 64..=127_u8));
+        }
         match self {
             Self::M68kGcc => matches!(
                 root,
@@ -3873,6 +3887,13 @@ pub enum Effect {
         op: R5900UnalignedOp,
         address: EffectiveAddress,
         register: u8,
+    },
+    /// A little-endian store of the low `bits` bits of `value` to the address
+    /// rounded down to a multiple of their size: a PowerPC vector access.
+    StoreAligned {
+        address: EffectiveAddress,
+        bits: u16,
+        value: Value,
     },
     /// Store consecutive little-endian 32-bit words from pre-instruction
     /// values, adding four to the 32-bit address after each word. Models a

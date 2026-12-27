@@ -984,6 +984,7 @@ impl<'a> Cx<'a> {
         matches!(
             self.function.intrinsics.get(name as usize),
             Some(IntrinsicDef::Value { op }) if !matches!(op, ValueOp::LoadLanes { .. })
+                && !matches!(op, ValueOp::PowerVector { op } if op.reads_memory())
         )
     }
 

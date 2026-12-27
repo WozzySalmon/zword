@@ -181,7 +181,7 @@ struct Callees(Image, CallerIndex);
 impl CalleeSource for Callees {
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         resolve_reads(address, |entry| analyze(&self.0, entry, convention))
-            .map(|mask| mask & 0xffff)
+            .map(|mask| mask & !0x00ff_0000)
     }
 
     fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
@@ -295,4 +295,210 @@ fn xbox_360_vector_instructions_are_named() {
             .collect();
         assert_eq!(vectors, registers, "{name}");
     }
+}
+
+/// Code the Xbox 360 SDK's compiler makes of the source beside it.
+#[test]
+fn xbox_360_vector_code_prints_as_the_sdks_intrinsics() {
+    // XMVECTOR XMLoadFloat3(const XMFLOAT3 *p)
+    const LOAD3: u32 = TEXT;
+    // void f(XMFLOAT3 *p, XMVECTOR v) { XMStoreFloat3(p, v); }
+    const STORE3: u32 = TEXT + 0x40;
+    // int f(XMVECTOR a, XMVECTOR b) { return XMVector4EqualR(a, b); }
+    const EQUAL: u32 = TEXT + 0x80;
+    // XMVECTOR f(XMVECTOR a, int b, XMVECTOR c, float d, int e)
+    // { sink(b, e, 0, 0, 0, 0, 0, 0); return __vaddfp(a, a); }
+    const KEEPS: u32 = TEXT + 0xa0;
+    const SINK: u32 = TEXT + 0x100;
+    // int f(XMVECTOR a, XMVECTOR b) { return XMVector4Equal(a, b) ? 5 : 7; }
+    const TEST: u32 = TEXT + 0x160;
+    // float f(const XMVECTOR *p, const float *q): the unaligned load, a
+    // slot of the frame and an element of it.
+    const FRAME: u32 = TEXT + 0x120;
+    let code = [
+        (
+            LOAD3,
+            vec![
+                0x3960_000c, // li r11, 12
+                0x7da0_1c0e, // lvlx v13, 0, r3
+                0x7c03_5c4e, // lvrx v0, r3, r11
+                0x1000_012c, // vsldoi v0, v0, v0, 4
+                0x102d_0484, // vor v1, v13, v0
+                BLR,
+            ],
+        ),
+        (
+            STORE3,
+            vec![
+                0x1000_0a8c, // vspltw v0, v1, 0
+                0x11a1_0a8c, // vspltw v13, v1, 1
+                0x3960_0004, // li r11, 4
+                0x1182_0a8c, // vspltw v12, v1, 2
+                0x3940_0008, // li r10, 8
+                0x7c00_198e, // stvewx v0, 0, r3
+                0x7da3_598e, // stvewx v13, r3, r11
+                0x7d83_518e, // stvewx v12, r3, r10
+                BLR,
+            ],
+        ),
+        // vcmpeqfp. v0, v1, v2; mfocrf r3, cr6; blr
+        (EQUAL, vec![0x1001_14c6, 0x7c70_2026, BLR]),
+        (
+            KEEPS,
+            vec![
+                0x7d88_02a6,                       // mflr r12
+                0x9181_fff8,                       // stw r12, -8(r1)
+                0x3980_ffe0,                       // li r12, -32
+                0x13e1_61cf,                       // stvx128 v127, r1, r12
+                0x9421_ff90,                       // stwu r1, -112(r1)
+                0x7ca4_2b78,                       // mr r4, r5
+                0x17e1_0adc,                       // vor128 v127, v1, v1
+                branch(KEEPS + 7 * 4, SINK, true), // bl sink
+                0x143f_fc33,                       // vaddfp128 v1, v127, v127
+                0x3821_0070,                       // addi r1, r1, 112
+                0x8181_fff8,                       // lwz r12, -8(r1)
+                0x7d88_03a6,                       // mtlr r12
+                0x3800_ffe0,                       // li r0, -32
+                0x13e1_00cf,                       // lvx128 v127, r1, r0
+                BLR,
+            ],
+        ),
+        (
+            TEST,
+            vec![
+                0x1001_14c6, // vcmpeqfp. v0, v1, v2
+                0x7d70_2026, // mfocrf r11, cr6
+                0x556b_0631, // rlwinm. r11, r11, 0, 24, 24
+                0x3860_0005, // li r3, 5
+                0x4c82_0020, // bnelr
+                0x3860_0007, // li r3, 7
+                BLR,
+            ],
+        ),
+        (SINK, vec![0x3d60_8200, 0x906b_2000, 0x908b_2004, BLR]),
+        (
+            FRAME,
+            vec![
+                0x3960_0010, // li r11, 16
+                0x7da0_240e, // lvlx v13, 0, r4
+                0x7c04_5c4e, // lvrx v0, r4, r11
+                0x100d_0484, // vor v0, v13, v0
+                0x1180_18c3, // lvx128 v12, 0, r3
+                0x1000_600a, // vaddfp v0, v0, v12
+                0x3941_fff0, // addi r10, r1, -16
+                0x7c00_51ce, // stvx v0, 0, r10
+                0xc021_fff4, // lfs f1, -12(r1)
+                BLR,
+            ],
+        ),
+    ];
+    let rows: Vec<(u32, u32)> = code
+        .iter()
+        .map(|(start, words)| (*start, words.len() as u32))
+        .collect();
+    let image = image("vectors", &rows, &[], &code);
+    let index = CallerIndex::build(&image).expect("a caller index");
+    let callees = Callees(image, index);
+    let shows = |entry: u32, wanted: &[&str]| {
+        let text = printed(&callees, entry);
+        assert!(!text.contains("__opaque"), "{text}");
+        for part in wanted {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        text
+    };
+    shows(
+        LOAD3,
+        &[
+            "uint128_t sub_82010000(uint64_t ppc_r3) {",
+            "return XMLoadFloat3(ppc_r3);",
+        ],
+    );
+    shows(
+        STORE3,
+        &[
+            "void sub_82010040(uint64_t ppc_r3, uint128_t ppc_v1) {",
+            "__stvewx(__vspltw(ppc_v1, 0), ppc_r3);",
+            "__stvewx(__vspltw(ppc_v1, 1), ppc_r3 + 4);",
+            "__stvewx(__vspltw(ppc_v1, 2), ppc_r3 + 8);",
+        ],
+    );
+    let text = shows(
+        EQUAL,
+        &[
+            "(uint128_t ppc_v1, uint128_t ppc_v2) {",
+            "__vcmpeqfp(ppc_v1, ppc_v2)",
+            "__all_lanes(",
+            "__no_lanes(",
+        ],
+    );
+    assert!(!text.contains("ppc_cr"), "{text}");
+    let text = shows(
+        TEST,
+        &[
+            "__all_lanes(__vcmpeqfp(ppc_v1, ppc_v2))",
+            "return 5;",
+            "return 7;",
+        ],
+    );
+    assert!(!text.contains("<<") && !text.contains("0x80"), "{text}");
+    // The save of v127 is not shown, and the vector is the result.
+    let text = shows(
+        KEEPS,
+        &[
+            "uint128_t sub_820100a0(",
+            "return __vaddfp(ppc_v1, ppc_v1);",
+        ],
+    );
+    assert!(
+        !text.contains("ppc_v127 ") && !text.contains("ppc_v127;"),
+        "{text}"
+    );
+    shows(
+        FRAME,
+        &["__vaddfp(*(uint128_t*)ppc_r4, __lvx(ppc_r3))", "return"],
+    );
+}
+
+/// `__savevmx_N` and `__restvmx_N` are no calls.
+#[test]
+fn xbox_360_vector_save_helpers_are_not_shown() {
+    let helper = |access: u32| -> Vec<u32> {
+        // v126 and v127 at r11 + r12.
+        vec![
+            0x3960_ffe0,
+            access | 30 << 21 | 0xc,
+            0x3960_fff0,
+            access | 31 << 21 | 0xc,
+            BLR,
+        ]
+    };
+    let (save, restore, user) = (TEXT, TEXT + 0x40, TEXT + 0x80);
+    let code = [
+        (save, helper(0x100b_61c3)),
+        (restore, helper(0x100b_60c3)),
+        (
+            user,
+            vec![
+                0x7d88_02a6,                      // mflr r12
+                0x9181_fff8,                      // stw r12, -8(r1)
+                0x3981_fff0,                      // addi r12, r1, -16
+                branch(user + 12, save, true),    // bl __savevmx_126
+                0x9421_ff90,                      // stwu r1, -0x70(r1)
+                0x3860_0005,                      // li r3, 5
+                0x3821_0070,                      // addi r1, r1, 0x70
+                0x3981_fff0,                      // addi r12, r1, -16
+                branch(user + 32, restore, true), // bl __restvmx_126
+                0x8181_fff8,                      // lwz r12, -8(r1)
+                0x7d88_03a6,                      // mtlr r12
+                BLR,
+            ],
+        ),
+    ];
+    let image = image("vector-saves", &[(user, 12)], &[], &code);
+    let index = CallerIndex::build(&image).expect("a caller index");
+    let text = printed(&Callees(image, index), user);
+    // The function's own name alone.
+    assert_eq!(text.matches("sub_").count(), 1, "{text}");
+    assert!(text.contains("return 5;"), "{text}");
 }

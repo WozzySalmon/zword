@@ -979,6 +979,12 @@ fn effect_access(
                 access.writes = Writes::One(register(&r5900_gpr_slice(*gpr, 128).root));
             }
         }
+        Effect::StoreAligned { address, value, .. } => {
+            address_reads(address, &mut access.reads);
+            value_reads([value], &mut access.reads, remaining_nodes)?;
+            access.reads.insert(Variable::Memory);
+            access.writes = Writes::One(Variable::Memory);
+        }
         Effect::StoreWords32 { address, values } => {
             // ARM32 VFP register lists can store up to 32 words.
             let max_words = if schema_version >= ARM32_TRANSFERS_IR_SCHEMA_VERSION {
@@ -1814,6 +1820,12 @@ fn value_reads_each<'a>(
             },
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            Value::PowerVector { op, operands } => {
+                if op.reads_memory() {
+                    each(Read::Variable(Variable::Memory));
+                }
+                pending.extend(operands);
+            }
             Value::ReadMemoryLanes {
                 address,
                 bits,

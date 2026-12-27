@@ -125,6 +125,9 @@ pub const NO_ARGUMENTS: u32 = 1 << 31;
 /// floating-point argument register (`f1`, `$f12`). The integer registers
 /// take the bits below.
 const CONSOLE_FLOATS: u32 = 16;
+/// The bit of the first vector argument register (Xbox 360).
+pub(crate) const CONSOLE_VECTORS: u32 = 24;
+const FLOAT_READS: u32 = 0xff << CONSOLE_FLOATS;
 const INTEGER_READS: u32 = (1 << CONSOLE_FLOATS) - 1;
 
 impl BodyReads {
@@ -218,8 +221,10 @@ pub fn body_reads(
     );
     if console {
         let floats = ssa_build::console_float_arguments(convention, function.source_schema_version);
-        for (index, root) in floats.iter().enumerate() {
-            let bit = 1 << (CONSOLE_FLOATS + index as u32);
+        let vectors = ssa_build::console_vector_arguments(convention);
+        let floats = (CONSOLE_FLOATS..).zip(floats);
+        for (bit, root) in floats.chain((CONSOLE_VECTORS..).zip(vectors)) {
+            let bit = 1 << bit;
             match var_of(root) {
                 Some(var) => {
                     bit_of.insert(var, bit);
@@ -1489,7 +1494,9 @@ fn plain_reads(
         && (ir.partial_count == 0
             || (convention == CallConvention::R5900Eabi64 && r5900_read_whole(ir)))
         && !build.function.vars.iter().any(|var| {
-            matches!(&var.variable, Variable::Register { root } if floats.contains(&root.as_str()))
+            matches!(&var.variable, Variable::Register { root }
+                if floats.contains(&root.as_str())
+                    || ssa_build::console_vector_arguments(convention).contains(&root.as_str()))
         });
     reads.exact = complete && lifted && !reads_may_escape(&build.function, convention, tail_jumps);
     if let Some(proof) = proof
@@ -2734,7 +2741,8 @@ impl StoredReads {
             convention,
             CallConvention::Ppc32Sysv | CallConvention::Xbox360 | CallConvention::R5900Eabi64
         ) {
-            return Some(mask & INTEGER_READS);
+            // The vector registers an Xbox 360 function reads keep their bits.
+            return Some(mask & !FLOAT_READS);
         }
         Some(mask)
     }
@@ -2999,7 +3007,8 @@ pub fn resolve_reads_with(
             };
             mask = reads.direct
                 | unbroken(mask & INTEGER_READS)
-                | unbroken(mask >> CONSOLE_FLOATS) << CONSOLE_FLOATS;
+                | unbroken((mask & FLOAT_READS) >> CONSOLE_FLOATS) << CONSOLE_FLOATS
+                | unbroken(mask >> CONSOLE_VECTORS) << CONSOLE_VECTORS;
         }
         Some(mask)
     }

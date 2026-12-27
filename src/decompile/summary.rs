@@ -655,6 +655,28 @@ pub fn summarize(
                 }
             }
         }
+        // The Xbox 360's vector parameters, up to the last one the body reads.
+        let vectors = super::ssa_build::console_vector_arguments(convention);
+        let taken: Vec<Option<VarId>> = vectors.iter().map(|root| float_var(root, false)).collect();
+        let last = taken.iter().rposition(Option::is_some);
+        for (root, var) in vectors
+            .iter()
+            .zip(taken)
+            .take(last.map_or(0, |last| last + 1))
+        {
+            params.push(Param {
+                place: ParamPlace::Register(
+                    var.or_else(|| register(function, root))
+                        .unwrap_or(VarId::MAX),
+                ),
+                name: (*root).to_owned(),
+                confidence: if var.is_some() {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                },
+            });
+        }
         // Stack parameters: slots above the incoming base that the body
         // loads and never stores. They follow a full set of register
         // parameters, which the heuristic adds at low confidence.

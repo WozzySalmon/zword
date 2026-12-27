@@ -189,6 +189,7 @@ pub mod tokens;
 pub mod unwind_parts;
 #[cfg(test)]
 mod use_types_tests;
+pub(crate) mod vectors;
 #[cfg(test)]
 mod wide_operand_text_tests;
 mod x87;
@@ -965,6 +966,19 @@ fn render_instructions(
                     assignment(
                         binding,
                         format!("r5900_{}({memory}, {address}, {value})", op.name()),
+                    )
+                }
+                Effect::StoreAligned {
+                    address,
+                    bits,
+                    value,
+                } => {
+                    let memory = expression.read(&Variable::Memory);
+                    let address = expression.address(address);
+                    let value = expression.value(value);
+                    assignment(
+                        binding,
+                        format!("store_aligned{bits}({memory}, {address}, {value})"),
                     )
                 }
                 Effect::StoreWords32 { address, values } => {
@@ -2253,6 +2267,15 @@ impl Expression<'_> {
                 let operands: Vec<String> =
                     operands.iter().map(|operand| self.value(operand)).collect();
                 format!("aarch64_{}({})", op.name(), operands.join(", "))
+            }
+            Value::PowerVector { op, operands } => {
+                let mut arguments = Vec::new();
+                if op.reads_memory() {
+                    arguments.push(self.read(&Variable::Memory));
+                }
+                arguments.extend(operands.iter().map(|operand| self.value(operand)));
+                arguments.extend(op.immediates().iter().map(ToString::to_string));
+                format!("{}({})", op.name(), arguments.join(", "))
             }
             Value::Aarch64Aes {
                 op,

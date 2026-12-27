@@ -170,6 +170,15 @@ impl<'a> Resolver<'a> {
                     access.width_bits = (bytes * 8) as u16;
                 }
             }
+            // On an aligned address, as every one of the frame is.
+            Effect::StoreAligned {
+                address,
+                bits,
+                value,
+            } => {
+                self.observe_value(value, binding, &mut accesses);
+                self.observe(address, binding, *bits, Write, 1, &mut accesses);
+            }
             Effect::StoreWords32 { address, values } => {
                 for value in values {
                     self.observe_value(value, binding, &mut accesses);
@@ -298,7 +307,7 @@ impl<'a> Resolver<'a> {
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);
             }
-            Value::Aarch64Intrinsic { operands, .. } => {
+            Value::Aarch64Intrinsic { operands, .. } | Value::PowerVector { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, accesses);
                 }

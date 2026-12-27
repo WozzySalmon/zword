@@ -1069,6 +1069,7 @@ impl Machine {
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::PowerVector { op, .. } => op.result_bits(),
             Value::PackedBinary {
                 op: PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs,
                 bits,
@@ -1940,6 +1941,7 @@ impl Machine {
                         .iter()
                         .chain(carried_result)
                         .chain(float_arguments)
+                        .chain(super::ssa_build::console_vector_arguments(*convention))
                         .map(|root| {
                             let value = if after_slot {
                                 staged
@@ -2738,6 +2740,14 @@ fn value_op(
         }),
         ValueOp::Aarch64Aes { op } => aarch64_aes(*op, operands, bits)?,
         ValueOp::Aarch64Intrinsic { op } => aarch64_intrinsic(*op, operands)?,
+        ValueOp::PowerVector { op } if !op.reads_memory() => {
+            let values: Option<Vec<u128>> = operands.iter().map(|&(value, _)| value).collect();
+            match values.map(|values| crate::ir::power_vector::evaluate(*op, &values)) {
+                None => None,
+                Some(Some(value)) => Some(value),
+                Some(None) => return unmodeled("PowerPC vector operation"),
+            }
+        }
         ValueOp::PackedBinary {
             op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
             lane_bits,

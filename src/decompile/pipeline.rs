@@ -2207,6 +2207,12 @@ fn native_forked(
                     profile.has_float_slices(),
                 )
             });
+            if simplify.is_some() {
+                super::vectors::run(
+                    &mut function,
+                    calls::function_convention(&ir, side.as_ref()),
+                );
+            }
             // Bit 101: a jump in a block simplification proved never to
             // run has no continuation to resolve.
             if simplify.is_some() && profile.has_mixed_tail_jumps() {

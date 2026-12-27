@@ -427,6 +427,9 @@ pub enum ValueOp {
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
     Aarch64Intrinsic { op: Aarch64IntrinsicOp },
+    /// `Value::PowerVector`: arguments are the memory state for the kinds
+    /// that read memory, then the operands in order.
+    PowerVector { op: crate::ir::PowerVectorOp },
     /// `Value::ReadMemoryLanes`: arguments are the memory state and address.
     LoadLanes { lane_bits: u16 },
     /// An `Effect::Arm32Float` other than `TransferFlags` (IR schema 61):
@@ -1117,6 +1120,9 @@ impl Function {
                 Some(IntrinsicDef::Value {
                     op: ValueOp::LoadLanes { .. },
                 }) => args.get(1).map(|&addr| (addr, bytes)),
+                Some(IntrinsicDef::Value {
+                    op: ValueOp::PowerVector { op },
+                }) if op.reads_memory() => args.last().map(|&addr| (addr, 16)),
                 _ => None,
             },
             _ => None,

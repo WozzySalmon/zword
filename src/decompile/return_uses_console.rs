@@ -33,7 +33,9 @@ const RESULT: u8 = 1;
 const RESULT_HIGH: u8 = 2;
 /// The floating-point result register (`$f0`, `f1`).
 const FLOAT: u8 = 4;
-const LIVE_ALL: u8 = RESULT | RESULT_HIGH | FLOAT;
+/// The vector result register of the Xbox 360 (`v1`).
+const VECTOR: u8 = 8;
+const LIVE_ALL: u8 = RESULT | RESULT_HIGH | FLOAT | VECTOR;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Isa {
@@ -295,8 +297,23 @@ impl ConsoleIndex {
 
     /// Whether an Xbox 360 helper that stores a run of preserved registers
     /// for its caller starts at `address` (`std rN,-D(r1)`, `stfd` or `lfd
-    /// fN,-D(r12)`).
+    /// fN,-D(r12)`, `li r11,-D` before `stvx` or `lvx vN,r11,r12`).
     fn saves_registers(&self, address: u64) -> bool {
+        if self.isa == Isa::Xenon
+            && self
+                .word_at(address)
+                .is_some_and(|word| word >> 16 == 0x3960)
+            && self.word_at(address + 4).is_some_and(|word| {
+                word >> 11 & 0x3ff == 11 << 5 | 12
+                    && match word >> 26 {
+                        4 => matches!(word & 0x7f3, 0x0c3 | 0x1c3),
+                        31 => matches!(word & 0x7ff, 206 | 462),
+                        _ => false,
+                    }
+            })
+        {
+            return true;
+        }
         self.isa == Isa::Xenon
             && self.word_at(address).is_some_and(|word| {
                 word >> 21 & 31 >= 14
@@ -550,8 +567,18 @@ fn ppc_gprs_from(first: u32) -> u8 {
 }
 
 /// Xbox 360 code: the 32-bit instructions, the 64-bit ones, and the vector
-/// ones, which touch no result register but as an address.
+/// ones.
 fn decode_xenon(pc: u64, word: u32) -> Step {
+    let mut step = decode_xenon_scalar(pc, word);
+    if matches!(word >> 26, 4..=6 | 31) {
+        let (reads, writes) = crate::power_ir::vector_register_use(word, 1);
+        step.reads |= if reads { VECTOR } else { 0 };
+        step.writes |= if writes { VECTOR } else { 0 };
+    }
+    step
+}
+
+fn decode_xenon_scalar(pc: u64, word: u32) -> Step {
     let (d, a, b) = (word >> 21 & 31, word >> 16 & 31, word >> 11 & 31);
     let gpr = ppc_gpr;
     let xo10 = word >> 1 & 0x3ff;

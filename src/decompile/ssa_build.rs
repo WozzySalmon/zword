@@ -230,6 +230,19 @@ pub(crate) const POWER_FLOAT_ARGUMENTS: [&str; 8] = [
     "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
 ];
 
+/// The vector argument registers of the Xbox 360 that are looked at. They
+/// use up no integer register.
+const XBOX_VECTOR_ARGUMENTS: [&str; 7] = [
+    "ppc_v1", "ppc_v2", "ppc_v3", "ppc_v4", "ppc_v5", "ppc_v6", "ppc_v7",
+];
+
+pub(crate) fn console_vector_arguments(convention: CallConvention) -> &'static [&'static str] {
+    match convention {
+        CallConvention::Xbox360 => &XBOX_VECTOR_ARGUMENTS,
+        _ => &[],
+    }
+}
+
 pub(crate) fn console_float_arguments(
     convention: CallConvention,
     schema_version: u32,
@@ -1872,6 +1885,21 @@ impl<S: Sink> Lower<'_, S> {
                     op.result_bits(),
                 )
             }
+            Value::PowerVector { op, operands } => {
+                let widths = op.operand_bits();
+                if operands.len() != widths.len() {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len() + 1);
+                if op.reads_memory() {
+                    args.push(self.memory()?.1);
+                }
+                for (operand, bits) in operands.iter().zip(widths) {
+                    let operand = self.value(operand, depth)?;
+                    args.push(self.fit(operand, bits)?);
+                }
+                self.value_op(ValueOp::PowerVector { op: *op }, &args, op.result_bits())
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -2634,6 +2662,26 @@ impl<S: Sink> Lower<'_, S> {
                     Ok(())
                 }
             }
+            Effect::StoreAligned {
+                address,
+                bits,
+                value,
+            } => {
+                if !matches!(bits, 8 | 16 | 32 | 128) {
+                    return Err(Stop::Malformed);
+                }
+                let value = self.value(value, 0)?;
+                let value = self.fit(value, *bits)?;
+                let at = self.address(address)?;
+                let at = if *bits == 8 {
+                    at
+                } else {
+                    let group = !u128::from(bits / 8 - 1) & mask(at.bits);
+                    let group = self.sink.constant(group, at.bits)?;
+                    self.binary(BinaryOp::And, at, group)?
+                };
+                self.store(at, value)
+            }
             Effect::StoreWords32 { address, values } => {
                 if !(1..=32).contains(&values.len())
                     || address.address_bits != 32
@@ -3061,6 +3109,15 @@ fn value_reads<'a>(
             Value::Aarch64Intrinsic { op, operands } => {
                 if !op.valid() || operands.len() != op.operand_bits().len() {
                     return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
+            Value::PowerVector { op, operands } => {
+                if operands.len() != op.operand_bits().len() {
+                    return Err(Stop::Malformed);
+                }
+                if op.reads_memory() {
+                    reads.insert(Variable::Memory);
                 }
                 pending.extend(operands.iter());
             }
@@ -4146,6 +4203,21 @@ const POWER_FPR_PRESERVED: &[&str] = &[
     "ppc_f30", "ppc_f31",
 ];
 
+/// The vector registers an Xbox 360 function keeps for its caller.
+static XBOX_VECTOR_PRESERVED: [&str; 82] = [
+    "ppc_v14", "ppc_v15", "ppc_v16", "ppc_v17", "ppc_v18", "ppc_v19", "ppc_v20", "ppc_v21",
+    "ppc_v22", "ppc_v23", "ppc_v24", "ppc_v25", "ppc_v26", "ppc_v27", "ppc_v28", "ppc_v29",
+    "ppc_v30", "ppc_v31", "ppc_v64", "ppc_v65", "ppc_v66", "ppc_v67", "ppc_v68", "ppc_v69",
+    "ppc_v70", "ppc_v71", "ppc_v72", "ppc_v73", "ppc_v74", "ppc_v75", "ppc_v76", "ppc_v77",
+    "ppc_v78", "ppc_v79", "ppc_v80", "ppc_v81", "ppc_v82", "ppc_v83", "ppc_v84", "ppc_v85",
+    "ppc_v86", "ppc_v87", "ppc_v88", "ppc_v89", "ppc_v90", "ppc_v91", "ppc_v92", "ppc_v93",
+    "ppc_v94", "ppc_v95", "ppc_v96", "ppc_v97", "ppc_v98", "ppc_v99", "ppc_v100", "ppc_v101",
+    "ppc_v102", "ppc_v103", "ppc_v104", "ppc_v105", "ppc_v106", "ppc_v107", "ppc_v108", "ppc_v109",
+    "ppc_v110", "ppc_v111", "ppc_v112", "ppc_v113", "ppc_v114", "ppc_v115", "ppc_v116", "ppc_v117",
+    "ppc_v118", "ppc_v119", "ppc_v120", "ppc_v121", "ppc_v122", "ppc_v123", "ppc_v124", "ppc_v125",
+    "ppc_v126", "ppc_v127",
+];
+
 const MIPS_PRESERVED: &[&str] = &[
     "mips_r16", "mips_r17", "mips_r18", "mips_r19", "mips_r20", "mips_r21", "mips_r22", "mips_r23",
     "mips_r29", "mips_r30",
@@ -4843,7 +4915,10 @@ impl<'a> Builder<'a> {
         // register the function itself touches.
         for (index, convention) in std::mem::take(&mut self.float_calls) {
             let plan = &mut self.plans[index as usize];
-            for root in console_float_arguments(convention, self.ir.schema_version) {
+            for root in console_float_arguments(convention, self.ir.schema_version)
+                .iter()
+                .chain(console_vector_arguments(convention))
+            {
                 if let Some(var) = self.vars.lookup_register(root)
                     && !plan.uses.contains(&var)
                 {
@@ -5175,6 +5250,14 @@ impl<'a> Builder<'a> {
                 // (`emit::returned_at`).
                 let power_float =
                     self.ir.schema_version >= crate::ir::POWER_FLOAT_IR_SCHEMA_VERSION;
+                // V1, the vector result register of the Xbox 360, before F1: a
+                // function that makes a vector returns that.
+                if power_float
+                    && kind == ReturnKind::Register
+                    && let Some(var) = lookup("ppc_v1")
+                {
+                    result.push((RetLoc::Vector(var), var));
+                }
                 if power_float
                     && kind == ReturnKind::Register
                     && let Some(var) = lookup("ppc_f1")
@@ -5213,7 +5296,17 @@ impl<'a> Builder<'a> {
                 } else {
                     &[]
                 };
-                for root in PRESERVED_CANDIDATES.iter().chain(mips).chain(power_fprs) {
+                let vectors: &[&str] = if power_float {
+                    &XBOX_VECTOR_PRESERVED
+                } else {
+                    &[]
+                };
+                for root in PRESERVED_CANDIDATES
+                    .iter()
+                    .chain(mips)
+                    .chain(power_fprs)
+                    .chain(vectors)
+                {
                     // A register some call in this function clobbers under
                     // its convention is not one this function preserves.
                     let preserved = STACK_POINTERS.contains(root)
@@ -6646,6 +6739,7 @@ impl Sink for Builder<'_> {
             .chain(carried.iter())
             .chain(float)
             .chain(console_float.iter())
+            .chain(console_vector_arguments(convention))
         {
             let Some(var) = self.vars.lookup_register(root) else {
                 continue;

@@ -1642,6 +1642,12 @@ impl Printer<'_> {
         origin: OriginId,
         assumption: Option<AssumptionId>,
     ) {
+        // The type says it all for an Xbox 360 vector.
+        if lane == FloatLane::Register
+            && self.summary.convention == Some(crate::ir::CallConvention::Xbox360)
+        {
+            return;
+        }
         line.text.push_str("/*");
         let name = match lane {
             FloatLane::Float => "float",
@@ -2789,6 +2795,16 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*v]);
                 }
             }
+            // A word of an Xbox 360 vector, by the SDK's field of it.
+            Op::Extract { lo, v }
+                if bits == 32
+                    && lo % 32 == 0
+                    && self.bits(*v) == 128
+                    && self.summary.convention == Some(crate::ir::CallConvention::Xbox360) =>
+            {
+                self.operand(line, *v, PRIMARY);
+                let _ = write!(line.text, ".u[{}]", 3 - lo / 32);
+            }
             Op::Extract { lo: 0, v } if self.arm32_s0 == Some(*v) => {
                 self.call_like(line, id, "zw_bits32", &[*v]);
             }
@@ -2985,7 +3001,7 @@ impl Printer<'_> {
                     };
                     self.token(line, &name, TokenKind::Param, value.origin, basis);
                 } else if bits > 8
-                    && is_standard(bits)
+                    && (is_standard(bits) || bits == 128)
                     && emit::big_endian_memory(self.summary.convention)
                 {
                     let name = format!("__load_le{bits}");
@@ -3035,6 +3051,12 @@ impl Printer<'_> {
                             op: super::hir::ValueOp::Aarch64Intrinsic { op },
                         }) => format!("__aarch64_{}", op.name()),
                         Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::PowerVector { op },
+                        }) => {
+                            self.power_vector(line, id, *op);
+                            return;
+                        }
+                        Some(IntrinsicDef::Value {
                             op: super::hir::ValueOp::PowerSingle { widen },
                         }) => if *widen {
                             "__ppc_single_to_double"
@@ -3070,6 +3092,30 @@ impl Printer<'_> {
                 Basis::Unknown,
             ),
         }
+    }
+
+    /// `__vaddfp(a, b)`: the SDK's intrinsic, immediates last.
+    fn power_vector(&mut self, line: &mut Line, id: ValueId, op: crate::ir::PowerVectorOp) {
+        use crate::ir::PowerVectorKind as K;
+        let mut args = Vec::new();
+        emit::printed_operands(self.function, self.calls, id, &mut args);
+        self.call_like(line, id, &op.name(), &args);
+        if op.immediates().is_empty() {
+            return;
+        }
+        line.text.pop();
+        let signed = matches!(op.kind, K::Vspltisb | K::Vspltish | K::Vspltisw);
+        for (index, &value) in op.immediates().iter().enumerate() {
+            if index > 0 || !args.is_empty() {
+                line.text.push_str(", ");
+            }
+            line.text.push_str(&if signed {
+                value.to_string()
+            } else {
+                (value as u8).to_string()
+            });
+        }
+        line.text.push(')');
     }
 
     fn mips_division(&mut self, line: &mut Line, id: ValueId, divide: &emit::RenderedMipsDivision) {
@@ -5421,9 +5467,11 @@ impl Printer<'_> {
             Op::Store { addr, v, .. } => {
                 let bits = self.bits(*v);
                 let big_endian = bits > 8
-                    && is_standard(bits)
+                    && (is_standard(bits) || bits == 128)
                     && emit::big_endian_memory(self.summary.convention);
-                if big_endian {
+                if let Some((name, vector, address)) = super::vectors::vector_store(function, id) {
+                    self.call_like(&mut line, id, name, &[vector, address]);
+                } else if big_endian {
                     // Big-endian code stores the swap of the value; a store
                     // of anything else keeps the little-endian order.
                     match emit::whole_byte_swap(function, *v)
@@ -9998,6 +10046,11 @@ pub(crate) fn case_labels(values: &[u64]) -> String {
 /// Whether `name` is an argument register of `convention` the text shows as
 /// a floating-point value (semantic rows 74 and 83).
 fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
+    if convention == Some(crate::ir::CallConvention::Xbox360)
+        && crate::power_ir::is_vector_root(name)
+    {
+        return true;
+    }
     convention
         .and_then(super::xmm_results::FloatConvention::of)
         .and_then(|convention| super::xmm_results::argument_register(convention, name))

@@ -125,6 +125,9 @@ const R5900_LEGACY_ANALYZER: &str = concat!(identity_version!(), "+reachable-dis
 /// `ExitThread`, ...) end their path without a warning; v5: a `break` in a
 /// likely slot does too.
 const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-r5900-v5");
+/// Xbox 360 graphs. The first ones had the PowerPC name; v2: a call of a
+/// vector register save helper goes on to the next instruction.
+const XENON_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-xenon-v2");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs of sweep profile v104, which reach the analyzer as
@@ -765,10 +768,15 @@ fn analyzer_version(
     }
     if matches!(profile, AnalysisProfile::Current)
         && ((format == "elf" && crate::power::Variant::for_architecture(architecture).is_some())
-            || (format == crate::dol::FORMAT && architecture == crate::power::PPC32_ARCHITECTURE)
-            || (format == "pe" && architecture == crate::power::XENON_ARCHITECTURE))
+            || (format == crate::dol::FORMAT && architecture == crate::power::PPC32_ARCHITECTURE))
     {
         return POWER_ANALYZER;
+    }
+    if matches!(profile, AnalysisProfile::Current)
+        && format == "pe"
+        && architecture == crate::power::XENON_ARCHITECTURE
+    {
+        return XENON_ANALYZER;
     }
     if matches!(profile, AnalysisProfile::Current)
         && format == "elf"
@@ -4085,6 +4093,7 @@ fn current_manifest(
                     | RISCV_ANALYZER
                     | POWER_LEGACY_ANALYZER
                     | POWER_ANALYZER
+                    | XENON_ANALYZER
                     | MIPS_ANALYZER
                     | SPARC_ANALYZER
                     | AVR_ANALYZER

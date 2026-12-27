@@ -395,7 +395,10 @@ pub fn printed_operands(
         | Op::Unknown { .. }
         | Op::SlotAddr(_) => {}
         Op::Load { addr, .. } => out.push(*addr),
-        Op::Store { addr, v, .. } => out.extend([*addr, *v]),
+        Op::Store { addr, v, .. } => match super::vectors::vector_store(function, id) {
+            Some((_, vector, address)) => out.extend([address, vector]),
+            None => out.extend([*addr, *v]),
+        },
         Op::Intrinsic { args, .. } => {
             if let Some(divide) = mips_division(function, id) {
                 let (left, right) = (divide.left, divide.right);
@@ -728,6 +731,31 @@ fn power_f1_returned(function: &Function, value: ValueId) -> bool {
             && !has_non_return_reader(function, value))
 }
 
+/// Whether the V1 value `value` that reaches a return of Xbox 360 code is
+/// the function's vector result: the function put it there on every path,
+/// itself, and nothing else reads it.
+fn power_v1_returned(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![value];
+    let mut made = false;
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return false;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::CallResult { .. } | Op::Unknown { .. } => return false,
+            Op::LiveIn(_) => {}
+            _ => made = true,
+        }
+    }
+    made && !has_non_return_reader(function, value)
+}
+
 /// Whether `id` is the register result of an R5900 floating-point or VU0
 /// scalar/vector operation (`R5900Float`, `R5900Vector`).
 fn r5900_float_result(function: &Function, id: ValueId) -> bool {
@@ -834,6 +862,8 @@ fn returned_under(
         RetLoc::Vector(var) if returned_value(function, var, value) => {
             if function.var_is(var, "ppc_f1") {
                 power_f1_returned(function, value).then_some((loc, value))
+            } else if function.var_is(var, "ppc_v1") {
+                power_v1_returned(function, value).then_some((loc, value))
             } else if function.var_is(var, "r5900_f0") {
                 r5900_f0_returned(function, value).then_some((loc, value))
             } else if function.var_is(var, "xmm0")
@@ -1019,11 +1049,16 @@ pub fn float_returned_lane(
     function: &Function,
     values: &[(RetLoc, ValueId)],
 ) -> Option<super::calls::FloatLane> {
+    let (shown, _) = returned_at(function, values)?;
     float_returned(function, values)?;
+    if function.var_is(shown.var(), "ppc_v1") {
+        return Some(super::calls::FloatLane::Register);
+    }
     values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var) if function.var_is(var, "ppc_f1") => {
             Some(super::calls::FloatLane::Double)
         }
+        RetLoc::Vector(var) if function.var_is(var, "ppc_v1") => None,
         RetLoc::Vector(var) if function.var_is(var, "r5900_f0") => {
             Some(super::calls::FloatLane::Float)
         }
@@ -1821,7 +1856,9 @@ fn hide_saves(
             if low_word.is_some() && !matches!(root.as_str(), "ppc_r1" | "ppc_lr") {
                 continue;
             }
-            let width: u16 = if narrow.is_some() || low_word.is_some() {
+            let width: u16 = if crate::power_ir::is_vector_root(root) {
+                128
+            } else if narrow.is_some() || low_word.is_some() {
                 32
             } else if power_fpr {
                 64
@@ -1948,7 +1985,10 @@ fn hide_saves(
                     || home_spill
                     || frame_spill
                     || pc_word)
-                || frame.escapes(offset)
+                // A 16-byte register (an Xbox 360 vector, an R5900 general
+                // register) the function loads back whole is saved, whatever
+                // else has an address in the frame.
+                || (frame.escapes(offset) && !(width == 128 && restored_whole(function, sp, offset)))
                 || read
                     .iter()
                     .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
