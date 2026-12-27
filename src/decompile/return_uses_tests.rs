@@ -398,6 +398,7 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         reached_calls: Default::default(),
         vector: None,
         handed_on: Vec::new(),
+        leftover: None,
     })
 }
 

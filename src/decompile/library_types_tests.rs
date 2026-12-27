@@ -1876,6 +1876,7 @@ fn the_unread_return_evidence_matches_the_emitted_form() {
         reached_calls: Default::default(),
         vector: None,
         handed_on: Vec::new(),
+        leftover: None,
     }));
     let returns = typing.unread_return().expect("the dropped result");
     assert_eq!(returns.ty, "void");

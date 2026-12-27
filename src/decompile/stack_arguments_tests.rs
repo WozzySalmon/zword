@@ -282,6 +282,7 @@ impl CalleeSource for Answers {
                 reached_calls: Default::default(),
                 vector: None,
                 handed_on: Vec::new(),
+                leftover: None,
             })
         })
     }

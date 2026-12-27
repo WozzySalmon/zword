@@ -8863,6 +8863,9 @@ impl Printer<'_> {
                 Some(slot) => format!(
                     "the return value is not shown: a Cortex-M exception handler only its vector at 0x{slot:x} names, whose R0 exception return restores"
                 ),
+                None if let Some(leftover) = unread.leftover => {
+                    format!("the return value is not shown: {}", leftover.clause())
+                }
                 None => format!(
                     "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them{}",
                     plural(sites),

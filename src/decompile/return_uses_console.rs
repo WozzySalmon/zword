@@ -2,42 +2,31 @@
 //! R5900 (little-endian MIPS with branch delay slots) and 32-bit big-endian
 //! PowerPC (GameCube and Wii DOL executables, PowerPC ELF).
 //!
-//! The evidence and the answer are those of the x86-64 index (see the parent
-//! module): every direct call of the entry (`jal`, `bl`), every direct jump
-//! or branch to it, and every way its address may be taken must be known,
-//! and after every call site each path must overwrite the result registers
-//! before reading them. The result registers are `$v0`, `$v1` and `$f0` on
-//! R5900 and `r3`, `r4` and `f1` on PowerPC.
+//! The answer is not the x86-64 index's (see the parent module), which
+//! needs every caller to be known and to overwrite the result. Console
+//! games call through tables of function pointers, and there most
+//! functions would keep a result they do not have. Here the function's own
+//! code is read as well: `return_uses_results` states the rule. The result
+//! registers are `$v0` and `$f0` on R5900 and `r3` and `f1` on PowerPC.
 //!
-//! Console code builds addresses from two halves (`lui`+`addiu`/`ori`,
-//! `lis`+`addi`/`ori`) that compilers may schedule far apart, so an entry
-//! counts as taken when some register is loaded with its high half anywhere
-//! and its low half is added to or or-ed into that register anywhere: more
-//! taken addresses give fewer answers, never a wrong one. Any 32-bit word of the image's data that is a code
-//! address is taken as well, and so is the image's entry.
-//!
-//! Every instruction the walk does not model counts as a read, and so does
-//! every path it cannot follow.
+//! This module reads the image's code and direct calls (`jal`, `bl`) and
+//! decodes what each instruction does with those registers. Every aligned
+//! 32-bit word of the image's data that is a code address, and the image's
+//! entry, may start a function.
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::image::Image;
 
 use super::UnreadResult;
 
+#[path = "return_uses_results.rs"]
+mod results;
+
 /// Executable bytes one index reads.
 const MAX_CODE_BYTES: u64 = 64 << 20;
 /// Data bytes one index reads.
 const MAX_DATA_BYTES: u64 = 256 << 20;
-/// Instructions followed after one call site, on all paths together.
-const MAX_STEPS: usize = 512;
-/// Instructions followed through a function's own body to see whether it
-/// writes the floating-point result register.
-const MAX_BODY_STEPS: usize = 8192;
-/// Callees a walk follows into, nested.
-const MAX_CALL_DEPTH: usize = 2;
-
 /// The primary integer result register (`$v0`, `r3`).
 const RESULT: u8 = 1;
 /// The second integer result register (`$v1`, `r4`).
@@ -100,21 +89,6 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// After a call site: a return with the result live hands it on.
-    Caller,
-    /// Through a callee with only the result live: a return with it live
-    /// means the callee may leave it as it was.
-    Callee,
-}
-
-#[derive(Debug, Default)]
-struct Outcome {
-    keeps: bool,
-    float_handed_on: bool,
-}
-
 /// The direct calls, direct jumps and possible address references of one
 /// console image.
 #[derive(Debug)]
@@ -124,17 +98,12 @@ pub(super) struct ConsoleIndex {
     code: Vec<(u64, Vec<u8>)>,
     /// `(target, call address)` of every direct call, sorted.
     calls: Vec<(u64, u64)>,
-    /// `(target, jump address)` of every direct jump and branch, sorted.
+    /// `(target, jump address)` of every direct unconditional jump.
     jumps: Vec<(u64, u64)>,
     /// Code addresses some datum may hold, sorted.
     taken: Vec<u64>,
-    /// `(register, half)` of every high half code loads (`lui`, `lis`).
-    high_halves: HashSet<(u32, u16)>,
-    /// `(source register, half)` of every low half code adds (`addiu`,
-    /// `addi`), as its 16 bits.
-    added_halves: HashSet<(u32, u16)>,
-    /// `(source register, half)` of every low half code ors (`ori`).
-    ored_halves: HashSet<(u32, u16)>,
+    /// Which functions return nothing.
+    results: results::Results,
 }
 
 impl ConsoleIndex {
@@ -203,22 +172,17 @@ impl ConsoleIndex {
             calls: Vec::new(),
             jumps: Vec::new(),
             taken: Vec::new(),
-            high_halves: HashSet::new(),
-            added_halves: HashSet::new(),
-            ored_halves: HashSet::new(),
+            results: results::Results::default(),
         };
         for (start, bytes) in &code {
             for (row, chunk) in bytes.chunks_exact(4).enumerate() {
                 let pc = start + 4 * row as u64;
                 let word = word(chunk);
-                index.note_halves(word);
                 match decode(isa, pc, word).flow {
                     Flow::Call(Some(target)) if executable(target) => {
                         index.calls.push((target, pc));
                     }
-                    Flow::Jump(target) | Flow::Branch { target, .. } if executable(target) => {
-                        index.jumps.push((target, pc));
-                    }
+                    Flow::Jump(target) if executable(target) => index.jumps.push((target, pc)),
                     _ => {}
                 }
             }
@@ -281,97 +245,33 @@ impl ConsoleIndex {
             index.taken.push(entry);
         }
         index.calls.sort_unstable();
-        index.jumps.sort_unstable();
         index.taken.sort_unstable();
         index.taken.dedup();
         index.code = code;
+        index.results = results::results(&index);
         Some(index)
     }
 
-    /// Record the halves an address-building instruction loads or adds.
-    fn note_halves(&mut self, word: u32) {
-        let opcode = word >> 26;
-        let (a, b) = ((word >> 21) & 31, (word >> 16) & 31);
-        let immediate = (word & 0xffff) as u16;
-        match (self.isa, opcode) {
-            (Isa::R5900, 15) if a == 0 => {
-                self.high_halves.insert((b, immediate));
-            }
-            (Isa::R5900, 9 | 25) => {
-                self.added_halves.insert((a, immediate));
-            }
-            (Isa::R5900, 13) => {
-                self.ored_halves.insert((a, immediate));
-            }
-            (Isa::Ppc32, 15) if b == 0 => {
-                self.high_halves.insert((a, immediate));
-            }
-            (Isa::Ppc32, 14) => {
-                self.added_halves.insert((b, immediate));
-            }
-            (Isa::Ppc32, 24) => {
-                self.ored_halves.insert((a, immediate));
-            }
-            _ => {}
-        }
-    }
-
-    /// Whether code may build `entry` from two halves.
-    fn built(&self, entry: u64) -> bool {
-        let low = (entry & 0xffff) as u16;
-        let high = ((entry >> 16) & 0xffff) as u16;
-        let adjusted = ((entry.wrapping_add(0x8000) >> 16) & 0xffff) as u16;
-        (0..32).any(|register| {
-            (self.high_halves.contains(&(register, adjusted))
-                && self.added_halves.contains(&(register, low)))
-                || (self.high_halves.contains(&(register, high))
-                    && self.ored_halves.contains(&(register, low)))
-        })
-    }
-
-    /// Whether the entry's result is unread (see the module documentation).
+    /// Whether the function at `entry` returns nothing (`results`), with
+    /// the calls the image holds. No answer is given for one that returns
+    /// a value or that the walk does not know.
     pub(super) fn unread_result(&self, entry: u64) -> Option<UnreadResult> {
-        if self.taken.binary_search(&entry).is_ok() || self.built(entry) {
-            return None;
-        }
-        let sites = targeted(&self.calls, entry);
-        if sites.is_empty() || sites.len() > super::MAX_CALL_SITES {
-            return None;
-        }
-        let jumps = targeted(&self.jumps, entry);
-        if jumps.len() > super::MAX_JUMPS {
-            return None;
-        }
-        let after = match self.isa {
-            Isa::R5900 => 8,
-            Isa::Ppc32 => 4,
-        };
-        let mut callees = HashMap::new();
-        let mut float_handed_on = false;
-        let mut calls = Vec::with_capacity(sites.len());
-        for &(_, site) in sites {
-            let outcome = self.walk(site + after, LIVE_ALL, Mode::Caller, 0, &mut callees)?;
-            float_handed_on |= outcome.float_handed_on;
-            calls.push(site);
-        }
-        // A caller that returns while the float result register still holds
-        // what the function left there hands on a float result, unless the
-        // function never writes that register.
-        if float_handed_on && self.body_writes_float(entry) {
-            return None;
-        }
+        let leftover = self.results.leftover(self, entry)?;
+        let mut calls: Vec<u64> = targeted(&self.calls, entry)
+            .iter()
+            .map(|&(_, site)| site)
+            .take(super::MAX_CALL_SITES)
+            .collect();
         calls.sort_unstable();
         calls.dedup();
-        let mut jumps: Vec<u64> = jumps.iter().map(|&(_, jump)| jump).collect();
-        jumps.sort_unstable();
-        jumps.dedup();
         Some(UnreadResult {
             calls,
-            jumps,
+            jumps: Vec::new(),
             float_handed_on: false,
             handed_on: Vec::new(),
             reached_calls: super::ReachedCalls::default(),
             vector: None,
+            leftover: Some(leftover),
         })
     }
 
@@ -389,198 +289,8 @@ impl ConsoleIndex {
     fn step_at(&self, address: u64) -> Option<Step> {
         Some(decode(self.isa, address, self.word_at(address)?))
     }
-
-    /// Follow every path from `start` with `live` result registers (see
-    /// the parent module's `walk`).
-    fn walk(
-        &self,
-        start: u64,
-        live: u8,
-        mode: Mode,
-        depth: usize,
-        callees: &mut HashMap<u64, Option<bool>>,
-    ) -> Option<Outcome> {
-        let mut outcome = Outcome::default();
-        let mut seen: HashSet<(u64, u8)> = HashSet::new();
-        let mut work: Vec<(u64, u8)> = vec![(start, live)];
-        let mut steps = 0usize;
-        while let Some((mut address, mut live)) = work.pop() {
-            loop {
-                if live == 0 || !seen.insert((address, live)) {
-                    break;
-                }
-                steps += 1;
-                if steps > MAX_STEPS {
-                    return match mode {
-                        Mode::Caller => None,
-                        Mode::Callee => {
-                            outcome.keeps = true;
-                            Some(outcome)
-                        }
-                    };
-                }
-                let step = self.step_at(address)?;
-                if step.reads & live != 0 {
-                    return match mode {
-                        Mode::Caller => None,
-                        // A callee that reads its own result register before
-                        // writing it is not one this walk can judge.
-                        Mode::Callee => {
-                            outcome.keeps = true;
-                            Some(outcome)
-                        }
-                    };
-                }
-                // The delay slot of an R5900 transfer runs before it lands.
-                let transfer = step.flow != Flow::Next && step.flow != Flow::Unknown;
-                let (after_slot, next) = if self.isa == Isa::R5900 && transfer {
-                    let slot = self.step_at(address + 4)?;
-                    if slot.flow != Flow::Next || slot.reads & live != 0 {
-                        return match mode {
-                            Mode::Caller => None,
-                            Mode::Callee => {
-                                outcome.keeps = true;
-                                Some(outcome)
-                            }
-                        };
-                    }
-                    (live & !slot.writes & !step.writes, address + 8)
-                } else {
-                    (live & !step.writes, address + 4)
-                };
-                match step.flow {
-                    Flow::Next => {
-                        live = after_slot;
-                        address = next;
-                    }
-                    Flow::Branch { target, likely } => {
-                        work.push((target, after_slot));
-                        // A likely branch skips its delay slot when not taken.
-                        live = if likely {
-                            live & !step.writes
-                        } else {
-                            after_slot
-                        };
-                        address = next;
-                    }
-                    Flow::Jump(target) => {
-                        live = after_slot;
-                        address = target;
-                    }
-                    Flow::Call(target) => {
-                        // The convention lets every callee overwrite the
-                        // result registers; a direct call of the image's own
-                        // code is followed, since it may keep the result.
-                        let keeps = after_slot & RESULT != 0
-                            && match target.filter(|&target| self.word_at(target).is_some()) {
-                                Some(target) if depth < MAX_CALL_DEPTH => {
-                                    let found = match callees.get(&target).copied() {
-                                        Some(found) => found,
-                                        None => {
-                                            let found = self
-                                                .walk(
-                                                    target,
-                                                    RESULT,
-                                                    Mode::Callee,
-                                                    depth + 1,
-                                                    callees,
-                                                )
-                                                .map(|inner| inner.keeps);
-                                            callees.insert(target, found);
-                                            found
-                                        }
-                                    };
-                                    found?
-                                }
-                                // Too deep, or not the image's own code.
-                                _ => true,
-                            };
-                        live = if keeps { RESULT } else { 0 };
-                        address = next;
-                    }
-                    Flow::Return | Flow::ConditionalReturn => {
-                        match mode {
-                            Mode::Caller => {
-                                if after_slot & RESULT != 0 {
-                                    return None;
-                                }
-                                if after_slot & FLOAT != 0 {
-                                    outcome.float_handed_on = true;
-                                }
-                            }
-                            Mode::Callee => outcome.keeps |= after_slot & RESULT != 0,
-                        }
-                        if step.flow == Flow::Return {
-                            break;
-                        }
-                        live = after_slot;
-                        address = next;
-                    }
-                    Flow::Indirect | Flow::Unknown => match mode {
-                        Mode::Caller => return None,
-                        Mode::Callee => {
-                            outcome.keeps = true;
-                            break;
-                        }
-                    },
-                }
-            }
-        }
-        Some(outcome)
-    }
-
-    /// Whether the function at `entry` may write the floating-point result
-    /// register on some path through its own instructions (calls are not
-    /// followed). A path the walk cannot follow counts as a write.
-    fn body_writes_float(&self, entry: u64) -> bool {
-        let mut seen: HashSet<u64> = HashSet::new();
-        let mut work = vec![entry];
-        while let Some(mut address) = work.pop() {
-            loop {
-                if !seen.insert(address) {
-                    break;
-                }
-                if seen.len() > MAX_BODY_STEPS {
-                    return true;
-                }
-                let Some(step) = self.step_at(address) else {
-                    return true;
-                };
-                let transfer = step.flow != Flow::Next && step.flow != Flow::Unknown;
-                let mut writes = step.writes;
-                let next = if self.isa == Isa::R5900 && transfer {
-                    let Some(slot) = self.step_at(address + 4) else {
-                        return true;
-                    };
-                    if slot.flow != Flow::Next {
-                        return true;
-                    }
-                    writes |= slot.writes;
-                    address + 8
-                } else {
-                    address + 4
-                };
-                if writes & FLOAT != 0 {
-                    return true;
-                }
-                match step.flow {
-                    Flow::Next | Flow::Call(_) => address = next,
-                    Flow::Branch { target, .. } => {
-                        work.push(target);
-                        address = next;
-                    }
-                    Flow::Jump(target) => address = target,
-                    Flow::ConditionalReturn => address = next,
-                    Flow::Return => break,
-                    Flow::Indirect | Flow::Unknown => return true,
-                }
-            }
-        }
-        false
-    }
 }
 
-/// The rows of a sorted `(target, site)` list whose target is `entry`.
 fn targeted(rows: &[(u64, u64)], entry: u64) -> &[(u64, u64)] {
     let start = rows.partition_point(|&(target, _)| target < entry);
     let end = rows.partition_point(|&(target, _)| target <= entry);
@@ -690,6 +400,15 @@ fn decode_r5900(pc: u64, word: u32) -> Step {
             writes: 0,
             flow: Flow::Call(Some(region(word))),
         },
+        // `b`: a register always equals itself.
+        4 if rs == rt => Step {
+            reads: 0,
+            writes: 0,
+            flow: match branch(false) {
+                Flow::Branch { target, .. } => Flow::Jump(target),
+                flow => flow,
+            },
+        },
         4 | 5 => Step {
             reads: gpr(rs) | gpr(rt),
             writes: 0,
@@ -744,7 +463,10 @@ fn decode_r5900(pc: u64, word: u32) -> Step {
                     flow: branch(rt & 2 != 0),
                 },
                 16 => match funct {
-                    0..=7 | 0x16 | 0x1c | 0x1d | 0x24 | 0x28 | 0x29 => {
+                    // sqrt reads ft alone; abs, mov, neg and cvt.w fs alone.
+                    4 => Step::next(fpr(ft), fpr(fd)),
+                    5..=7 | 0x24 => Step::next(fpr(fs), fpr(fd)),
+                    0..=3 | 0x16 | 0x1c | 0x1d | 0x28 | 0x29 => {
                         Step::next(fpr(fs) | fpr(ft), fpr(fd))
                     }
                     0x18..=0x1b | 0x1e | 0x1f | 0x30..=0x3f => Step::next(fpr(fs) | fpr(ft), 0),
@@ -863,7 +585,8 @@ fn decode_ppc32(pc: u64, word: u32) -> Step {
                     Flow::ConditionalReturn
                 },
             },
-            528 if link => Step {
+            // blrl and bctrl: calls through a register.
+            16 | 528 if link => Step {
                 reads: 0,
                 writes: 0,
                 flow: Flow::Call(None),
@@ -969,6 +692,7 @@ fn ra_index(b: u32, c: u32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Leftover;
     use super::*;
 
     /// An R5900 ELF with one LOAD at 0x100100 holding `words`.
@@ -1010,37 +734,137 @@ mod tests {
     }
 
     #[test]
-    fn an_r5900_result_every_caller_overwrites_is_unread() {
+    fn an_r5900_function_returns_what_it_makes_for_the_return_or_a_caller_reads() {
         const JR_RA: u32 = 0x03e0_0008;
+        const LW_V0: u32 = 0x8c82_0000; // lw $v0, 0($a0)
+        const SW_V0: u32 = 0xac82_0004; // sw $v0, 4($a0)
+        const LI_V0: u32 = 0x2402_0001; // addiu $v0, $zero, 1
         let image = r5900_image(&[
-            // The entry calls f, then g, and reads g's result.
-            (0x0010_0100, 0x0c04_0050), // jal 0x100140 (f)
-            (0x0010_0108, 0x0c04_0054), // jal 0x100150 (g)
-            (0x0010_0110, 0x0040_202d), // daddu $a0, $v0, $zero
-            (0x0010_0114, JR_RA),
-            // f and g: jr $ra; addiu $v0, $zero, 1.
+            // The entry calls 0x100140, 0x100150, 0x100160 and reads what
+            // the last leaves, then 0x100170 and 0x100180.
+            (0x0010_0100, 0x0c04_0050), // jal 0x100140
+            (0x0010_0108, 0x0c04_0054), // jal 0x100150
+            (0x0010_0110, 0x0c04_0058), // jal 0x100160
+            (0x0010_0118, 0x0040_202d), // daddu $a0, $v0, $zero
+            (0x0010_011c, 0x0c04_005c), // jal 0x100170
+            (0x0010_0124, 0x0c04_0060), // jal 0x100180
+            // `b 0x100138`: what follows is another path.
+            (0x0010_012c, 0x1000_0002),
+            (0x0010_0134, 0x0040_202d), // daddu $a0, $v0, $zero
+            (0x0010_0138, JR_RA),
+            // `return 1;`: nothing else reads the 1.
             (0x0010_0140, JR_RA),
-            (0x0010_0144, 0x2402_0001),
-            (0x0010_0150, JR_RA),
-            (0x0010_0154, 0x2402_0001),
+            (0x0010_0144, LI_V0),
+            // `p->b = p->a;`: `$v0` holds the copied value.
+            (0x0010_0150, LW_V0),
+            (0x0010_0154, JR_RA),
+            (0x0010_0158, SW_V0),
+            // The same code, whose caller reads `$v0`.
+            (0x0010_0160, LW_V0),
+            (0x0010_0164, JR_RA),
+            (0x0010_0168, SW_V0),
+            // Tail calls of the first two.
+            (0x0010_0170, 0x0804_0050), // j 0x100140
+            (0x0010_0180, 0x0804_0054), // j 0x100150
         ]);
         let index = ConsoleIndex::build(&image).expect("an R5900 index");
-        // f's result is overwritten by the call of g, which writes $v0.
+        let left = |entry: u64| {
+            index
+                .unread_result(entry)
+                .map(|unread| (unread.calls, unread.leftover))
+        };
+        assert_eq!(left(0x0010_0140), None);
         assert_eq!(
-            index.unread_result(0x0010_0140),
-            Some(UnreadResult {
-                calls: vec![0x0010_0100],
-                jumps: Vec::new(),
-                float_handed_on: false,
-                handed_on: Vec::new(),
-                reached_calls: Default::default(),
-                vector: None,
-            })
+            left(0x0010_0150),
+            Some((vec![0x0010_0108], Some(Leftover::Unset)))
         );
-        // g's result is read.
-        assert_eq!(index.unread_result(0x0010_0150), None);
-        // The image's entry may be called from anywhere.
-        assert_eq!(index.unread_result(0x0010_0100), None);
+        assert_eq!(left(0x0010_0160), None);
+        // `return f();` or `f();`: only a caller could tell.
+        assert_eq!(
+            left(0x0010_0170),
+            Some((vec![0x0010_011c], Some(Leftover::CalleeResult)))
+        );
+        // The callee returns nothing, so neither does this.
+        assert_eq!(
+            left(0x0010_0180),
+            Some((vec![0x0010_0124], Some(Leftover::Unset)))
+        );
+    }
+
+    /// A GameCube executable whose text section, at 0x80003100, holds `words`.
+    fn dol_image(words: &[(u32, u32)]) -> Image {
+        let mut file = vec![0_u8; 0x200];
+        let mut put = |offset: usize, word: u32| {
+            file[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        for (at, value) in [
+            (0x00, 0x100),
+            (0x48, 0x8000_3100),
+            (0x90, 0x100),
+            (0xe0, 0x8000_3100),
+        ] {
+            put(at, value);
+        }
+        for &(address, word) in words {
+            put((address - 0x8000_3000) as usize, word);
+        }
+        let path =
+            std::env::temp_dir().join(format!("zword-return-uses-dol-{}", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let image = Image::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        image
+    }
+
+    #[test]
+    fn a_powerpc_result_is_read_by_a_call_that_takes_it_as_its_argument() {
+        const BLR: u32 = 0x4e80_0020;
+        const LWZ: u32 = 0x8063_0000; // lwz r3, 0(r3)
+        const STW: u32 = 0x907f_0000; // stw r3, 0(r31)
+        let image = dol_image(&[
+            // `g(f()); h(); k();` with g reading r3 and k ignoring it.
+            (0x8000_3100, 0x4800_0041), // bl 0x80003140 (f)
+            (0x8000_3104, 0x4800_004d), // bl 0x80003150 (g)
+            (0x8000_3108, 0x4800_0059), // bl 0x80003160 (h)
+            (0x8000_310c, 0x4800_0065), // bl 0x80003170 (k)
+            (0x8000_3110, 0x4800_0071), // bl 0x80003180
+            (0x8000_3114, 0x3860_0000), // li r3, 0
+            (0x8000_3118, BLR),
+            // f and h: a value the function itself stores.
+            (0x8000_3140, LWZ),
+            (0x8000_3144, STW),
+            (0x8000_3148, BLR),
+            (0x8000_3150, STW),
+            (0x8000_3154, BLR),
+            (0x8000_3160, LWZ),
+            (0x8000_3164, STW),
+            (0x8000_3168, BLR),
+            // k writes r3 before anything reads it.
+            (0x8000_3170, 0x3860_0001), // li r3, 1
+            (0x8000_3174, STW),
+            (0x8000_3178, BLR),
+            // A virtual call: `li r3, 1; blrl`. The 1 is its argument.
+            (0x8000_3180, 0x3860_0001),
+            (0x8000_3184, 0x4e80_0021), // blrl
+            (0x8000_3188, 0x3860_0001),
+            (0x8000_318c, STW),
+            (0x8000_3190, BLR),
+        ]);
+        let index = ConsoleIndex::build(&image).expect("a PowerPC index");
+        let left = |entry: u64| {
+            index
+                .unread_result(entry)
+                .and_then(|unread| unread.leftover)
+        };
+        assert_eq!(left(0x8000_3140), None);
+        assert_eq!(left(0x8000_3160), Some(Leftover::Unset));
+        assert_eq!(left(0x8000_3170), Some(Leftover::Unset));
+        assert_eq!(left(0x8000_3180), Some(Leftover::Unset));
+        // blrl is a call, not something unknown.
+        assert_eq!(
+            decode_ppc32(0x8000_3100, 0x4e80_0021).flow,
+            Flow::Call(None)
+        );
     }
 
     #[test]

@@ -8401,6 +8401,7 @@ mod callee_log_tests {
                         reached_calls: Default::default(),
                         vector: None,
                         handed_on: vec![0x7200],
+                        leftover: None,
                     })
                 })
             }
@@ -8546,6 +8547,7 @@ mod callee_log_tests {
                         },
                         vector: None,
                         handed_on: Vec::new(),
+                        leftover: None,
                     })
                 })
             }
@@ -8645,6 +8647,7 @@ mod callee_log_tests {
                         },
                         vector: None,
                         handed_on: Vec::new(),
+                        leftover: None,
                     })
                 })
             }

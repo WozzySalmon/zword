@@ -3938,7 +3938,7 @@ pub fn current() -> &'static SemanticProfile {
     with_console(before_console())
 }
 
-/// `current()` as the console sweeps ask for it (v1000, v1002). The
+/// `current()` as the console sweeps ask for it (v1003, v1004). The
 /// explicit-returns layer is for ARM graphs only: without it the request
 /// selects the same profiles for R5900 and PowerPC graphs.
 pub(crate) fn console_sweep() -> &'static SemanticProfile {
@@ -7156,7 +7156,7 @@ mod tests {
         );
         // The layer asks the callee source nothing.
         assert_eq!(
-            super::super::callees::source_digest_for_profile(current().id),
+            super::super::callees::source_digest_for_profile(before_console().id),
             super::super::callees::source_digest_for_profile(prior.id)
         );
         let check = |body: &crate::analysis::FunctionGraph, selected: bool| {
@@ -7573,7 +7573,7 @@ mod tests {
         // Bit 99 over it asks nothing more: one identity for a callee
         // whichever of its callers took bit 99.
         assert_eq!(
-            super::super::callees::source_digest_for_profile(current().id),
+            super::super::callees::source_digest_for_profile(before_console().id),
             super::super::callees::source_digest_for_profile(named.id)
         );
         assert_eq!(callee_reader(before_console()), without_callee_types(named));

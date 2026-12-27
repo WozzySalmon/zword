@@ -137,6 +137,39 @@ pub struct UnreadResult {
     /// earlier profile the answer without it.
     #[serde(default, skip_serializing_if = "ReachedCalls::is_empty")]
     pub reached_calls: ReachedCalls,
+    /// Console code of this fork: what the function leaves in its result
+    /// registers in place of a value (`return_uses_results`). The calls
+    /// are then those the image holds (at most [`MAX_CALL_SITES`]), none
+    /// of which is seen to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftover: Option<Leftover>,
+}
+
+/// What a console function that returns nothing leaves in its result
+/// registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Leftover {
+    /// On some path what was there at entry, or a value the function made
+    /// for its own use.
+    Unset,
+    /// On every path what a callee returned: `return g();` and `g();` are
+    /// the same code.
+    CalleeResult,
+}
+
+impl Leftover {
+    /// The evidence, as the texts that name a dropped result state it.
+    pub const fn clause(self) -> &'static str {
+        match self {
+            Self::Unset => {
+                "the function sets no value for its return alone, and no direct call in the image is seen to read one"
+            }
+            Self::CalleeResult => {
+                "it could only be what a callee returned, and no direct call in the image is seen to read it"
+            }
+        }
+    }
 }
 
 /// The result registers of a function that, after some call of it, reach a
@@ -1720,6 +1753,7 @@ impl CallerIndex {
                 vector: Some(arm32.handlers[at].1),
                 handed_on: Vec::new(),
                 reached_calls: ReachedCalls::default(),
+                leftover: None,
             });
         }
         if self.taken.binary_search(&entry).is_ok() {
@@ -1754,6 +1788,7 @@ impl CallerIndex {
             vector: None,
             handed_on: Vec::new(),
             reached_calls: reached_calls.finish(),
+            leftover: None,
         })
     }
 
@@ -1844,6 +1879,7 @@ impl CallerIndex {
             handed_on,
             vector: None,
             reached_calls: reached_calls.finish(),
+            leftover: None,
         })
     }
 

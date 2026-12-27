@@ -3079,11 +3079,16 @@ fn typed_text(
                     ..Default::default()
                 });
                 let vector = unread.as_ref().and_then(|unread| unread.vector);
+                let leftover = unread.as_ref().and_then(|unread| unread.leftover);
                 decompilation.unknown(
                     None,
                     match vector {
                         Some(slot) => format!(
                             "the return value is not shown: a Cortex-M exception handler only its vector at 0x{slot:x} names, whose R0 exception return restores (the flat listing shows no return type)"
+                        ),
+                        None if let Some(leftover) = leftover => format!(
+                            "the return value is not shown: {} (the flat listing shows no return type)",
+                            leftover.clause()
                         ),
                         None => format!(
                             "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them{handed} (the flat listing shows no return type)",

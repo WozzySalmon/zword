@@ -7269,7 +7269,11 @@ fn decompile_function(
             "source": returns.source,
             "dropped": true,
             "via": returns.via,
-            "note": "The function's returned value is not shown: every call in the image overwrites the result registers before reading them, and nothing in the image takes the function's address.",
+            "note": if returns.role.starts_with("every call") {
+                "The function's returned value is not shown: every call in the image overwrites the result registers before reading them, and nothing in the image takes the function's address.".to_owned()
+            } else {
+                format!("The function's returned value is not shown: {}.", returns.role)
+            },
         });
     }
     if artifact.coverage.rendered_opaque > 0

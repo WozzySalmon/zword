@@ -883,11 +883,15 @@ pub(crate) fn callers_return(unread: &super::return_uses::UnreadResult) -> Typed
             .iter()
             .map(|call| format!("0x{call:x}"))
             .collect(),
-        role: format!(
-            "every call in the image ({sites} site{}) overwrites the result registers before reading them{}, and nothing in the image may take the function's address",
-            if sites == 1 { "" } else { "s" },
-            unread.handed_on_clause()
-        ),
+        role: if let Some(leftover) = unread.leftover {
+            leftover.clause().to_owned()
+        } else {
+            format!(
+                "every call in the image ({sites} site{}) overwrites the result registers before reading them{}, and nothing in the image may take the function's address",
+                if sites == 1 { "" } else { "s" },
+                unread.handed_on_clause()
+            )
+        },
     }
 }
 

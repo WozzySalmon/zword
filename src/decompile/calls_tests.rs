@@ -2882,21 +2882,10 @@ fn a_powerpc_scratch_register_is_an_argument_only_when_the_callee_reads_it() {
 }
 
 #[test]
-fn a_powerpc_profile_names_the_version_of_its_argument_rule() {
+fn a_console_request_names_the_version_of_its_rules() {
     use crate::decompile::{callees::source_digest_for_profile, profile};
-    let mut power = crate::analysis::test_x64_graph(&[0xc3], 0x1000, 0x1000);
-    crate::dol::FORMAT.clone_into(&mut power.format);
-    crate::power::PPC32_ARCHITECTURE.clone_into(&mut power.architecture);
-    let power = profile::for_graph(profile::current(), &power);
-    assert!(profile::has_power_float(power.id));
-    // The PowerPC bit adds nothing else the digest names.
-    let without = profile::before_console().id;
     assert_ne!(
-        source_digest_for_profile(power.id),
-        source_digest_for_profile(without)
-    );
-    assert_eq!(
         source_digest_for_profile(profile::current().id),
-        source_digest_for_profile(without)
+        source_digest_for_profile(profile::before_console().id)
     );
 }
