@@ -3938,7 +3938,7 @@ pub fn current() -> &'static SemanticProfile {
     with_console(before_console())
 }
 
-/// `current()` as the console sweeps ask for it (v1000, v1001). The
+/// `current()` as the console sweeps ask for it (v1000, v1002). The
 /// explicit-returns layer is for ARM graphs only: without it the request
 /// selects the same profiles for R5900 and PowerPC graphs.
 pub(crate) fn console_sweep() -> &'static SemanticProfile {

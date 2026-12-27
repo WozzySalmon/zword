@@ -120,8 +120,29 @@ fn arc_contract_source_digest() -> &'static str {
 /// of its lift under the Thumb coprocessor layer
 /// (`callee_reads::thumb_coprocessor_reads`); and only bit 110 asks which
 /// function row's jumps enter an unwind part
-/// (`CalleeSource::unwind_entry_with`).
+/// (`CalleeSource::unwind_entry_with`). A PowerPC profile of this fork also
+/// names the version of its call argument rule
+/// (`calls::power_argument_count`), so a result saved before the rule is
+/// not taken for one made with it.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_power_arguments(profile);
+    if !super::profile::has_power_float(profile) {
+        return digest;
+    }
+    static DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    let mut digests = DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0power-call-arguments-v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+fn source_digest_before_power_arguments(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_stack_store_coverage(profile);
     let Some(semantic) = super::profile::profile(profile) else {
         return digest;

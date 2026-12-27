@@ -239,14 +239,15 @@ const MACHO_X64_DISPATCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+im
 /// text `decompile` does. It takes the place of the fork's v130, v132, v134
 /// and v136. v81 plans keep their keys and ids.
 const R5900_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1000");
-/// From v1001, of this fork: new sweeps of PowerPC ELF images (v104 before)
+/// From v1002, of this fork: new sweeps of PowerPC ELF images (v104 before)
 /// and of Nintendo GameCube/Wii DOL executables, with the PowerPC prologue
 /// scan and the DOL data-pointer seeds in discovery
 /// (`DiscoveryPolicy::power_seeds`), graphs made under
 /// `AnalysisProfile::Current`, and the request of a one-function command as
-/// for v1000. It takes the place of the fork's v129, v131, v133 and v135.
+/// for v1000. It takes the place of the fork's v129, v131, v133, v135 and
+/// v1001 (before `calls::power_argument_count`).
 /// v104 plans keep their keys, ids, candidates and graphs.
-const POWER_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1001");
+const POWER_CONSOLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1002");
 
 /// The sweep profile whose `profile()` key each of v204 to v206 starts
 /// from, under its own name.
@@ -8012,7 +8013,7 @@ impl SweepRunner {
                 | PE_AARCH64_SWEEP_PROFILE
                 | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
                 | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
-                // PowerPC ELF before switch-table recovery (v1001).
+                // PowerPC ELF before switch-table recovery (v1002).
                 | POWER_SWEEP_PROFILE,
             ) => AnalysisProfile::PrePeUnwindInCode,
             Some(PE_X64_HANDLER_KIND_SWEEP_PROFILE) => AnalysisProfile::PrePeFh4Rethrows,
@@ -23973,7 +23974,7 @@ user-definitions
     }
 
     #[test]
-    fn a_dol_plans_v1001_and_recovers_small_data_switches_and_data_pointers() -> Result<()> {
+    fn a_dol_plans_v1002_and_recovers_small_data_switches_and_data_pointers() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-dol-{}-{}",
             std::process::id(),
@@ -23989,7 +23990,7 @@ user-definitions
             picked,
             (POWER_CONSOLE_SWEEP_PROFILE, false, SnapshotCpu::Other)
         );
-        assert!(POWER_CONSOLE_SWEEP_PROFILE.ends_with("+image-sweep-v1001"));
+        assert!(POWER_CONSOLE_SWEEP_PROFILE.ends_with("+image-sweep-v1002"));
         let image = image?;
         assert_eq!(image.info.format, crate::dol::FORMAT);
         assert_eq!(
@@ -24331,7 +24332,7 @@ user-definitions
             (
                 POWER_CONSOLE_SWEEP_PROFILE,
                 POWER_SWEEP_PROFILE,
-                "+image-sweep-v1001",
+                "+image-sweep-v1002",
             ),
         ] {
             assert!(name.ends_with(number));

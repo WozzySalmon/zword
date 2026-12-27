@@ -2753,3 +2753,150 @@ fn a_callee_read_whole_that_takes_nothing_is_called_with_no_arguments() {
     let (source, count, _) = arity(0);
     assert_eq!((source, count), (Source::Heuristic, 0));
 }
+
+/// Answers which argument registers a callee reads from its code in the
+/// image.
+struct ImageReads(crate::image::Image);
+
+impl CalleeSource for ImageReads {
+    fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        use crate::decompile::callee_reads::{analyze, resolve_reads};
+        resolve_reads(address, |entry| analyze(&self.0, entry, convention))
+    }
+}
+
+/// A GameCube executable whose one text section, at 0x80003100, holds `code`.
+fn dol_image(name: &str, code: &[(u32, &[u32])]) -> crate::image::Image {
+    let mut file = vec![0_u8; 0x200];
+    let mut put = |offset: usize, word: u32| {
+        file[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    };
+    put(0x00, 0x100);
+    put(0x48, 0x8000_3100);
+    put(0x90, 0x100);
+    put(0xe0, 0x8000_3100);
+    for (address, words) in code {
+        for (index, word) in words.iter().enumerate() {
+            put((address - 0x8000_3000) as usize + 4 * index, *word);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("zword-{name}-{}.dol", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let image = crate::image::Image::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    image
+}
+
+#[test]
+fn a_powerpc_scratch_register_is_an_argument_only_when_the_callee_reads_it() {
+    // Each caller loads `r9`, the seventh argument register, for its own
+    // use and never touches `r4` to `r8`.
+    let direct = |bl: u32| {
+        [
+            0x7c08_02a6, // mflr r0
+            0x9421_fff0, // stwu r1, -0x10(r1)
+            0x9001_0014, // stw r0, 0x14(r1)
+            0x8123_0000, // lwz r9, 0(r3)
+            0x9123_0004, // stw r9, 4(r3)
+            0x3863_0008, // addi r3, r3, 8
+            bl,
+            0x8001_0014, // lwz r0, 0x14(r1)
+            0x7c08_03a6, // mtlr r0
+            0x3821_0010, // addi r1, r1, 0x10
+            0x4e80_0020, // blr
+        ]
+    };
+    let image = dol_image(
+        "power-scratch-argument",
+        &[
+            // A virtual call: `r9` is the vtable pointer.
+            (
+                0x8000_3100,
+                &[
+                    0x7c08_02a6, // mflr r0
+                    0x9421_fff0, // stwu r1, -0x10(r1)
+                    0x9001_0014, // stw r0, 0x14(r1)
+                    0x8123_0014, // lwz r9, 0x14(r3)
+                    0x8009_0010, // lwz r0, 0x10(r9)
+                    0x3863_0008, // addi r3, r3, 8
+                    0x7c09_03a6, // mtctr r0
+                    0x4e80_0421, // bctrl
+                    0x8001_0014, // lwz r0, 0x14(r1)
+                    0x7c08_03a6, // mtlr r0
+                    0x3821_0010, // addi r1, r1, 0x10
+                    0x4e80_0020, // blr
+                ],
+            ),
+            (0x8000_3130, &direct(0x4800_0079)), // bl 0x800031c0
+            (0x8000_3160, &direct(0x4800_0051)), // bl 0x800031c8
+            (0x8000_3190, &direct(0x4800_0029)), // bl 0x800031d0
+            // Callees: `lwz r3, 0(r3)`, `add r3, r3, r5`, `add r3, r3, r9`.
+            (0x8000_31c0, &[0x8063_0000, 0x4e80_0020]),
+            (0x8000_31c8, &[0x7c63_2a14, 0x4e80_0020]),
+            (0x8000_31d0, &[0x7c63_4a14, 0x4e80_0020]),
+        ],
+    );
+    let callees = ImageReads(image);
+    let arguments = |entry: u64| {
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let graph = crate::analysis::analyze_function(&callees.0, entry, limits).unwrap();
+        let printed = crate::decompile::pipeline::run_with(
+            &graph,
+            &crate::decompile::pipeline::Context::current(),
+            &callees,
+        )
+        .decompilation
+        .text();
+        let signature = printed.lines().find(|line| line.ends_with(") {")).unwrap();
+        let parameters = signature.matches("ppc32_r").count();
+        (parameters, printed)
+    };
+    // Nothing else is known of a callee called through a pointer: `r9` was
+    // read to find it, so it is not an argument.
+    let (parameters, printed) = arguments(0x8000_3100);
+    assert_eq!(parameters, 1, "{printed}");
+    assert!(printed.contains("(ppc32_r3 + 8)"), "{printed}");
+    // The callee reads `r3` alone.
+    let (parameters, printed) = arguments(0x8000_3130);
+    assert_eq!(parameters, 1, "{printed}");
+    assert!(printed.contains("sub_800031c0(ppc32_r3 + 8)"), "{printed}");
+    // It reads `r5`: the registers up to `r5` stay, `r9` does not.
+    let (parameters, printed) = arguments(0x8000_3160);
+    assert_eq!(parameters, 3, "{printed}");
+    assert!(
+        printed.contains("sub_800031c8(ppc32_r3 + 8, ppc32_r4, ppc32_r5)"),
+        "{printed}"
+    );
+    // It reads `r9`: a seventh argument.
+    let (parameters, printed) = arguments(0x8000_3190);
+    assert_eq!(parameters, 6, "{printed}");
+    assert!(
+        printed.contains(
+            "sub_800031d0(ppc32_r3 + 8, ppc32_r4, ppc32_r5, ppc32_r6, ppc32_r7, ppc32_r8, "
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_powerpc_profile_names_the_version_of_its_argument_rule() {
+    use crate::decompile::{callees::source_digest_for_profile, profile};
+    let mut power = crate::analysis::test_x64_graph(&[0xc3], 0x1000, 0x1000);
+    crate::dol::FORMAT.clone_into(&mut power.format);
+    crate::power::PPC32_ARCHITECTURE.clone_into(&mut power.architecture);
+    let power = profile::for_graph(profile::current(), &power);
+    assert!(profile::has_power_float(power.id));
+    // The PowerPC bit adds nothing else the digest names.
+    let without = profile::before_console().id;
+    assert_ne!(
+        source_digest_for_profile(power.id),
+        source_digest_for_profile(without)
+    );
+    assert_eq!(
+        source_digest_for_profile(profile::current().id),
+        source_digest_for_profile(without)
+    );
+}

@@ -3588,6 +3588,65 @@ fn read_arguments(
     Some(args)
 }
 
+/// How many of the `set` argument registers a 32-bit PowerPC call shows
+/// (`set`: up to the last one the function set). PowerPC compilers take
+/// scratch registers from the top of the argument registers down (`r10`,
+/// `r9`), so a register set above one that still holds its entry value may
+/// be a temporary of the caller (the vtable pointer of a virtual call), and
+/// the untouched registers below it would then be shown as arguments and
+/// as parameters of the caller. Above such a gap the last set register
+/// counts only when the callee reads it or a later one; where the callee's
+/// reads are not known (a call through a pointer), when it is not a
+/// [`leftover`]. A register the callee reads is never left out. A callee
+/// may leave a parameter unread, so a register it does not read is only
+/// likely a temporary.
+fn power_argument_count(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    state: &[Option<(&Arg, Held)>],
+    set: usize,
+    callees: &dyn CalleeSource,
+) -> usize {
+    if convention != CallConvention::Ppc32Sysv || !super::emit::power_float_rules(function) {
+        return set;
+    }
+    let holds = |index: usize, what: Held| state[index].is_some_and(|(_, held)| held == what);
+    let gap = |last: usize| (0..last).any(|index| holds(index, Held::Entry));
+    if set == 0 || !gap(set - 1) {
+        return set;
+    }
+    // One more than the last argument register the callee reads.
+    let read = match site.target {
+        Target::Direct { address } => callees.argument_reads(address, convention).map(|mask| {
+            if mask == super::callee_reads::NO_ARGUMENTS {
+                0
+            } else {
+                (32 - mask.leading_zeros()) as usize
+            }
+        }),
+        _ => None,
+    };
+    let mut count = set;
+    while count > 0 {
+        let last = count - 1;
+        if holds(last, Held::Set) {
+            let temporary = gap(last)
+                && match read {
+                    Some(read) => read <= last,
+                    None => {
+                        state[last].is_some_and(|(arg, _)| leftover(function, arg.value, false))
+                    }
+                };
+            if !temporary {
+                break;
+            }
+        }
+        count = last;
+    }
+    count.max(read.unwrap_or(0).min(set))
+}
+
 /// Whether every integer argument register of `convention` holds, at the
 /// call, only what an earlier call of the function left unknown (on every
 /// path through joins): the caller set none of them and hands on none of
@@ -3974,6 +4033,7 @@ fn arguments(
                 .iter()
                 .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
                 .map_or(0, |last| last + 1);
+            let set = power_argument_count(function, site, convention, &state, set, callees);
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.
